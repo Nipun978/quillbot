@@ -55,8 +55,10 @@ export function determineSourceMetadata(relativePath) {
     const match = normalized.match(/chapter-(\d+)/i);
     const chapterNum = match ? parseInt(match[1], 10) : 0;
     let sourceType = 'condensed';
-    if (normalized.endsWith('story-so-far.md')) {
+    if (normalized.endsWith('story-so-far.md') || normalized.endsWith('story-so-far.txt')) {
       sourceType = 'condensed-story-so-far';
+    } else if (normalized.endsWith('chapter-so-far.md') || normalized.endsWith('chapter-so-far.txt')) {
+      sourceType = 'condensed-chapter-so-far';
     } else if (normalized.endsWith('plan.md')) {
       sourceType = 'condensed-plan';
     } else if (normalized.endsWith('prose.md')) {

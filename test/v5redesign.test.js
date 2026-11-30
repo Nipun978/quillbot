@@ -131,13 +131,13 @@ test('Requirement 4: .condensed folder structure is created and stores condensed
     });
 
     assert.equal(modelUsedForCondense, 'small', 'Requirement 6: Condensing must use 20b small model');
-    assert.ok(condensedBeat.includes('Beat 1 (The Hidden Ingress)'));
+    assert.ok(condensedBeat.includes('### Beat 1: The Hidden Ingress'));
 
-    const planFile = path.join(chDir, 'plan.md');
-    const savedPlan = await fs.readFile(planFile, 'utf8');
-    assert.ok(savedPlan.includes('Beat 1 (The Hidden Ingress)'));
+    const chSoFarFile = path.join(chDir, 'chapter-so-far.md');
+    const savedPlan = await fs.readFile(chSoFarFile, 'utf8');
+    assert.ok(savedPlan.includes('### Beat 1: The Hidden Ingress'));
 
-    // Test condenseChapterProse
+    // Test condenseChapterProse overwrites Beat 1 in chapter-so-far.md
     const mockProse = '<!-- BEAT 1 -->\nJonathan twisted the heavy key. Cold iron bit into his palms as the lock gave way.';
     await condenseChapterProse({
       chapterNum: 1,
@@ -146,9 +146,8 @@ test('Requirement 4: .condensed folder structure is created and stores condensed
       cwd: tmpDir
     });
 
-    const proseFile = path.join(chDir, 'prose.md');
-    const savedProse = await fs.readFile(proseFile, 'utf8');
-    assert.ok(savedProse.length > 0, 'prose.md must be saved in .condensed');
+    const savedProse = await fs.readFile(chSoFarFile, 'utf8');
+    assert.ok(savedProse.length > 0, 'chapter-so-far.md must be saved in .condensed');
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
@@ -491,13 +490,13 @@ Cold, high-tension atmosphere. Focus on breath mist and the sound of weapons.`;
     assert.ok(savedPlan.includes('### Beat 2: The Bribe'));
     assert.ok(savedPlan.includes('### Beat 3: Crossing the Bridge'));
 
-    // Verify .condensed/ plan.md was created with condensed beats
-    const planCondensed = path.join(getCondensedDir(tmpDir), 'chapters', 'chapter-01', 'plan.md');
-    const planCondensedExists = await fs.access(planCondensed).then(() => true).catch(() => false);
-    assert.ok(planCondensedExists, 'Condensed plan.md must exist');
+    // Verify .condensed/ chapter-so-far.md was created with condensed beats
+    const chSoFarCondensed = path.join(getCondensedDir(tmpDir), 'chapters', 'chapter-01', 'chapter-so-far.md');
+    const chSoFarExists = await fs.access(chSoFarCondensed).then(() => true).catch(() => false);
+    assert.ok(chSoFarExists, 'Condensed chapter-so-far.md must exist');
 
-    const planCondensedText = await fs.readFile(planCondensed, 'utf8');
-    assert.ok(planCondensedText.includes('Beat 1'), 'plan.md must contain Beat 1');
+    const chSoFarText = await fs.readFile(chSoFarCondensed, 'utf8');
+    assert.ok(chSoFarText.includes('Beat 1'), 'chapter-so-far.md must contain Beat 1');
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

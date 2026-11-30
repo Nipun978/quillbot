@@ -116,7 +116,7 @@ test('3. Structured Multi-Line story-so-far.md generation with Milestones & End 
     });
 
     const content = await loadStorySoFar(tmpDir);
-    assert.ok(content.includes('Chapter 1 (The River’s Quiet):'));
+    assert.ok(content.includes('## Chapter 1: The River’s Quiet'));
     assert.ok(content.includes('1. [Debu, Jameel]: Debu rents boat'));
     assert.ok(content.includes('2. [Debu, Padma]: Debu encounters Padma'));
     assert.ok(content.includes('- **End State:** Debu stands by his moored boat'));
@@ -326,6 +326,7 @@ test('8. /sync command & getTrackedFiles: Free tier omits any pasted file other 
 
   // Condensed memory files
   assert.equal(isIntendedFreeTierFile('.condensed/story-so-far.md'), true);
+  assert.equal(isIntendedFreeTierFile('.condensed/chapters/chapter-01/chapter-so-far.md'), true);
   assert.equal(isIntendedFreeTierFile('.condensed/chapters/chapter-01/plan.md'), true);
   assert.equal(isIntendedFreeTierFile('.condensed/chapters/chapter-01/prose.md'), true);
   assert.equal(isIntendedFreeTierFile('.condensed/extra_pasted.md'), false);

@@ -72,14 +72,21 @@ export function isIntendedFreeTierFile(relPath) {
   }
 
   // 3. Condensed memory: strictly .condensed/story-so-far.{md,txt}
-  // and .condensed/chapters/chapter-XX/{plan,prose}.{md,txt}
+  // and .condensed/chapters/chapter-XX/chapter-so-far.{md,txt} (plus legacy plan/prose files)
   if (normalized === '.condensed/story-so-far.md' || normalized === '.condensed/story-so-far.txt') {
     return true;
   }
   const condensedMatch = normalized.match(/^\.condensed\/chapters\/chapter-\d+\/([^/]+)$/);
   if (condensedMatch) {
     const filename = condensedMatch[1];
-    return filename === 'plan.md' || filename === 'plan.txt' || filename === 'prose.md' || filename === 'prose.txt';
+    return (
+      filename === 'chapter-so-far.md' ||
+      filename === 'chapter-so-far.txt' ||
+      filename === 'plan.md' ||
+      filename === 'plan.txt' ||
+      filename === 'prose.md' ||
+      filename === 'prose.txt'
+    );
   }
   if (normalized.startsWith('.condensed/')) {
     return false;

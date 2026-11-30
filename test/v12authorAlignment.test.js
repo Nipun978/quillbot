@@ -252,7 +252,7 @@ test('5. Numbered Chronological Logs: saveCondensedBeatPlan, saveCondensedBeatPr
     });
 
     const ssf = await loadStorySoFar(tmpDir);
-    assert.ok(ssf.includes('Chapter 1 (The Broken Sluice):'));
+    assert.ok(ssf.includes('## Chapter 1: The Broken Sluice'));
     assert.ok(ssf.includes('1. [Debu, Amba]: Passed through the Hooghly sluice gate'));
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });

@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { input, select } from '@inquirer/prompts';
 import chalk from 'chalk';
+import { navInput, navSelect, isEscapeBack, ESCAPE_BACK } from '../ui/navPrompt.js';
 import {
   BIBLE_QUERY_IMPROVISE_SYSTEM_PROMPT,
   GENERAL_QUERY_IMPROVISE_SYSTEM_PROMPT,
@@ -289,7 +290,7 @@ async function runRagConsultation({
       try {
         const tier2Candidates = await vectorStore.hybridSearch({
           ...searchOpts,
-          sourceTypes: ['condensed-story-so-far', 'chapter-summary', 'chapter', 'condensed-prose', 'condensed-plan'],
+          sourceTypes: ['condensed-story-so-far', 'chapter-summary', 'chapter', 'condensed-chapter-so-far', 'condensed-prose', 'condensed-plan'],
           authorityTiers: [2]
         });
         if (tier2Candidates?.length > 0) {
@@ -460,41 +461,49 @@ export async function runBibleQuery({
 
   // If /bible is called without arguments, show an interactive submenu
   if (!trimmed) {
-    ensureStdinRaw();
+    while (true) {
+      ensureStdinRaw();
 
-    const action = await select({
-      message: 'Story Bible Actions:',
-      choices: [
-        { name: `🔍 ${chalk.bold.cyan('Query Story Bible')} — Search & ask questions from Story Bible files`, value: 'query' },
-        { name: `➕ ${chalk.bold('Create File')} — Add a new Story Bible file (e.g. magic-system.md)`, value: 'create' },
-        { name: `✏️  ${chalk.bold('Edit File')} — Safely update/expand an existing Story Bible file`, value: 'edit' },
-        { name: `📋 ${chalk.bold('List Files')} — View all Story Bible documents and word counts`, value: 'list' },
-        { name: `💾 ${chalk.bold('Save Lore')} — Extract and save decisions from recent conversation`, value: 'save' },
-        { name: chalk.dim('← Back to prompt'), value: 'cancel' }
-      ]
-    });
+      const action = await navSelect({
+        message: 'Story Bible Actions:',
+        choices: [
+          { name: `🔍 ${chalk.bold.cyan('Query Story Bible')} — Search & ask questions from Story Bible files`, value: 'query' },
+          { name: `➕ ${chalk.bold('Create File')} — Add a new Story Bible file (e.g. magic-system.md)`, value: 'create' },
+          { name: `✏️  ${chalk.bold('Edit File')} — Safely update/expand an existing Story Bible file`, value: 'edit' },
+          { name: `📋 ${chalk.bold('List Files')} — View all Story Bible documents and word counts`, value: 'list' },
+          { name: `💾 ${chalk.bold('Save Lore')} — Extract and save decisions from recent conversation`, value: 'save' },
+          { name: chalk.dim('← Back to prompt'), value: 'cancel' }
+        ]
+      });
 
-    if (action === 'cancel') return;
-    if (action === 'create') {
-      return handleBibleCreate({ cwd, groqClient, vectorStore, embedder, config });
-    }
-    if (action === 'edit') {
-      return handleBibleEdit({ cwd, groqClient, vectorStore, embedder, config });
-    }
-    if (action === 'list') {
-      return handleBibleList({ cwd });
-    }
-    if (action === 'save') {
-      return handleBibleSave({ cwd, groqClient, vectorStore, embedder, conversationMgr, config });
-    }
+      if (isEscapeBack(action) || action === 'cancel') return;
+      if (action === 'create') {
+        const res = await handleBibleCreate({ cwd, groqClient, vectorStore, embedder, config });
+        if (res === '__back__') continue;
+        return;
+      }
+      if (action === 'edit') {
+        const res = await handleBibleEdit({ cwd, groqClient, vectorStore, embedder, config });
+        if (res === '__back__') continue;
+        return;
+      }
+      if (action === 'list') {
+        return handleBibleList({ cwd });
+      }
+      if (action === 'save') {
+        return handleBibleSave({ cwd, groqClient, vectorStore, embedder, conversationMgr, config });
+      }
 
-    // Otherwise query Story Bible
-    ensureStdinRaw();
-    const q = await input({
-      message: 'Enter your Story Bible question:'
-    });
-    if (!q || !q.trim()) return;
-    query = q.trim();
+      // Otherwise query Story Bible
+      ensureStdinRaw();
+      const q = await navInput({
+        message: 'Enter your Story Bible question:'
+      });
+      if (isEscapeBack(q)) continue;
+      if (!q || !q.trim()) return;
+      query = q.trim();
+      break;
+    }
   }
 
   let effectiveQuery = query.trim();
@@ -503,10 +512,10 @@ export async function runBibleQuery({
   // Handle "/bible query" (prompt interactively) or "/bible query <question>"
   if (lower === 'query') {
     ensureStdinRaw();
-    const q = await input({
+    const q = await navInput({
       message: 'Enter your Story Bible question:'
     });
-    if (!q || !q.trim()) return;
+    if (isEscapeBack(q) || !q || !q.trim()) return;
     effectiveQuery = q.trim();
   } else if (lower.startsWith('query ')) {
     effectiveQuery = effectiveQuery.replace(/^query\s+/i, '').trim();
@@ -586,86 +595,112 @@ export async function handleBibleCreate({
   await fs.mkdir(bibleDir, { recursive: true });
 
   let filename = (arg || '').trim();
-  if (!filename) {
-    filename = await input({
-      message: 'Enter new Story Bible filename (e.g. factions.md or magic-system.md):'
-    });
-  }
+  let description = '';
+  let step = filename ? 1 : 0;
 
-  if (!filename || !filename.trim()) {
-    console.log(chalk.yellow('File creation aborted: No filename provided.'));
-    return;
-  }
-
-  filename = filename.trim();
-  if (!filename.endsWith('.md') && !filename.endsWith('.txt')) {
-    filename += '.md';
-  }
-
-  const filePath = path.join(bibleDir, filename);
-
-  try {
-    await fs.access(filePath);
-    console.log(chalk.yellow(`\nFile story-bible/${filename} already exists!`));
-    console.log(chalk.dim(`To safely edit this file without ruining existing content, use: /bible edit ${filename}`));
-    return;
-  } catch {}
-
-  const description = await input({
-    message: `What should story-bible/${filename} document? (Describe topics, factions, or press Enter for empty template):`
-  });
-
-  let fileContent = '';
-
-  if (description && description.trim()) {
-    const spinner = createSpinner(`Drafting story-bible/${filename} in paragraph format...`).start();
-    try {
-      fileContent = await groqClient.chatCompletion({
-        model: 'large',
-        messages: [
-          { role: 'system', content: CREATE_BIBLE_FILE_SYSTEM_PROMPT },
-          {
-            role: 'user',
-            content: `Project Title: ${config.projectTitle || 'Novel'}\nWriting Style: ${config.writingStyle || 'Prose'}\n\nTarget File: story-bible/${filename}\nTopic & Requirements:\n${description.trim()}`
-          }
-        ],
-        temperature: 0.7,
-        sessionId: 'bible_create',
-        workflow: 'CREATE_BIBLE_FILE'
+  while (step >= 0 && step <= 2) {
+    if (step === 0) {
+      const ans = await navInput({
+        message: 'Enter new Story Bible filename (e.g. factions.md or magic-system.md):',
+        default: filename,
+        prefill: filename ? 'editable' : 'tab'
       });
-      spinner.succeed(`Generated draft for story-bible/${filename}`);
-    } catch (err) {
-      spinner.fail(`Generation failed: ${err.message}`);
+      if (isEscapeBack(ans)) return '__back__';
+      filename = (ans || '').trim();
+      if (!filename) {
+        console.log(chalk.yellow('File creation aborted: No filename provided.'));
+        return '__back__';
+      }
+      step = 1;
+    } else if (step === 1) {
+      if (!filename.endsWith('.md') && !filename.endsWith('.txt')) {
+        filename += '.md';
+      }
+
+      const filePath = path.join(bibleDir, filename);
+
+      try {
+        await fs.access(filePath);
+        console.log(chalk.yellow(`\nFile story-bible/${filename} already exists!`));
+        console.log(chalk.dim(`To safely edit this file without ruining existing content, use: /bible edit ${filename}`));
+        if (arg) return '__back__';
+        step = 0;
+        continue;
+      } catch {}
+
+      const ans = await navInput({
+        message: `What should story-bible/${filename} document? (Describe topics, factions, or press Enter for empty template):`,
+        default: description,
+        prefill: description ? 'editable' : 'tab'
+      });
+      if (isEscapeBack(ans)) {
+        if (arg) return '__back__';
+        step = 0;
+        continue;
+      }
+      description = ans || '';
+      step = 2;
+    } else if (step === 2) {
+      let fileContent = '';
+      const filePath = path.join(bibleDir, filename);
+
+      if (description && description.trim()) {
+        const spinner = createSpinner(`Drafting story-bible/${filename} in paragraph format...`).start();
+        try {
+          fileContent = await groqClient.chatCompletion({
+            model: 'large',
+            messages: [
+              { role: 'system', content: CREATE_BIBLE_FILE_SYSTEM_PROMPT },
+              {
+                role: 'user',
+                content: `Project Title: ${config.projectTitle || 'Novel'}\nWriting Style: ${config.writingStyle || 'Prose'}\n\nTarget File: story-bible/${filename}\nTopic & Requirements:\n${description.trim()}`
+              }
+            ],
+            temperature: 0.7,
+            sessionId: 'bible_create',
+            workflow: 'CREATE_BIBLE_FILE'
+          });
+          spinner.succeed(`Generated draft for story-bible/${filename}`);
+        } catch (err) {
+          spinner.fail(`Generation failed: ${err.message}`);
+          return;
+        }
+      } else {
+        const title = filename.replace(/\.md$/, '').replace(/[-_]/g, ' ').toUpperCase();
+        fileContent = `# ${title}\n\nWrite your canon details here in paragraphs...\n`;
+      }
+
+      console.log('\n' + chalk.bold.magenta(`--- Preview: story-bible/${filename} ---`));
+      printMarkdown(fileContent);
+
+      const review = await promptReviewWorkflow({
+        draftContent: fileContent,
+        itemLabel: `new Story Bible file story-bible/${filename}`,
+        allowPause: false,
+        preferredEditor: config.editor,
+        quotaManager: groqClient?.quotaManager,
+        config,
+        model: config.models?.small || 'openai/gpt-oss-20b'
+      });
+
+      if (review.action === 'back') {
+        step = 1;
+        continue;
+      }
+
+      if (review.action === 'accept') {
+        await fs.writeFile(filePath, review.content.trim() + '\n', 'utf8');
+        console.log(chalk.green(`\nSuccessfully created story-bible/${filename}!`));
+
+        const syncSpinner = createSpinner('Indexing new file into LanceDB...').start();
+        try {
+          await syncAllFiles({ cwd, vectorStore, embedder, config });
+          syncSpinner.succeed(`story-bible/${filename} indexed as Tier 1 canon.`);
+        } catch (err) {
+          syncSpinner.fail(`Index update failed: ${err.message}`);
+        }
+      }
       return;
-    }
-  } else {
-    const title = filename.replace(/\.md$/, '').replace(/[-_]/g, ' ').toUpperCase();
-    fileContent = `# ${title}\n\nWrite your canon details here in paragraphs...\n`;
-  }
-
-  console.log('\n' + chalk.bold.magenta(`--- Preview: story-bible/${filename} ---`));
-  printMarkdown(fileContent);
-
-  const review = await promptReviewWorkflow({
-    draftContent: fileContent,
-    itemLabel: `new Story Bible file story-bible/${filename}`,
-    allowPause: false,
-    preferredEditor: config.editor,
-    quotaManager: groqClient?.quotaManager,
-    config,
-    model: config.models?.small || 'openai/gpt-oss-20b'
-  });
-
-  if (review.action === 'accept') {
-    await fs.writeFile(filePath, review.content.trim() + '\n', 'utf8');
-    console.log(chalk.green(`\nSuccessfully created story-bible/${filename}!`));
-
-    const syncSpinner = createSpinner('Indexing new file into LanceDB...').start();
-    try {
-      await syncAllFiles({ cwd, vectorStore, embedder, config });
-      syncSpinner.succeed(`story-bible/${filename} indexed as Tier 1 canon.`);
-    } catch (err) {
-      syncSpinner.fail(`Index update failed: ${err.message}`);
     }
   }
 }
@@ -685,146 +720,190 @@ export async function handleBibleEdit({
   await fs.mkdir(bibleDir, { recursive: true });
 
   let filename = (arg || '').trim();
+  let editMode = 'editor';
+  let instructions = '';
+  let step = filename ? 1 : 0;
 
-  // If no filename given, let user select from existing Story Bible files
-  if (!filename) {
-    const files = await fs.readdir(bibleDir);
-    const bibleFiles = files.filter((f) => f.endsWith('.md') || f.endsWith('.txt')).sort();
+  while (step >= 0 && step <= 3) {
+    if (step === 0) {
+      const files = await fs.readdir(bibleDir);
+      const bibleFiles = files.filter((f) => f.endsWith('.md') || f.endsWith('.txt')).sort();
 
-    if (bibleFiles.length === 0) {
-      console.log(chalk.yellow('\nNo Story Bible files found in story-bible/. Create one with /bible create.'));
-      return;
-    }
-
-    const choices = bibleFiles.map((f) => ({ name: f, value: f }));
-    choices.push({ name: chalk.dim('← Cancel'), value: '__cancel__' });
-
-    filename = await select({
-      message: 'Select a Story Bible file to edit:',
-      choices
-    });
-
-    if (filename === '__cancel__') return;
-  }
-
-  if (!filename.endsWith('.md') && !filename.endsWith('.txt')) {
-    filename += '.md';
-  }
-
-  const filePath = path.join(bibleDir, filename);
-
-  let existingContent = '';
-  try {
-    existingContent = await fs.readFile(filePath, 'utf8');
-  } catch {
-    console.log(chalk.yellow(`\nFile story-bible/${filename} does not exist. Use /bible create to create it.`));
-    return;
-  }
-
-  // Safety Backup: create backup before modifying so original file is never ruined or lost
-  const backupPath = await createBackup(filePath, cwd);
-  if (backupPath) {
-    console.log(chalk.dim(`[Safety Backup] Saved backup to ${path.relative(cwd, backupPath)}`));
-  }
-
-  const editMode = await select({
-    message: `How would you like to edit story-bible/${filename}?`,
-    choices: [
-      { name: `Open and edit directly in text editor (${config.editor || 'editor'})`, value: 'editor' },
-      { name: `AI-assisted update (add or refine lore while strictly preserving existing text)`, value: 'ai' },
-      { name: chalk.dim('← Cancel'), value: 'cancel' }
-    ]
-  });
-
-  if (editMode === 'cancel') return;
-
-  if (editMode === 'editor') {
-    const edited = await openInEditor(existingContent, config.editor);
-    const review = await promptReviewWorkflow({
-      draftContent: edited,
-      itemLabel: `edited story-bible/${filename}`,
-      allowPause: false,
-      preferredEditor: config.editor,
-      quotaManager: groqClient?.quotaManager,
-      config,
-      model: config.models?.small || 'openai/gpt-oss-20b'
-    });
-
-    if (review.action === 'accept') {
-      await fs.writeFile(filePath, review.content.trim() + '\n', 'utf8');
-      console.log(chalk.green(`\nSaved changes to story-bible/${filename}. Previous content preserved.`));
-
-      const syncSpinner = createSpinner('Syncing updated Story Bible to LanceDB...').start();
-      try {
-        await syncAllFiles({ cwd, vectorStore, embedder, config });
-        syncSpinner.succeed('LanceDB hybrid RAG updated with edits.');
-      } catch (err) {
-        syncSpinner.fail(`Sync error: ${err.message}`);
+      if (bibleFiles.length === 0) {
+        console.log(chalk.yellow('\nNo Story Bible files found in story-bible/. Create one with /bible create.'));
+        return '__back__';
       }
-    }
-    return;
-  }
 
-  if (editMode === 'ai') {
-    const instructions = await input({
-      message: `What additions, lore updates, or adjustments would you like to make to ${filename}?`
-    });
+      const choices = bibleFiles.map((f) => ({ name: f, value: f }));
+      choices.push({ name: chalk.dim('← Cancel'), value: '__cancel__' });
 
-    if (!instructions || !instructions.trim()) {
-      console.log(chalk.yellow('No instructions provided. Keeping original file untouched.'));
-      return;
-    }
-
-    const spinner = createSpinner(`Updating story-bible/${filename} with AI (preserving existing canon)...`).start();
-    let updatedContent = '';
-
-    try {
-      const messages = [
-        { role: 'system', content: EDIT_BIBLE_FILE_SYSTEM_PROMPT },
-        {
-          role: 'user',
-          content: `Project Title: ${config.projectTitle || 'Novel'}\nFile: story-bible/${filename}\n\nEXISTING CANON CONTENT (PRESERVE ALL EXISTING FACTS & PARAGRAPHS):\n${existingContent}\n\nAUTHOR REQUESTED UPDATE (INTEGRATE SEAMLESSLY WITHOUT RUINING EXISTING CONTENT):\n${instructions.trim()}`
-        }
-      ];
-
-      updatedContent = await groqClient.chatCompletion({
-        model: 'large',
-        messages,
-        temperature: 0.5,
-        sessionId: 'bible_edit',
-        workflow: 'EDIT_BIBLE_FILE'
+      const ans = await navSelect({
+        message: 'Select a Story Bible file to edit:',
+        choices
       });
 
-      spinner.succeed(`Generated updated draft for story-bible/${filename}`);
-    } catch (err) {
-      spinner.fail(`Failed to update: ${err.message}`);
-      return;
-    }
-
-    console.log('\n' + chalk.bold.magenta(`--- Updated Preview: story-bible/${filename} ---`));
-    printMarkdown(updatedContent);
-
-    const review = await promptReviewWorkflow({
-      draftContent: updatedContent,
-      itemLabel: `updated story-bible/${filename}`,
-      allowPause: false,
-      preferredEditor: config.editor,
-      quotaManager: groqClient?.quotaManager,
-      config,
-      model: config.models?.small || 'openai/gpt-oss-20b'
-    });
-
-    if (review.action === 'accept') {
-      await fs.writeFile(filePath, review.content.trim() + '\n', 'utf8');
-      console.log(chalk.green(`\nSuccessfully updated story-bible/${filename} without ruining previous lore!`));
-
-      const syncSpinner = createSpinner('Syncing updated file to LanceDB...').start();
-      try {
-        await syncAllFiles({ cwd, vectorStore, embedder, config });
-        syncSpinner.succeed('LanceDB hybrid RAG updated with new edits.');
-      } catch (err) {
-        syncSpinner.fail(`Sync error: ${err.message}`);
+      if (isEscapeBack(ans) || ans === '__cancel__') return '__back__';
+      filename = ans;
+      step = 1;
+    } else if (step === 1) {
+      if (!filename.endsWith('.md') && !filename.endsWith('.txt')) {
+        filename += '.md';
       }
+
+      const filePath = path.join(bibleDir, filename);
+
+      let existingContent = '';
+      try {
+        existingContent = await fs.readFile(filePath, 'utf8');
+      } catch {
+        console.log(chalk.yellow(`\nFile story-bible/${filename} does not exist. Use /bible create to create it.`));
+        if (arg) return '__back__';
+        step = 0;
+        continue;
+      }
+
+      const ans = await navSelect({
+        message: `How would you like to edit story-bible/${filename}?`,
+        choices: [
+          { name: `Open and edit directly in text editor (${config.editor || 'editor'})`, value: 'editor' },
+          { name: `AI-assisted update (add or refine lore while strictly preserving existing text)`, value: 'ai' },
+          { name: chalk.dim('← Cancel'), value: 'cancel' }
+        ]
+      });
+
+      if (isEscapeBack(ans) || ans === 'cancel') {
+        if (arg) return '__back__';
+        step = 0;
+        continue;
+      }
+
+      editMode = ans;
+
+      if (editMode === 'editor') {
+        const backupPath = await createBackup(filePath, cwd);
+        if (backupPath) {
+          console.log(chalk.dim(`[Safety Backup] Saved backup to ${path.relative(cwd, backupPath)}`));
+        }
+
+        const edited = await openInEditor(existingContent, config.editor);
+        const review = await promptReviewWorkflow({
+          draftContent: edited,
+          itemLabel: `edited story-bible/${filename}`,
+          allowPause: false,
+          preferredEditor: config.editor,
+          quotaManager: groqClient?.quotaManager,
+          config,
+          model: config.models?.small || 'openai/gpt-oss-20b'
+        });
+
+        if (review.action === 'back') {
+          continue;
+        }
+
+        if (review.action === 'accept') {
+          await fs.writeFile(filePath, review.content.trim() + '\n', 'utf8');
+          console.log(chalk.green(`\nSaved changes to story-bible/${filename}. Previous content preserved.`));
+
+          const syncSpinner = createSpinner('Syncing updated Story Bible to LanceDB...').start();
+          try {
+            await syncAllFiles({ cwd, vectorStore, embedder, config });
+            syncSpinner.succeed('LanceDB hybrid RAG updated with edits.');
+          } catch (err) {
+            syncSpinner.fail(`Sync error: ${err.message}`);
+          }
+        }
+        return;
+      }
+
+      step = 2;
+    } else if (step === 2) {
+      const ans = await navInput({
+        message: `What additions, lore updates, or adjustments would you like to make to ${filename}?`,
+        default: instructions,
+        prefill: instructions ? 'editable' : 'tab'
+      });
+
+      if (isEscapeBack(ans)) {
+        step = 1;
+        continue;
+      }
+
+      if (!ans || !ans.trim()) {
+        console.log(chalk.yellow('No instructions provided. Keeping original file untouched.'));
+        return;
+      }
+
+      instructions = ans.trim();
+      step = 3;
+    } else if (step === 3) {
+      const filePath = path.join(bibleDir, filename);
+      let existingContent = '';
+      try {
+        existingContent = await fs.readFile(filePath, 'utf8');
+      } catch {}
+
+      const backupPath = await createBackup(filePath, cwd);
+      if (backupPath) {
+        console.log(chalk.dim(`[Safety Backup] Saved backup to ${path.relative(cwd, backupPath)}`));
+      }
+
+      const spinner = createSpinner(`Updating story-bible/${filename} with AI (preserving existing canon)...`).start();
+      let updatedContent = '';
+
+      try {
+        const messages = [
+          { role: 'system', content: EDIT_BIBLE_FILE_SYSTEM_PROMPT },
+          {
+            role: 'user',
+            content: `Project Title: ${config.projectTitle || 'Novel'}\nFile: story-bible/${filename}\n\nEXISTING CANON CONTENT (PRESERVE ALL EXISTING FACTS & PARAGRAPHS):\n${existingContent}\n\nAUTHOR REQUESTED UPDATE (INTEGRATE SEAMLESSLY WITHOUT RUINING EXISTING CONTENT):\n${instructions}`
+          }
+        ];
+
+        updatedContent = await groqClient.chatCompletion({
+          model: 'large',
+          messages,
+          temperature: 0.5,
+          sessionId: 'bible_edit',
+          workflow: 'EDIT_BIBLE_FILE'
+        });
+
+        spinner.succeed(`Generated updated draft for story-bible/${filename}`);
+      } catch (err) {
+        spinner.fail(`Failed to update: ${err.message}`);
+        return;
+      }
+
+      console.log('\n' + chalk.bold.magenta(`--- Updated Preview: story-bible/${filename} ---`));
+      printMarkdown(updatedContent);
+
+      const review = await promptReviewWorkflow({
+        draftContent: updatedContent,
+        itemLabel: `updated story-bible/${filename}`,
+        allowPause: false,
+        preferredEditor: config.editor,
+        quotaManager: groqClient?.quotaManager,
+        config,
+        model: config.models?.small || 'openai/gpt-oss-20b'
+      });
+
+      if (review.action === 'back') {
+        step = 2;
+        continue;
+      }
+
+      if (review.action === 'accept') {
+        await fs.writeFile(filePath, review.content.trim() + '\n', 'utf8');
+        console.log(chalk.green(`\nSuccessfully updated story-bible/${filename} without ruining previous lore!`));
+
+        const syncSpinner = createSpinner('Syncing updated file to LanceDB...').start();
+        try {
+          await syncAllFiles({ cwd, vectorStore, embedder, config });
+          syncSpinner.succeed('LanceDB hybrid RAG updated with new edits.');
+        } catch (err) {
+          syncSpinner.fail(`Sync error: ${err.message}`);
+        }
+      }
+      return;
     }
   }
 }

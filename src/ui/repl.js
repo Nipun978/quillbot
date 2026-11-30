@@ -12,6 +12,7 @@ import { runExportWorkflow } from '../workflows/exportManuscript.js';
 import { syncAllFiles, getTrackedFiles } from '../rag/fileSync.js';
 import { runOnboardingWizard } from '../config/configManager.js';
 import { enableStdinProtection, ensureStdinRaw } from './ttyManager.js';
+import { navInput, navSelect, isEscapeBack, isEscapeKey, ESCAPE_BACK } from './navPrompt.js';
 
 export const SLASH_COMMANDS = [
   '/init',
@@ -58,10 +59,14 @@ export async function showSlashCommandMenu() {
   ];
 
   try {
-    return await select({
+    const res = await navSelect({
       message: 'Choose a command from the menu:',
       choices
     });
+    if (isEscapeBack(res) || res === '__cancel__') {
+      return '__cancel__';
+    }
+    return res;
   } catch (err) {
     if (err.name === 'ExitPromptError') {
       return '__cancel__';
@@ -76,76 +81,136 @@ export async function resolveCommandArguments(selected, cwd) {
   if (selected === '/plan') {
     const state = await loadState(cwd);
     let ch = String(state.activeChapter || 1);
-    if (process.stdin.isTTY) {
-      try {
-        ch = await promptInput({
-          message: 'Enter chapter number to plan:',
-          default: String(state.activeChapter || 1)
-        });
-      } catch {}
-    }
     let beat = '';
-    if (process.stdin.isTTY) {
-      try {
-        beat = await promptInput({
-          message: 'Target Beat number (press Enter to plan/edit whole chapter, or enter beat number e.g. 1, 2, or "add"):',
-          default: ''
+    let step = 0;
+
+    while (step >= 0 && step <= 1) {
+      if (step === 0) {
+        if (!process.stdin.isTTY) {
+          step++;
+          continue;
+        }
+        const ans = await navInput({
+          message: 'Enter chapter number to plan:',
+          default: ch,
+          prefill: 'editable'
         });
-      } catch {}
+        if (isEscapeBack(ans)) {
+          return '__cancel__';
+        }
+        ch = (ans || ch).trim();
+        step++;
+      } else if (step === 1) {
+        if (!process.stdin.isTTY) {
+          break;
+        }
+        const ans = await navInput({
+          message: 'Target Beat number (press Enter to plan/edit whole chapter, or enter beat number e.g. 1, 2, or "add"):',
+          default: beat,
+          prefill: beat ? 'editable' : 'tab'
+        });
+        if (isEscapeBack(ans)) {
+          step--;
+          continue;
+        }
+        beat = (ans || '').trim();
+        break;
+      }
     }
-    if (beat && beat.trim()) {
+
+    if (beat) {
       return `/plan ${ch.trim()} ${beat.trim()}`;
     }
     return `/plan ${ch.trim()}`;
   } else if (selected === '/write') {
     const state = await loadState(cwd);
     let ch = String(state.activeChapter || 1);
-    if (process.stdin.isTTY) {
-      try {
-        ch = await promptInput({
-          message: 'Enter chapter number to write:',
-          default: String(state.activeChapter || 1)
-        });
-      } catch {}
-    }
     let beat = '';
-    if (process.stdin.isTTY) {
-      try {
-        beat = await promptInput({
-          message: 'Target Beat number (press Enter to write in sequence / auto-resume, or enter beat number e.g. 1 to edit):',
-          default: ''
+    let step = 0;
+
+    while (step >= 0 && step <= 1) {
+      if (step === 0) {
+        if (!process.stdin.isTTY) {
+          step++;
+          continue;
+        }
+        const ans = await navInput({
+          message: 'Enter chapter number to write:',
+          default: ch,
+          prefill: 'editable'
         });
-      } catch {}
+        if (isEscapeBack(ans)) {
+          return '__cancel__';
+        }
+        ch = (ans || ch).trim();
+        step++;
+      } else if (step === 1) {
+        if (!process.stdin.isTTY) {
+          break;
+        }
+        const ans = await navInput({
+          message: 'Target Beat number (press Enter to write in sequence / auto-resume, or enter beat number e.g. 1 to edit):',
+          default: beat,
+          prefill: beat ? 'editable' : 'tab'
+        });
+        if (isEscapeBack(ans)) {
+          step--;
+          continue;
+        }
+        beat = (ans || '').trim();
+        break;
+      }
     }
-    if (beat && beat.trim()) {
+
+    if (beat) {
       return `/write ${ch.trim()} ${beat.trim()}`;
     }
     return `/write ${ch.trim()}`;
   } else if (selected === '/export') {
     let scope = '';
     let format = 'md';
-    if (process.stdin.isTTY) {
-      try {
-        scope = await promptInput({
+    let step = 0;
+
+    while (step >= 0 && step <= 1) {
+      if (step === 0) {
+        if (!process.stdin.isTTY) {
+          break;
+        }
+        const ans = await navInput({
           message: 'Enter chapter number or range to export (e.g. 1, 1-3, or press Enter for all):',
-          default: ''
+          default: scope,
+          prefill: scope ? 'editable' : 'tab'
         });
-        format = await select({
+        if (isEscapeBack(ans)) {
+          return '__cancel__';
+        }
+        scope = (ans || '').trim();
+        step++;
+      } else if (step === 1) {
+        if (!process.stdin.isTTY) {
+          break;
+        }
+        const ans = await navSelect({
           message: 'Select export format:',
           choices: [
             { name: 'Markdown (.md) — Complete formatted manuscript', value: 'md' },
             { name: 'Plain Text (.txt) — Clean plain text manuscript', value: 'txt' }
-          ]
+          ],
+          default: format
         });
-      } catch {
-        format = 'md';
+        if (isEscapeBack(ans)) {
+          step--;
+          continue;
+        }
+        format = ans || 'md';
+        break;
       }
     }
+
     const scopePart = scope && scope.trim() ? scope.trim() : 'all';
     const formatFlag = format === 'txt' ? ' txt' : '';
     return `/export ${scopePart}${formatFlag}`;
   } else if (selected === '/bible') {
-    // Show the Story Bible menu directly with Query, Create, Edit, List, Save
     return '/bible';
   }
 
@@ -156,6 +221,16 @@ export const replInputPrompt = createPrompt((config, done) => {
   const [value, setValue] = useState('');
 
   useKeypress((key, rl) => {
+    // Esc handling: clear line if has text, otherwise no-op
+    if (isEscapeKey(key)) {
+      const currentBuf = rl.line !== undefined ? rl.line : value;
+      if (currentBuf && currentBuf.length > 0) {
+        rl.clearLine(0);
+        setValue('');
+      }
+      return;
+    }
+
     const currentBuf = rl.line !== undefined ? rl.line : value;
     const isSlash = currentBuf.startsWith('/') || (value === '' && (key.sequence?.startsWith('/') || key.name === 'slash'));
     // Trigger command dropdown menu only when '/' starts the command input (not mid-sentence like 'and/or')
@@ -248,6 +323,9 @@ export async function startRepl({
           continue;
         }
         input = await resolveCommandArguments(selected, cwd);
+        if (input === '__cancel__') {
+          continue;
+        }
       } else {
         input = rawTrimmed;
       }

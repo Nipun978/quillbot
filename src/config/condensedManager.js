@@ -3,13 +3,12 @@ import path from 'node:path';
 import {
   CONDENSE_BEAT_PLAN_SYSTEM_PROMPT,
   CONDENSE_BEAT_PROSE_SYSTEM_PROMPT,
-  CONDENSE_PLAN_SYSTEM_PROMPT,
-  CONDENSE_PROSE_SYSTEM_PROMPT,
   UPDATE_STORY_SO_FAR_SYSTEM_PROMPT
 } from '../llm/prompts.js';
 import { getCreativityTemperatures } from './configManager.js';
 
 export const CONDENSED_DIR = '.condensed';
+export const CHAPTER_SO_FAR_FILE = 'chapter-so-far.md';
 
 export function getCondensedDir(cwd = process.cwd()) {
   return path.join(cwd, CONDENSED_DIR);
@@ -23,9 +22,14 @@ export function padBeat(num) {
   return String(num).padStart(2, '0');
 }
 
+export function getChapterSoFarPath(chapterNum, cwd = process.cwd()) {
+  const chPadded = padChapter(chapterNum);
+  return path.join(getCondensedDir(cwd), 'chapters', `chapter-${chPadded}`, CHAPTER_SO_FAR_FILE);
+}
+
 /**
  * Ensures .condensed/ and .condensed/chapters/chapter-XX exist.
- * Note: Each chapter folder strictly contains ONLY plan.md and prose.md.
+ * Each chapter folder stores a single unified chapter-so-far.md file.
  */
 export async function ensureCondensedDirectories(cwd = process.cwd(), chapterNum = null) {
   const baseDir = getCondensedDir(cwd);
@@ -66,7 +70,6 @@ export function parseCondensedBeats(fileContent = '') {
     const start = indices[i].index;
     const end = i < indices.length - 1 ? indices[i + 1].index : fileContent.length;
     const rawBlock = fileContent.slice(start, end).trim();
-    // Body is text after heading line
     const bodyMatch = rawBlock.match(/^### Beat \d+.*?\n([\s\S]*)$/);
     const text = bodyMatch ? bodyMatch[1].trim() : rawBlock;
 
@@ -94,6 +97,39 @@ export function formatCondensedBeatsFile(headerTitle, beatsList = []) {
   return `# ${headerTitle}\n\n${blocks.join('\n\n')}\n`;
 }
 
+export function formatCondensedBeatForPrompt(beat) {
+  if (!beat) return '';
+  const label = `Beat ${beat.num}${beat.title ? ` (${beat.title})` : ''}:`;
+  const body = (beat.text || '').trim();
+  return body ? `${label}\n${body}` : label;
+}
+
+/**
+ * Extracts only the Facts & Milestones content from a condensed beat body
+ * for token-efficient next-beat foresight without leaking dialogue or sensory details.
+ */
+export function extractFactsOnlyFromCondensed(text = '') {
+  const trimmed = (text || '').trim();
+  if (!trimmed) return '';
+
+  const factsMatch = trimmed.match(
+    /(?:-\s*)?\*\*Facts\s*&\s*Milestones:\*\*\s*([\s\S]*?)(?=(?:-\s*\*\*(?:Key Dialogue|Sensory|End State))|$)/i
+  );
+  if (factsMatch && factsMatch[1].trim()) {
+    return factsMatch[1].replace(/\s+/g, ' ').trim();
+  }
+
+  const withoutPrefix = trimmed.replace(/^Beat\s+\d+(?:\s*\([^)]*\))?:\s*/i, '').trim();
+  const words = withoutPrefix.replace(/\s+/g, ' ').split(' ');
+  return words.length > 35 ? `${words.slice(0, 35).join(' ')}...` : withoutPrefix.replace(/\s+/g, ' ');
+}
+
+function stripCreativityMetadataComments(text = '') {
+  return String(text || '')
+    .replace(/<!--\s*(?:planning|beat)-creativity:[^>]*-->\s*\n?/gi, '')
+    .trim();
+}
+
 function isTruncatedOrEmptyCondensed(text = '', prefixRegex = null) {
   let body = (text || '').trim();
   if (prefixRegex) {
@@ -104,9 +140,51 @@ function isTruncatedOrEmptyCondensed(text = '', prefixRegex = null) {
   return false;
 }
 
+function cleanCondensedBeatBody(rawText = '', beatNum) {
+  const headingPrefix = new RegExp(`^###\\s*Beat\\s+${beatNum}(?:[:\\s][^\\n]*)?\\n+`, 'i');
+  const inlinePrefix = new RegExp(`^Beat\\s+${beatNum}(?:\\s*\\([^)]*\\))?:?\\s*`, 'i');
+  return String(rawText || '')
+    .trim()
+    .replace(headingPrefix, '')
+    .replace(inlinePrefix, '')
+    .trim();
+}
+
+async function upsertBeatIntoChapterSoFar({
+  chapterNum,
+  beatNum,
+  beatTitle = '',
+  bodyText = '',
+  cwd = process.cwd()
+}) {
+  await ensureCondensedDirectories(cwd, chapterNum);
+  const chapterSoFarPath = getChapterSoFarPath(chapterNum, cwd);
+
+  let currentFile = '';
+  try {
+    currentFile = await fs.readFile(chapterSoFarPath, 'utf8');
+  } catch {
+    currentFile = `# Chapter ${chapterNum} Condensed Continuity\n`;
+  }
+
+  const existingBeats = parseCondensedBeats(currentFile);
+  const idx = existingBeats.findIndex((b) => b.num === beatNum);
+  if (idx !== -1) {
+    existingBeats[idx] = { num: beatNum, title: beatTitle || existingBeats[idx].title, text: bodyText.trim() };
+  } else {
+    existingBeats.push({ num: beatNum, title: beatTitle, text: bodyText.trim() });
+  }
+
+  const updatedContent = formatCondensedBeatsFile(`Chapter ${chapterNum} Condensed Continuity`, existingBeats);
+  await fs.writeFile(chapterSoFarPath, updatedContent, 'utf8');
+
+  const titlePart = beatTitle ? `: ${beatTitle}` : '';
+  return `### Beat ${beatNum}${titlePart}\n${bodyText.trim()}`;
+}
+
 /**
- * Requirement 2: Condenses a single beat plan using 20B model and stores it in
- * .condensed/chapters/chapter-XX/plan.md under the beat label.
+ * Condenses a single beat plan using 20B model and stores it in
+ * .condensed/chapters/chapter-XX/chapter-so-far.md.
  */
 export async function saveCondensedBeatPlan({
   chapterNum,
@@ -119,25 +197,26 @@ export async function saveCondensedBeatPlan({
 }) {
   if (!chapterNum || !beatNum) return '';
 
-  const chDir = await ensureCondensedDirectories(cwd, chapterNum);
-  const planFilePath = path.join(chDir, 'plan.md');
+  await ensureCondensedDirectories(cwd, chapterNum);
 
   let condensed = '';
   const creativity = config?.generation?.creativity || config?.creativity || 'medium';
   const temps = getCreativityTemperatures(creativity);
-  if (groqClient && planText) {
+  const cleanPlan = stripCreativityMetadataComments(planText);
+
+  if (groqClient && cleanPlan) {
     try {
       condensed = await groqClient.chatCompletion({
-        model: 'small', // Requirement 6: Use 20B model
+        model: 'small',
         messages: [
           { role: 'system', content: CONDENSE_BEAT_PLAN_SYSTEM_PROMPT },
           {
             role: 'user',
-            content: `Chapter ${chapterNum} Beat ${beatNum}${beatTitle ? ` (${beatTitle})` : ''} Plan to condense:\n\n${planText}`
+            content: `Chapter ${chapterNum} Beat ${beatNum}${beatTitle ? ` (${beatTitle})` : ''} Plan to condense:\n\n${cleanPlan}`
           }
         ],
         temperature: temps.temperatureSummaries,
-        maxTokens: 1024,
+        maxTokens: 512,
         reasoningEffort: 'low',
         sessionId: `condense_plan_ch${chapterNum}_b${beatNum}`,
         workflow: 'CONDENSE_BEAT'
@@ -148,52 +227,26 @@ export async function saveCondensedBeatPlan({
     }
   }
 
-  const prefixRegex = new RegExp(`^Beat\\s+${beatNum}(?:\\s*\\([^)]*\\))?:?\\s*`, 'i');
+  const prefixRegex = new RegExp(`^(?:###\\s*)?Beat\\s+${beatNum}(?:\\s*\\([^)]*\\)|:[^\\n]*)?:?\\s*`, 'i');
 
-  // Fallback if model output is empty, API call failed, or reasoning exhausted into a mid-sentence fragment
   if (isTruncatedOrEmptyCondensed(condensed, prefixRegex)) {
-    const fallbackClean = planText.replace(/^### Beat \d+:.*?\n/, '').replace(/\n+/g, ' ').slice(0, 120).trim();
-    condensed = `- **Facts & Milestones:**\n  1. ${fallbackClean}...\n- **Key Dialogue & Interactions:**\n  - Tagged interactions from Beat ${beatNum} outline.\n- **Sensory & Atmospheric Anchors:**\n  - Grounded setting and atmosphere from Beat ${beatNum} plan.`;
+    const fallbackClean = cleanPlan.replace(/^### Beat \d+:.*?\n/, '').replace(/\n+/g, ' ').slice(0, 120).trim();
+    condensed = `- **Facts & Milestones:** ${fallbackClean}...\n- **Key Dialogue & Interactions:** Tagged interactions from Beat ${beatNum} outline.\n- **Sensory & Atmospheric Anchors:** Grounded setting from Beat ${beatNum} plan.`;
   }
 
-  // Ensure consistent label
-  condensed = condensed.replace(prefixRegex, '').trim();
-  const label = `Beat ${beatNum} (${beatTitle || 'Scene'}):`;
-  let formattedBeatText = '';
-  if (condensed.startsWith(label)) {
-    formattedBeatText = condensed;
-  } else if (condensed.startsWith('- **Facts & Milestones:**') || condensed.startsWith('- **')) {
-    formattedBeatText = `${label}\n${condensed}`;
-  } else {
-    formattedBeatText = `${label} ${condensed}`;
-  }
-
-  // Read existing plan.md or initialize
-  let currentFile = '';
-  try {
-    currentFile = await fs.readFile(planFilePath, 'utf8');
-  } catch {
-    currentFile = `# Chapter ${chapterNum} Condensed Plan\n`;
-  }
-
-  const existingBeats = parseCondensedBeats(currentFile);
-  const idx = existingBeats.findIndex((b) => b.num === beatNum);
-  if (idx !== -1) {
-    existingBeats[idx] = { num: beatNum, title: beatTitle, text: formattedBeatText };
-  } else {
-    existingBeats.push({ num: beatNum, title: beatTitle, text: formattedBeatText });
-  }
-
-  const updatedContent = formatCondensedBeatsFile(`Chapter ${chapterNum} Condensed Plan`, existingBeats);
-  await fs.writeFile(planFilePath, updatedContent, 'utf8');
-
-  return formattedBeatText;
+  const cleanBody = cleanCondensedBeatBody(condensed, beatNum);
+  return upsertBeatIntoChapterSoFar({
+    chapterNum,
+    beatNum,
+    beatTitle,
+    bodyText: cleanBody,
+    cwd
+  });
 }
 
 /**
- * Requirement 3: Condenses accepted beat prose using 20B model and stores it in
- * .condensed/chapters/chapter-XX/prose.md under the beat label.
- * Cross-references Beat Plan (blueprint) and Narrative Prose (manuscript).
+ * Condenses accepted beat prose using 20B model and overwrites Beat N in
+ * .condensed/chapters/chapter-XX/chapter-so-far.md with the prose-verified entry.
  */
 export async function saveCondensedBeatProse({
   chapterNum,
@@ -207,32 +260,30 @@ export async function saveCondensedBeatProse({
 }) {
   if (!chapterNum || !beatNum) return '';
 
-  const chDir = await ensureCondensedDirectories(cwd, chapterNum);
-  const proseFilePath = path.join(chDir, 'prose.md');
-
+  await ensureCondensedDirectories(cwd, chapterNum);
   const cleanProse = proseText.replace(/<!-- BEAT \d+ -->/g, '').trim();
 
-  // If planText is not passed, attempt to look it up from condensed plan or full plan
-  let effectivePlanText = (planText || '').trim();
-  if (!effectivePlanText) {
-    try {
-      const plans = await getCondensedBeatPlans(chapterNum, cwd);
-      const match = plans.find((b) => b.num === beatNum);
-      if (match && match.text) {
-        effectivePlanText = match.text;
-      }
-    } catch {}
-  }
+  // Resolve full blueprint from project/chapter-XX/plan.md first (before chapter-so-far.md)
+  let effectivePlanText = stripCreativityMetadataComments(planText || '');
   if (!effectivePlanText) {
     try {
       const chPadded = padChapter(chapterNum);
       const fullPlanPath = path.join(cwd, 'project', `chapter-${chPadded}`, 'plan.md');
       const fullPlan = await fs.readFile(fullPlanPath, 'utf8');
-      const { parseBeatsFromPlan } = await import('../workflows/planChapter.js');
+      const { parseBeatsFromPlan } = await import('../workflows/writeChapter.js');
       const allBeats = parseBeatsFromPlan(fullPlan);
       const target = allBeats.find((b) => b.num === beatNum);
       if (target) {
-        effectivePlanText = target.rawBlock || target.action || '';
+        effectivePlanText = stripCreativityMetadataComments(target.rawBlock || target.action || '');
+      }
+    } catch {}
+  }
+  if (!effectivePlanText) {
+    try {
+      const entries = await getCondensedChapterEntries(chapterNum, cwd);
+      const match = entries.find((b) => b.num === beatNum);
+      if (match && match.text) {
+        effectivePlanText = match.text;
       }
     } catch {}
   }
@@ -247,7 +298,7 @@ export async function saveCondensedBeatProse({
         : '';
 
       condensed = await groqClient.chatCompletion({
-        model: 'small', // Requirement 6: Use 20B model
+        model: 'small',
         messages: [
           { role: 'system', content: CONDENSE_BEAT_PROSE_SYSTEM_PROMPT },
           {
@@ -256,7 +307,7 @@ export async function saveCondensedBeatProse({
           }
         ],
         temperature: temps.temperatureSummaries,
-        maxTokens: 1024,
+        maxTokens: 512,
         reasoningEffort: 'low',
         sessionId: `condense_prose_ch${chapterNum}_b${beatNum}`,
         workflow: 'CONDENSE_BEAT_PROSE'
@@ -267,78 +318,67 @@ export async function saveCondensedBeatProse({
     }
   }
 
-  const prefixRegex = new RegExp(`^Beat\\s+${beatNum}(?:\\s*\\([^)]*\\))?:?\\s*`, 'i');
+  const prefixRegex = new RegExp(`^(?:###\\s*)?Beat\\s+${beatNum}(?:\\s*\\([^)]*\\)|:[^\\n]*)?:?\\s*`, 'i');
 
-  // Fallback if model output is empty, API call failed, or truncated fragment
   if (isTruncatedOrEmptyCondensed(condensed, prefixRegex)) {
     const fallbackFacts = cleanProse.slice(0, 120).replace(/\n+/g, ' ').trim();
-    condensed = `- **Facts & Milestones:**\n  1. ${fallbackFacts}...\n- **Key Dialogue & Interactions:**\n  - Dialogue and actions as written in Beat ${beatNum}.\n- **Sensory & Atmospheric Anchors:**\n  - Atmospheric and environmental continuity preserved.`;
+    condensed = `- **Facts & Milestones:** ${fallbackFacts}...\n- **Key Dialogue & Interactions:** Dialogue and actions as written in Beat ${beatNum}.\n- **Sensory & Atmospheric Anchors:** Atmospheric and environmental continuity preserved.`;
   }
 
-  // Ensure consistent label
-  condensed = condensed.replace(prefixRegex, '').trim();
-  const label = `Beat ${beatNum} (${beatTitle || 'Scene'}):`;
-  let formattedProseText = '';
-  if (condensed.startsWith(label)) {
-    formattedProseText = condensed;
-  } else if (condensed.startsWith('- **Facts & Milestones:**') || condensed.startsWith('- **')) {
-    formattedProseText = `${label}\n${condensed}`;
-  } else {
-    formattedProseText = `${label} ${condensed}`;
-  }
-
-  // Read existing prose.md or initialize
-  let currentFile = '';
-  try {
-    currentFile = await fs.readFile(proseFilePath, 'utf8');
-  } catch {
-    currentFile = `# Chapter ${chapterNum} Condensed Prose\n`;
-  }
-
-  const existingBeats = parseCondensedBeats(currentFile);
-  const idx = existingBeats.findIndex((b) => b.num === beatNum);
-  if (idx !== -1) {
-    existingBeats[idx] = { num: beatNum, title: beatTitle, text: formattedProseText };
-  } else {
-    existingBeats.push({ num: beatNum, title: beatTitle, text: formattedProseText });
-  }
-
-  const updatedContent = formatCondensedBeatsFile(`Chapter ${chapterNum} Condensed Prose`, existingBeats);
-  await fs.writeFile(proseFilePath, updatedContent, 'utf8');
-
-  return formattedProseText;
+  const cleanBody = cleanCondensedBeatBody(condensed, beatNum);
+  return upsertBeatIntoChapterSoFar({
+    chapterNum,
+    beatNum,
+    beatTitle,
+    bodyText: cleanBody,
+    cwd
+  });
 }
 
 /**
- * Returns all condensed beat plans for a chapter from .condensed/chapters/chapter-XX/plan.md.
+ * Returns all condensed beat entries for a chapter from
+ * .condensed/chapters/chapter-XX/chapter-so-far.md (with legacy plan.md/prose.md fallback).
  */
+export async function getCondensedChapterEntries(chapterNum, cwd = process.cwd()) {
+  const chPadded = padChapter(chapterNum);
+  const chDir = path.join(getCondensedDir(cwd), 'chapters', `chapter-${chPadded}`);
+  const chapterSoFarPath = path.join(chDir, CHAPTER_SO_FAR_FILE);
+
+  try {
+    const content = await fs.readFile(chapterSoFarPath, 'utf8');
+    return parseCondensedBeats(content);
+  } catch {
+    // Legacy fallback: merge old plan.md and prose.md if chapter-so-far.md does not exist yet
+    let legacyPlanBeats = [];
+    let legacyProseBeats = [];
+    try {
+      legacyPlanBeats = parseCondensedBeats(await fs.readFile(path.join(chDir, 'plan.md'), 'utf8'));
+    } catch {}
+    try {
+      legacyProseBeats = parseCondensedBeats(await fs.readFile(path.join(chDir, 'prose.md'), 'utf8'));
+    } catch {}
+
+    if (legacyPlanBeats.length === 0 && legacyProseBeats.length === 0) {
+      return [];
+    }
+
+    const merged = new Map();
+    for (const b of legacyPlanBeats) merged.set(b.num, b);
+    for (const b of legacyProseBeats) merged.set(b.num, b);
+    return Array.from(merged.values()).sort((a, b) => a.num - b.num);
+  }
+}
+
 export async function getCondensedBeatPlans(chapterNum, cwd = process.cwd()) {
-  const chPadded = padChapter(chapterNum);
-  const planFilePath = path.join(getCondensedDir(cwd), 'chapters', `chapter-${chPadded}`, 'plan.md');
-  try {
-    const content = await fs.readFile(planFilePath, 'utf8');
-    return parseCondensedBeats(content);
-  } catch {
-    return [];
-  }
+  return getCondensedChapterEntries(chapterNum, cwd);
 }
 
-/**
- * Returns all condensed beat prose for a chapter from .condensed/chapters/chapter-XX/prose.md.
- */
 export async function getCondensedBeatProse(chapterNum, cwd = process.cwd()) {
-  const chPadded = padChapter(chapterNum);
-  const proseFilePath = path.join(getCondensedDir(cwd), 'chapters', `chapter-${chPadded}`, 'prose.md');
-  try {
-    const content = await fs.readFile(proseFilePath, 'utf8');
-    return parseCondensedBeats(content);
-  } catch {
-    return [];
-  }
+  return getCondensedChapterEntries(chapterNum, cwd);
 }
 
 /**
- * Requirement 4: Updates or appends 2-3 bullet pointers for chapterNum in .condensed/story-so-far.md
+ * Updates or appends compact structured chapter summary (~60-80w) in .condensed/story-so-far.md
  */
 export async function updateStorySoFar({
   chapterNum,
@@ -358,7 +398,6 @@ export async function updateStorySoFar({
     currentStorySoFar = '# Story So Far\n';
   }
 
-  // Clean out default placeholder if present
   currentStorySoFar = currentStorySoFar.replace(/\(No chapters written yet\.\)\s*\n?/gi, '').trim();
 
   let body = '';
@@ -367,16 +406,16 @@ export async function updateStorySoFar({
   if (groqClient && summaryText) {
     try {
       body = await groqClient.chatCompletion({
-        model: 'small', // Requirement 6: Use 20B model
+        model: 'small',
         messages: [
           { role: 'system', content: UPDATE_STORY_SO_FAR_SYSTEM_PROMPT },
           {
             role: 'user',
-            content: `Chapter ${chapterNum}${chapterTitle ? ` (${chapterTitle})` : ''} 250-word Summary:\n${summaryText.trim()}\n\nGenerate the complete chronological milestone facts and End State for this chapter.`
+            content: `Chapter ${chapterNum}${chapterTitle ? ` (${chapterTitle})` : ''} Summary:\n${summaryText.trim()}\n\nGenerate the compact 60-80 word structured milestone entry and End State for this chapter.`
           }
         ],
         temperature: temps.temperatureSummaries,
-        maxTokens: 1024,
+        maxTokens: 512,
         reasoningEffort: 'low',
         sessionId: `story_so_far_ch${chapterNum}`,
         workflow: 'UPDATE_STORY_SO_FAR'
@@ -389,19 +428,18 @@ export async function updateStorySoFar({
 
   if (isTruncatedOrEmptyCondensed(body)) {
     const sentences = summaryText ? summaryText.replace(/\n+/g, ' ').split(/(?<=[.!?])\s+/).filter(Boolean) : [];
-    const list = sentences.slice(0, 5).map((s, idx) => `  ${idx + 1}. ${s.trim()}`).join('\n');
-    body = `- **Facts & Milestones:**\n${list || `  1. Events of Chapter ${chapterNum} concluded.`}\n- **Key Dialogue & Interactions:**\n  - Key dialogues and interactions in Chapter ${chapterNum}.\n- **Sensory & Atmospheric Anchors:**\n  - Atmospheric and environmental continuity preserved.\n- **End State:** Chapter ${chapterNum} concluded.`;
+    const facts = sentences.slice(0, 3).map((s) => s.trim()).join(' ') || `Events of Chapter ${chapterNum} concluded.`;
+    body = `- **Facts & Milestones:** ${facts}\n- **Key Dialogue & Interactions:** Key dialogues and interactions in Chapter ${chapterNum}.\n- **Sensory & Atmospheric Anchors:** Atmospheric continuity preserved.\n- **End State:** Chapter ${chapterNum} concluded.`;
   }
 
   // Strip redundant leading markdown header if generated by LLM
   body = body.replace(/^#+\s*Chapter\s+\d+[^\n]*\n+/i, '').replace(/^-\s*\*\*Chapter\s+\d+[^\n]*\n+/i, '').trim();
 
-  const cleanHeader = `- **Chapter ${chapterNum}${chapterTitle ? ` (${chapterTitle}):` : ':'}**`;
-  const newEntry = `${cleanHeader} ${body}`.trim();
+  const cleanHeader = `## Chapter ${chapterNum}${chapterTitle ? `: ${chapterTitle}` : ''}`;
+  const newEntry = `${cleanHeader}\n${body}`.trim();
 
-  // If chapter entry already exists in story-so-far.md (modern ## or - **), replace it; otherwise append
   const chapterBlockRegex = new RegExp(
-    `(^|\\n)(?:##\\s*Chapter\\s+${chapterNum}(?:\\s*\\([^)]+\\))?:?|-\\s*\\*\\*Chapter\\s+${chapterNum}(?:\\s*\\([^)]+\\))?:?\\*\\*)[\\s\\S]*?(?=(\\n(?:##\\s*Chapter\\s+\\d+|-\\s*\\*\\*Chapter\\s+\\d+))|$)`,
+    `(^|\\n)(?:##\\s*Chapter\\s+${chapterNum}(?:[:\\s\\(][^\\n]*)?|-\\s*\\*\\*Chapter\\s+${chapterNum}(?:\\s*\\([^)]+\\))?:?\\*\\*)[\\s\\S]*?(?=(\\n(?:##\\s*Chapter\\s+\\d+|-\\s*\\*\\*Chapter\\s+\\d+))|$)`,
     'i'
   );
 
@@ -430,12 +468,12 @@ export async function loadStorySoFar(cwd = process.cwd()) {
 }
 
 /**
- * Implements Requirement 5 & 6 sliding window for past chapters (Deterministic):
+ * Sliding window for past chapters (Deterministic):
  * - If currentChapterNum <= 1: returns empty strings
  * - If currentChapterNum == 2: sends Chapter 1 summary.md only
  * - If currentChapterNum >= 3:
  *   - Sends summary of chapter currentChapterNum - 1 in full
- *   - Sends pointers for chapters 1 to currentChapterNum - 2 from story-so-far.md
+ *   - Sends entries for chapters 1 to currentChapterNum - 2 from story-so-far.md
  */
 export async function loadStoryContextForChapter({
   currentChapterNum = 1,
@@ -450,7 +488,6 @@ export async function loadStoryContextForChapter({
 
   const projectDir = path.join(cwd, 'project');
 
-  // Chapter N - 1 summary (full 250 words)
   const prevNum = currentChapterNum - 1;
   const prevPadded = padChapter(prevNum);
   let previousChapterSummary = '';
@@ -466,12 +503,10 @@ export async function loadStoryContextForChapter({
     };
   }
 
-  // For currentChapterNum >= 3: extract pointers for chapters 1 .. N-2 from story-so-far.md
   let storySoFar = '';
   try {
     const fullStorySoFar = await loadStorySoFar(cwd);
     if (fullStorySoFar) {
-      // Support both modern structured blocks (## Chapter N) and legacy bullet points (- **Chapter N)
       const parts = fullStorySoFar.split(/(?=^##\s*Chapter\s+\d+|^-\s*\*\*Chapter\s+\d+)/mi);
       const matchedBlocks = [];
       for (const part of parts) {
@@ -489,7 +524,6 @@ export async function loadStoryContextForChapter({
     }
   } catch {}
 
-  // Fallback if story-so-far is empty: gather condensed summaries
   if (!storySoFar) {
     const fallbackPointers = [];
     for (let i = 1; i <= currentChapterNum - 2; i++) {
@@ -497,10 +531,10 @@ export async function loadStoryContextForChapter({
       try {
         const sumPath = path.join(projectDir, `chapter-${chPadded}`, 'summary.md');
         const text = await fs.readFile(sumPath, 'utf8');
-        fallbackPointers.push(`- **Chapter ${i}:** ${text.trim().slice(0, 150)}...`);
+        fallbackPointers.push(`## Chapter ${i}\n${text.trim().slice(0, 150)}...`);
       } catch {}
     }
-    storySoFar = fallbackPointers.join('\n');
+    storySoFar = fallbackPointers.join('\n\n');
   }
 
   return {
@@ -510,44 +544,60 @@ export async function loadStoryContextForChapter({
 }
 
 /**
- * Requirement 5: Context assembly for planning Beat K of Chapter N (Deterministic):
- * - Complete plan of Beat K-1 (if exists)
- * - Condensed plans of Beats 1 .. K-2 from .condensed/chapters/chapter-XX/plan.md
+ * Context assembly for planning Beat K of Chapter N (Deterministic):
+ * - Complete plan of Beat K-1 (if exists), stripped of HTML creativity comments
+ * - Condensed entries of Beats 1 .. K-2 from .condensed/chapters/chapter-XX/chapter-so-far.md
+ * - Optional next-beat (K+1) Facts-only foresight if Beat K+1 already exists in allBeatsInPlan
  */
 export async function loadPlanningContinuityContext({
   chapterNum,
   activeBeatNum = 1,
   allBeatsInPlan = [],
-  cwd = process.cwd()
+  cwd = process.cwd(),
+  includeNextBeatForesight = true
 }) {
-  if (activeBeatNum <= 1) {
-    return {
-      previousBeatPlan: null,
-      priorCondensedPlans: []
-    };
+  const allCondensed = await getCondensedChapterEntries(chapterNum, cwd);
+
+  let previousBeatPlan = null;
+  let priorCondensedPlans = [];
+
+  if (activeBeatNum > 1) {
+    const prevBeat = allBeatsInPlan.find((b) => b.num === activeBeatNum - 1);
+    if (prevBeat) {
+      const raw = prevBeat.rawBlock || `### Beat ${prevBeat.num}: ${prevBeat.title}\n- **Action:** ${prevBeat.action}\n- **Goal/Hook:** ${prevBeat.goalHook}`;
+      previousBeatPlan = stripCreativityMetadataComments(raw);
+    }
+
+    priorCondensedPlans = allCondensed
+      .filter((b) => b.num < activeBeatNum - 1)
+      .map((b) => formatCondensedBeatForPrompt(b));
   }
 
-  // Previous Beat (K - 1) in full detail
-  const prevBeat = allBeatsInPlan.find((b) => b.num === activeBeatNum - 1);
-  const previousBeatPlan = prevBeat ? (prevBeat.rawBlock || `### Beat ${prevBeat.num}: ${prevBeat.title}\n- **Action:** ${prevBeat.action}\n- **Goal/Hook:** ${prevBeat.goalHook}`) : null;
-
-  // Condensed plans for beats 1 .. K - 2
-  const allCondensed = await getCondensedBeatPlans(chapterNum, cwd);
-  const priorCondensedPlans = allCondensed
-    .filter((b) => b.num < activeBeatNum - 1)
-    .map((b) => b.text || `Beat ${b.num}: ${b.title}`);
+  let nextBeatCondensedPlan = null;
+  if (includeNextBeatForesight) {
+    const nextBeatRaw = allBeatsInPlan.find((b) => b.num === activeBeatNum + 1);
+    const nextCondensed = allCondensed.find((b) => b.num === activeBeatNum + 1);
+    if (nextCondensed) {
+      const facts = extractFactsOnlyFromCondensed(nextCondensed.text);
+      nextBeatCondensedPlan = `Beat ${nextCondensed.num} (${nextCondensed.title || nextBeatRaw?.title || 'Next Scene'}): ${facts}`;
+    } else if (nextBeatRaw) {
+      const act = (nextBeatRaw.beatOutline || nextBeatRaw.action || '').replace(/\s+/g, ' ').slice(0, 100).trim();
+      nextBeatCondensedPlan = `Beat ${nextBeatRaw.num} (${nextBeatRaw.title || 'Next Scene'}): ${act}${act.length >= 100 ? '...' : ''}`;
+    }
+  }
 
   return {
     previousBeatPlan,
-    priorCondensedPlans
+    priorCondensedPlans,
+    nextBeatCondensedPlan
   };
 }
 
 /**
- * Requirement 6: Context assembly for writing Beat K of Chapter N (Deterministic):
- * - Condensed prose for beats 1 .. K-1 from .condensed/chapters/chapter-XX/prose.md
- * - Verbatim trailing words (~200-350 words) from Beat K-1
- * - Next beat condensed plan (Beat K+1 from .condensed/chapters/chapter-XX/plan.md)
+ * Context assembly for writing Beat K of Chapter N (Deterministic):
+ * - Condensed entries for beats 1 .. K-1 from .condensed/chapters/chapter-XX/chapter-so-far.md
+ * - Verbatim trailing words (~350 words) from Beat K-1
+ * - Next beat Facts-only foresight (Beat K+1 from chapter-so-far.md)
  * - Is finale beat flag (if K is the last beat)
  */
 export async function loadWritingContinuityContext({
@@ -558,25 +608,23 @@ export async function loadWritingContinuityContext({
   chapterFile = null,
   tailWordLimit = 350
 }) {
-  const allCondensedProse = await getCondensedBeatProse(chapterNum, cwd);
-  const priorCondensedProse = allCondensedProse
+  const allCondensedEntries = await getCondensedChapterEntries(chapterNum, cwd);
+  const priorCondensedProse = allCondensedEntries
     .filter((b) => b.num < activeBeatNum)
-    .map((b) => b.text || `Beat ${b.num}: ${b.title}`);
+    .map((b) => formatCondensedBeatForPrompt(b));
 
-  // Next Beat (K + 1) condensed plan for foresight
+  // Next Beat (K + 1) Facts-only foresight (omits Dialogue & Sensory to avoid beat bleed and save tokens)
   let nextBeatCondensedPlan = null;
   const isFinaleBeat = activeBeatNum >= beatsList.length;
 
   if (!isFinaleBeat) {
-    const allCondensedPlans = await getCondensedBeatPlans(chapterNum, cwd);
-    const nextCondensed = allCondensedPlans.find((b) => b.num === activeBeatNum + 1);
+    const nextCondensed = allCondensedEntries.find((b) => b.num === activeBeatNum + 1);
+    const nextRaw = beatsList.find((b) => b.num === activeBeatNum + 1);
     if (nextCondensed) {
-      nextBeatCondensedPlan = nextCondensed.text;
-    } else {
-      const nextRaw = beatsList.find((b) => b.num === activeBeatNum + 1);
-      if (nextRaw) {
-        nextBeatCondensedPlan = `Beat ${nextRaw.num} (${nextRaw.title || 'Next Scene'}): ${(nextRaw.action || '').slice(0, 100).trim()}...`;
-      }
+      const factsOnly = extractFactsOnlyFromCondensed(nextCondensed.text);
+      nextBeatCondensedPlan = `Beat ${nextCondensed.num} (${nextCondensed.title || nextRaw?.title || 'Next Scene'}): ${factsOnly}`;
+    } else if (nextRaw) {
+      nextBeatCondensedPlan = `Beat ${nextRaw.num} (${nextRaw.title || 'Next Scene'}): ${(nextRaw.action || '').slice(0, 100).trim()}...`;
     }
   }
 
@@ -657,7 +705,6 @@ export async function condenseChapterProse({
   cwd = process.cwd(),
   config = {}
 }) {
-  // If chapter prose has beat markers, condense each beat into prose.md
   const markerRegex = /<!-- BEAT (\d+) -->/g;
   const matches = [...proseContent.matchAll(markerRegex)];
   if (matches.length > 0) {
@@ -677,8 +724,7 @@ export async function condenseChapterProse({
       });
     }
   } else {
-    // Only fallback if there are NO existing condensed beats for this chapter
-    const existing = await getCondensedBeatProse(chapterNum, cwd);
+    const existing = await getCondensedChapterEntries(chapterNum, cwd);
     if (existing.length === 0 && proseContent.trim()) {
       await saveCondensedBeatProse({
         chapterNum,
@@ -701,7 +747,7 @@ export async function loadCondensedBeats({
   groqClient = null,
   config = {}
 }) {
-  const allCondensed = await getCondensedBeatPlans(chapterNum, cwd);
+  const allCondensed = await getCondensedChapterEntries(chapterNum, cwd);
   const results = [];
   for (const b of beats) {
     if (excludeBeatNum !== null && b.num === excludeBeatNum) {
@@ -709,7 +755,7 @@ export async function loadCondensedBeats({
     }
     const found = allCondensed.find((cb) => cb.num === b.num);
     if (found && found.text) {
-      results.push(found.text);
+      results.push(formatCondensedBeatForPrompt(found));
     } else {
       const act = (b.action || '').replace(/\n+/g, ' ').slice(0, 100).trim();
       results.push(`Beat ${b.num} (${b.title || 'Scene'}): ${act}${act.length >= 100 ? '...' : ''}`);

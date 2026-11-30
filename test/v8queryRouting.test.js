@@ -47,22 +47,25 @@ test('RAG indexes .condensed files alongside story-bible, project, and conversat
     await fs.writeFile(path.join(tmpDir, 'story-bible', 'characters.md'), '# Kael\nA wanderer.', 'utf8');
     await fs.writeFile(path.join(tmpDir, 'project', 'chapter-01', 'chapter.md'), '# Chapter 1\nKael crossed the bridge.', 'utf8');
     await fs.writeFile(path.join(tmpDir, '.condensed', 'story-so-far.md'), '# Story So Far\n- Ch 1: Bridge crossed.', 'utf8');
-    await fs.writeFile(path.join(tmpDir, '.condensed', 'chapters', 'chapter-01', 'plan.md'), 'Beat 1: Crossing.', 'utf8');
-    await fs.writeFile(path.join(tmpDir, '.condensed', 'chapters', 'chapter-01', 'prose.md'), 'Beat 1: Kael crossed safely.', 'utf8');
+    await fs.writeFile(path.join(tmpDir, '.condensed', 'chapters', 'chapter-01', 'chapter-so-far.md'), '### Beat 1: Crossing\n- **Facts & Milestones:** Kael crossed safely.', 'utf8');
     await fs.writeFile(path.join(tmpDir, 'conversations', 'archive', 'session-1.md'), 'Discussed bridge fog.', 'utf8');
 
     const tracked = await getTrackedFiles(tmpDir);
     assert.ok(tracked.includes('story-bible/characters.md'));
     assert.ok(tracked.includes('project/chapter-01/chapter.md'));
     assert.ok(tracked.includes('.condensed/story-so-far.md'));
-    assert.ok(tracked.includes('.condensed/chapters/chapter-01/plan.md'));
-    assert.ok(tracked.includes('.condensed/chapters/chapter-01/prose.md'));
+    assert.ok(tracked.includes('.condensed/chapters/chapter-01/chapter-so-far.md'));
     assert.ok(tracked.includes('conversations/archive/session-1.md'));
 
     assert.deepEqual(determineSourceMetadata('.condensed/story-so-far.md'), {
       source_type: 'condensed-story-so-far',
       authority_tier: 2,
       chapter_num: 0
+    });
+    assert.deepEqual(determineSourceMetadata('.condensed/chapters/chapter-01/chapter-so-far.md'), {
+      source_type: 'condensed-chapter-so-far',
+      authority_tier: 2,
+      chapter_num: 1
     });
     assert.deepEqual(determineSourceMetadata('.condensed/chapters/chapter-01/plan.md'), {
       source_type: 'condensed-plan',

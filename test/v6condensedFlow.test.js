@@ -19,7 +19,7 @@ import {
 import { runPlanChapterWorkflow } from '../src/workflows/planChapter.js';
 import { runWriteChapterWorkflow } from '../src/workflows/writeChapter.js';
 
-test('1. Exact .condensed folder layout: only story-so-far.md and chapters/chapter-XX/{plan.md, prose.md}', async () => {
+test('1. Exact .condensed folder layout: only story-so-far.md and chapters/chapter-XX/chapter-so-far.md', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'quillbot-test-v6-layout-'));
   try {
     await ensureCondensedDirectories(tmpDir, 7);
@@ -37,7 +37,7 @@ test('1. Exact .condensed folder layout: only story-so-far.md and chapters/chapt
     } catch {}
     assert.equal(beatsDirExists, false, 'beats/ subfolder must NOT exist in .condensed chapter directory');
 
-    // Simulate saving beat plan and beat prose
+    // Simulate saving beat plan and beat prose into unified chapter-so-far.md
     await saveCondensedBeatPlan({
       chapterNum: 7,
       beatNum: 1,
@@ -55,13 +55,13 @@ test('1. Exact .condensed folder layout: only story-so-far.md and chapters/chapt
     });
 
     const entries = await fs.readdir(chDir);
-    assert.deepEqual(entries.sort(), ['plan.md', 'prose.md'], 'Chapter folder must strictly contain ONLY plan.md and prose.md');
+    assert.deepEqual(entries.sort(), ['chapter-so-far.md'], 'Chapter folder must strictly contain ONLY chapter-so-far.md');
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('2. saveCondensedBeatPlan and saveCondensedBeatProse invoke 20b model and format beats cleanly', async () => {
+test('2. saveCondensedBeatPlan and saveCondensedBeatProse invoke 20b model and update unified chapter-so-far.md cleanly', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'quillbot-test-v6-condense-'));
   try {
     const invoked = [];
@@ -69,10 +69,10 @@ test('2. saveCondensedBeatPlan and saveCondensedBeatProse invoke 20b model and f
       chatCompletion: async ({ model, workflow }) => {
         invoked.push({ model, workflow });
         if (workflow === 'CONDENSE_BEAT') {
-          return 'Beat 2 (The Vault): Jonathan opens the rusted seal with his father dagger.';
+          return '- **Facts & Milestones:** Jonathan opens the rusted seal with his father dagger.';
         }
         if (workflow === 'CONDENSE_BEAT_PROSE') {
-          return 'Beat 2 (The Vault): Jonathan forced the iron latch open and secured the ancient map.';
+          return '- **Facts & Milestones:** Jonathan forced the iron latch open and secured the ancient map.';
         }
         return 'Condensed fallback';
       }
@@ -88,7 +88,12 @@ test('2. saveCondensedBeatPlan and saveCondensedBeatProse invoke 20b model and f
       cwd: tmpDir
     });
 
-    // 2. Save Beat 2 Prose
+    const plans = await getCondensedBeatPlans(3, tmpDir);
+    assert.equal(plans.length, 1);
+    assert.equal(plans[0].num, 2);
+    assert.ok(plans[0].text.includes('Jonathan opens the rusted seal'));
+
+    // 2. Save Beat 2 Prose (overwrites Beat 2 in unified chapter-so-far.md)
     await saveCondensedBeatProse({
       chapterNum: 3,
       beatNum: 2,
@@ -104,16 +109,11 @@ test('2. saveCondensedBeatPlan and saveCondensedBeatProse invoke 20b model and f
     assert.equal(invoked[1].model, 'small', 'Must use 20B small model');
     assert.equal(invoked[1].workflow, 'CONDENSE_BEAT_PROSE');
 
-    // Verify stored content
-    const plans = await getCondensedBeatPlans(3, tmpDir);
-    assert.equal(plans.length, 1);
-    assert.equal(plans[0].num, 2);
-    assert.ok(plans[0].text.includes('Jonathan opens the rusted seal'));
-
     const proses = await getCondensedBeatProse(3, tmpDir);
     assert.equal(proses.length, 1);
     assert.equal(proses[0].num, 2);
     assert.ok(proses[0].text.includes('Jonathan forced the iron latch open'));
+    assert.equal(proses[0].text.includes('Jonathan opens the rusted seal'), false);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
@@ -314,7 +314,7 @@ test('5. updateStorySoFar appends or updates chapter pointers under 50 words', a
 
     const ssfPath = path.join(getCondensedDir(tmpDir), 'story-so-far.md');
     const ssf = await fs.readFile(ssfPath, 'utf8');
-    assert.ok(ssf.includes('- **Chapter 1 (The Ingress):**'));
+    assert.ok(ssf.includes('## Chapter 1: The Ingress'));
     assert.ok(ssf.includes('Jonathan secures the lost archive'));
 
     // Update Chapter 1
@@ -333,7 +333,7 @@ test('5. updateStorySoFar appends or updates chapter pointers under 50 words', a
     const updatedSsf = await fs.readFile(ssfPath, 'utf8');
     assert.ok(updatedSsf.includes('Updated pointers for Chapter 1'));
     // Ensure no duplicate entry for Chapter 1
-    const matches = updatedSsf.match(/- \*\*Chapter 1/g);
+    const matches = updatedSsf.match(/## Chapter 1/g);
     assert.equal(matches.length, 1, 'There must be strictly one entry per chapter in story-so-far.md');
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
@@ -390,12 +390,12 @@ test('6. Empty LLM responses fall back gracefully without creating empty entries
       groqClient: emptyGroq,
       cwd: tmpDir
     });
-    assert.ok(ssfResult.includes('- **Chapter 1 (The River Bank):**'));
+    assert.ok(ssfResult.includes('## Chapter 1: The River Bank'));
     assert.ok(ssfResult.includes('Debu searches along the river'));
     // Placeholder must be gone
     assert.ok(!ssfResult.includes('(No chapters written yet.)'));
-    // Must not be empty after colon
-    assert.ok(!ssfResult.includes('- **Chapter 1 (The River Bank):**\n'));
+    // Must not be empty after heading
+    assert.ok(!ssfResult.includes('## Chapter 1: The River Bank\n\n'));
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

@@ -69,7 +69,8 @@ test('2. saveCondensedBeatPlan saves and parses multi-part structured beat plan'
       cwd: tmpDir
     });
 
-    assert.ok(result.includes('Beat 1 (The Morning Ferry):'));
+    assert.ok(result.includes('### Beat 1: The Morning Ferry'));
+    assert.ok(!result.includes('Beat 1 (The Morning Ferry):'));
     assert.ok(result.includes('Facts & Milestones:'));
     assert.ok(result.includes('Key Dialogue & Interactions:'));
     assert.ok(result.includes('Sensory & Atmospheric Anchors:'));
@@ -130,7 +131,8 @@ A lantern flickered through the reeds from the patrol skiff.`;
     assert.ok(capturedUserContent.includes('The shallow hooghly waters hissed'));
 
     // Verify formatted result
-    assert.ok(result.includes('Beat 2 (Shallows Evasion):'));
+    assert.ok(result.includes('### Beat 2: Shallows Evasion'));
+    assert.ok(!result.includes('Beat 2 (Shallows Evasion):'));
     assert.ok(result.includes('Facts & Milestones:'));
     assert.ok(result.includes('Sensory & Atmospheric Anchors:'));
     assert.ok(result.includes('murky brown water'));
@@ -217,7 +219,7 @@ test('5. updateStorySoFar records structured sections and loadStoryContextForCha
       cwd: tmpDir
     });
 
-    assert.ok(ctx.storySoFar.includes('Chapter 1 (The Crossing):'));
+    assert.ok(ctx.storySoFar.includes('## Chapter 1: The Crossing'));
     assert.ok(ctx.storySoFar.includes('Facts & Milestones:'));
     assert.ok(ctx.storySoFar.includes('Key Dialogue & Interactions:'));
     assert.ok(ctx.storySoFar.includes('Sensory & Atmospheric Anchors:'));

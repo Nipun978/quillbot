@@ -17,6 +17,7 @@ import { createSpinner } from '../ui/renderer.js';
 import { promptReviewWorkflow, openInEditor } from '../ui/reviewPrompt.js';
 import { syncAllFiles } from '../rag/fileSync.js';
 import { ensureStdinRaw } from '../ui/ttyManager.js';
+import { navInput, navSelect, isEscapeBack, ESCAPE_BACK } from '../ui/navPrompt.js';
 import {
   loadStoryContextForChapter,
   loadCondensedBeats,
@@ -28,15 +29,24 @@ import {
   updateStorySoFar
 } from '../config/condensedManager.js';
 
+function stripCreativityComments(text = '') {
+  return String(text || '')
+    .replace(/<!--\s*(?:planning|beat)-creativity:[^>]*-->\s*\n?/gi, '')
+    .trim();
+}
+
 export function parseChapterPlanHeader(planContent = '') {
-  if (!planContent) return { title: '', chapterSummary: '', chapterInstructions: '' };
-  const titleMatch = planContent.match(/^#\s+(?:Chapter\s+\d+:\s*)?(.*?)$/m);
-  const summaryMatch = planContent.match(/##\s+Chapter Summary\s*\n([\s\S]*?)(?=\n##\s+|$)/i);
-  const instrMatch = planContent.match(/##\s+Chapter Instructions\s*\n([\s\S]*?)(?=\n##\s+|$)/i);
+  if (!planContent) return { title: '', chapterSummary: '', chapterInstructions: '', planningCreativity: '' };
+  const creatMatch = planContent.match(/<!--\s*planning-creativity:\s*([a-z\s-]+?)\s*-->/i);
+  const cleanContent = stripCreativityComments(planContent);
+  const titleMatch = cleanContent.match(/^#\s+(?:Chapter\s+\d+:\s*)?(.*?)$/m);
+  const summaryMatch = cleanContent.match(/##\s+Chapter Summary\s*\n([\s\S]*?)(?=\n##\s+|$)/i);
+  const instrMatch = cleanContent.match(/##\s+Chapter Instructions\s*\n([\s\S]*?)(?=\n##\s+|$)/i);
   return {
     title: titleMatch ? titleMatch[1].trim() : '',
     chapterSummary: summaryMatch ? summaryMatch[1].trim() : '',
-    chapterInstructions: instrMatch ? instrMatch[1].trim() : ''
+    chapterInstructions: instrMatch ? instrMatch[1].trim() : '',
+    planningCreativity: creatMatch ? creatMatch[1].toLowerCase().trim() : ''
   };
 }
 
@@ -72,12 +82,14 @@ export function parseBeatsFromPlan(planContent) {
     const start = indices[i].index;
     const end = i < indices.length - 1 ? indices[i + 1].index : lastBeatEndIndex;
     const fullBlock = beatsSection.slice(start, end).trim();
+    const beatCreatMatch = fullBlock.match(/<!--\s*beat-creativity:\s*([a-z\s-]+?)\s*-->/i);
+    const cleanBlock = stripCreativityComments(fullBlock);
 
-    const charsMatch = fullBlock.match(/(?:-\s*)?\*\*Characters:\*\*\s*([^\n\r]+)/i);
-    const settingMatch = fullBlock.match(/(?:-\s*)?\*\*(?:Setting|Location):\*\*\s*([^\n\r]+)/i);
-    const outlineMatch = fullBlock.match(/(?:-\s*)?\*\*(?:Beat Outline|Action):\*\*\s*([\s\S]*?)(?=(?:(?:-\s*)?\*\*(?:Author's Notes|Author Notes|Goal\/Hook|Beat Instructions|Instructions):\*\*)|$)/i);
-    const notesMatch = fullBlock.match(/(?:-\s*)?\*\*(?:Author's Notes|Author Notes|Goal\/Hook):\*\*\s*([\s\S]*?)(?=(?:(?:-\s*)?\*\*(?:Beat Instructions|Instructions):\*\*)|$)/i);
-    const instrMatch = fullBlock.match(/(?:-\s*)?\*\*(?:Beat Instructions|Instructions):\*\*\s*([\s\S]*?)$/i);
+    const charsMatch = cleanBlock.match(/(?:-\s*)?\*\*Characters:\*\*\s*([^\n\r]+)/i);
+    const settingMatch = cleanBlock.match(/(?:-\s*)?\*\*(?:Setting|Location):\*\*\s*([^\n\r]+)/i);
+    const outlineMatch = cleanBlock.match(/(?:-\s*)?\*\*(?:Beat Outline|Action):\*\*\s*([\s\S]*?)(?=(?:(?:-\s*)?\*\*(?:Author's Notes|Author Notes|Goal\/Hook|Beat Instructions|Instructions):\*\*)|$)/i);
+    const notesMatch = cleanBlock.match(/(?:-\s*)?\*\*(?:Author's Notes|Author Notes|Goal\/Hook):\*\*\s*([\s\S]*?)(?=(?:(?:-\s*)?\*\*(?:Beat Instructions|Instructions):\*\*)|$)/i);
+    const instrMatch = cleanBlock.match(/(?:-\s*)?\*\*(?:Beat Instructions|Instructions):\*\*\s*([\s\S]*?)$/i);
 
     const setting = settingMatch ? settingMatch[1].trim() : '';
     const outline = outlineMatch ? outlineMatch[1].trim() : '';
@@ -112,6 +124,7 @@ export function parseBeatsFromPlan(planContent) {
     beats.push({
       num: indices[i].beatNum,
       title: indices[i].title,
+      planningCreativity: beatCreatMatch ? beatCreatMatch[1].toLowerCase().trim() : '',
       characters: charsMatch ? charsMatch[1].trim() : '',
       location: setting,
       setting,
@@ -304,6 +317,9 @@ export async function runContinuityCritic({
   pastChapterSummaries = '',
   lastProseSnippet = '',
   planContent = '',
+  surroundingCondensedBeats = [],
+  chapterSummary = '',
+  beatClarifications = '',
   chapterInstructions = '',
   globalInstructions = '',
   groqClient,
@@ -316,11 +332,16 @@ export async function runContinuityCritic({
       .join('\n\n---\n\n');
   };
 
+  const surroundingContextBlock = surroundingCondensedBeats.length > 0
+    ? `Surrounding Beats (Condensed Continuity):\n${surroundingCondensedBeats.join('\n')}\n`
+    : (planContent ? `Full Plan:\n${stripCreativityComments(planContent)}\n` : '');
+
   const userPrompt = `### 1. TIER 1 STORY BIBLE CANON:
 ${formatChunks(tier1Chunks)}
 
 ### 2. PRECEDING SCENE CONTINUITY:
 ${pastChapterSummaries ? `Past Chapter Summaries:\n${pastChapterSummaries}\n` : ''}
+${chapterSummary ? `Current Chapter Summary:\n${chapterSummary}\n` : ''}
 ${lastProseSnippet ? `Verbatim Preceding Scene Tail:\n"...${lastProseSnippet}"\n` : '(Opening of chapter)'}
 
 ### 3. CHAPTER & BEAT WRITING INSTRUCTIONS:
@@ -329,15 +350,14 @@ ${beat?.instructions ? `Beat Instructions (Narrow & Specific to this Beat):\n${b
 ${globalInstructions ? `Global Writing Directives:\n${globalInstructions}\n` : ''}
 
 ### 4. TARGET BEAT PLAN & AUTHOR'S NOTES:
-${planContent ? `Full Plan:\n${planContent.trim()}\n` : ''}
-Target Beat to Verify: Beat ${beat?.num} (${beat?.title || ''})
+${surroundingContextBlock}Target Beat to Verify: Beat ${beat?.num} (${beat?.title || ''})
 Required Characters: ${beat?.characters || 'Unspecified'}
 Required Location: ${beat?.setting || beat?.location || 'Unspecified'}
 Beat Outline (Planned Actions & Spoken Dialogue):
 ${beat?.beatOutline || beat?.action || 'Unspecified'}
 Author's Notes (Author's Vision & Purpose for this Beat):
 ${beat?.authorNotes || beat?.goalHook || 'Unspecified'}
-
+${beatClarifications ? `Author Beat Clarifications:\n${beatClarifications}\n` : ''}
 ### 5. DRAFTED BEAT PROSE TO AUDIT:
 ${beatProse}
 
@@ -504,7 +524,7 @@ async function finalizeAcceptedBeat({
     cwd
   });
 
-  // Condense beat prose into .condensed/chapters/chapter-XX/prose.md
+  // Condense beat prose into .condensed/chapters/chapter-XX/chapter-so-far.md
   const condenseSpinner = createSpinner(`Condensing Beat ${beat.num} prose with 20B model...`).start();
   try {
     await saveCondensedBeatProse({
@@ -517,7 +537,7 @@ async function finalizeAcceptedBeat({
       cwd,
       config
     });
-    condenseSpinner.succeed(`Beat ${beat.num} prose condensed into .condensed/chapters/chapter-${padded}/prose.md`);
+    condenseSpinner.succeed(`Beat ${beat.num} prose condensed into .condensed/chapters/chapter-${padded}/chapter-so-far.md`);
   } catch (err) {
     condenseSpinner.fail(`Failed to condense Beat ${beat.num} prose: ${err.message}`);
   }
@@ -552,7 +572,6 @@ async function finalizeAcceptedBeat({
   // Interactive post-beat menu in TTY:
   if (process.stdin.isTTY) {
     ensureStdinRaw();
-    const { select } = await import('@inquirer/prompts');
     const writeChoices = [];
     if (nextBeatInPlan) {
       writeChoices.push({
@@ -568,7 +587,7 @@ async function finalizeAcceptedBeat({
 
     let postBeatAction = 'write_next';
     try {
-      postBeatAction = await select({
+      postBeatAction = await navSelect({
         message: `Beat ${beat.num} written. What would you like to do next?`,
         choices: writeChoices
       });
@@ -576,7 +595,7 @@ async function finalizeAcceptedBeat({
       postBeatAction = nextBeatInPlan ? 'write_next' : 'end_chapter';
     }
 
-    if (postBeatAction === 'pause') {
+    if (isEscapeBack(postBeatAction) || postBeatAction === 'pause') {
       console.log(chalk.yellow(`\nPaused after Beat ${beat.num}. Next beat is Beat ${beat.num + 1}. Resume anytime with /write ${chapterNum}`));
       return { done: true };
     }
@@ -645,12 +664,15 @@ export async function runWriteChapterWorkflow({
     ensureStdinRaw();
     if (process.stdin.isTTY) {
       try {
-        const { input } = await import('@inquirer/prompts');
         const state = await loadState(cwd);
-        const chInput = await input({
+        const chInput = await navInput({
           message: 'Enter chapter number to write:',
-          default: String(state.activeChapter || 1)
+          default: String(state.activeChapter || 1),
+          prefill: 'editable'
         });
+        if (isEscapeBack(chInput)) {
+          return;
+        }
         chapterNum = parseInt(chInput, 10);
       } catch {}
     }
@@ -720,70 +742,75 @@ export async function runWriteChapterWorkflow({
       console.log(chalk.bold.cyan(`\n  Chapter ${chapterNum} is already written (${beats.length} of ${beats.length} beats present).`));
       console.log(chalk.bold.yellow(`  Entering Chapter Edit Mode...`));
 
-      let editChoice = 'all_beats';
-      ensureStdinRaw();
-      if (process.stdin.isTTY) {
-        try {
-          const { select } = await import('@inquirer/prompts');
-          editChoice = await select({
-            message: `Chapter ${chapterNum} is already written. How would you like to edit it?`,
-            choices: [
-              { name: `1. Edit a specific beat (Choose Beat 1–${beats.length})`, value: 'single_beat' },
-              { name: `2. Revise full chapter beat-by-beat (sequential revision with prior drafts)`, value: 'all_beats' },
-              { name: `3. Full chapter manuscript edit (AI prompt generation or open in editor)`, value: 'full_manuscript' },
-              { name: `4. Re-generate canonical chapter summary & sync`, value: 'summary_only' },
-              { name: `← Cancel / Return`, value: 'cancel' }
-            ]
-          });
-        } catch {
-          editChoice = 'all_beats';
-        }
-      }
-
-      if (editChoice === 'cancel') {
-        return;
-      }
-      if (editChoice === 'summary_only') {
-        await generateChapterSummary({ chapterNum, chapterFile, summaryFile, groqClient, cwd, vectorStore, embedder, config });
-        return;
-      }
-      if (editChoice === 'single_beat') {
-        let chosenBeatNum = 1;
+      while (true) {
+        let editChoice = 'all_beats';
         ensureStdinRaw();
         if (process.stdin.isTTY) {
           try {
-            const { select } = await import('@inquirer/prompts');
-            chosenBeatNum = await select({
-              message: `Select beat in Chapter ${chapterNum} to edit:`,
-              choices: beats.map((b) => ({
-                name: `Beat ${b.num}: ${b.title}`,
-                value: b.num
-              }))
+            editChoice = await navSelect({
+              message: `Chapter ${chapterNum} is already written. How would you like to edit it?`,
+              choices: [
+                { name: `1. Edit a specific beat (Choose Beat 1–${beats.length})`, value: 'single_beat' },
+                { name: `2. Revise full chapter beat-by-beat (sequential revision with prior drafts)`, value: 'all_beats' },
+                { name: `3. Full chapter manuscript edit (AI prompt generation or open in editor)`, value: 'full_manuscript' },
+                { name: `4. Re-generate canonical chapter summary & sync`, value: 'summary_only' },
+                { name: `← Cancel / Return`, value: 'cancel' }
+              ]
             });
           } catch {
-            chosenBeatNum = 1;
+            editChoice = 'all_beats';
           }
         }
-        const matched = beats.find((b) => b.num === chosenBeatNum) || beats[0];
-        beatsToProcess = [matched];
-        targetBeatNum = matched.num;
-      } else if (editChoice === 'all_beats') {
-        beatsToProcess = beats;
-      } else if (editChoice === 'full_manuscript') {
-        await runFullChapterEditWorkflow({
-          chapterNum,
-          chapterFile,
-          planContent,
-          summaryFile,
-          groqClient,
-          vectorStore,
-          embedder,
-          reranker,
-          config,
-          cwd,
-          userInstruction
-        });
-        return;
+
+        if (isEscapeBack(editChoice) || editChoice === 'cancel') {
+          return;
+        }
+        if (editChoice === 'summary_only') {
+          await generateChapterSummary({ chapterNum, chapterFile, summaryFile, groqClient, cwd, vectorStore, embedder, config });
+          return;
+        }
+        if (editChoice === 'single_beat') {
+          let chosenBeatNum = 1;
+          ensureStdinRaw();
+          if (process.stdin.isTTY) {
+            try {
+              chosenBeatNum = await navSelect({
+                message: `Select beat in Chapter ${chapterNum} to edit:`,
+                choices: beats.map((b) => ({
+                  name: `Beat ${b.num}: ${b.title}`,
+                  value: b.num
+                }))
+              });
+            } catch {
+              chosenBeatNum = 1;
+            }
+          }
+          if (isEscapeBack(chosenBeatNum)) {
+            continue; // Back to editChoice menu!
+          }
+          const matched = beats.find((b) => b.num === chosenBeatNum) || beats[0];
+          beatsToProcess = [matched];
+          targetBeatNum = matched.num;
+          break;
+        } else if (editChoice === 'all_beats') {
+          beatsToProcess = beats;
+          break;
+        } else if (editChoice === 'full_manuscript') {
+          await runFullChapterEditWorkflow({
+            chapterNum,
+            chapterFile,
+            planContent,
+            summaryFile,
+            groqClient,
+            vectorStore,
+            embedder,
+            reranker,
+            config,
+            cwd,
+            userInstruction
+          });
+          return;
+        }
       }
     } else {
       console.log(chalk.bold.cyan(`\n  Writing Chapter ${chapterNum} Beat-by-Beat (${beats.length} Beats Total)`));
@@ -816,8 +843,7 @@ export async function runWriteChapterWorkflow({
     ensureStdinRaw();
     if (isRevision && !userInstruction && process.stdin.isTTY) {
       try {
-        const { select } = await import('@inquirer/prompts');
-        beatEditMode = await select({
+        beatEditMode = await navSelect({
           message: `Beat ${beat.num} prose already exists. How would you like to edit it?`,
           choices: [
             { name: '1. Generate with additional prompt (AI revision with instructions)', value: 'generate_prompt' },
@@ -828,6 +854,14 @@ export async function runWriteChapterWorkflow({
       } catch {
         beatEditMode = 'generate_prompt';
       }
+    }
+
+    if (isEscapeBack(beatEditMode)) {
+      if (isTargetedBeat) {
+        return;
+      }
+      b = Math.max(-1, b - 2);
+      continue;
     }
 
     if (beatEditMode === 'skip') {
@@ -851,6 +885,10 @@ export async function runWriteChapterWorkflow({
         model: config.models?.large || 'openai/gpt-oss-120b'
       });
 
+      if (review.action === 'back') {
+        b--;
+        continue;
+      }
       if (review.action === 'pause') {
         if (!isTargetedBeat) {
           await setActiveBeat(chapterNum, beat.num, cwd);
@@ -891,11 +929,16 @@ export async function runWriteChapterWorkflow({
     ensureStdinRaw();
     if (isRevision && !beatEditNotes && process.stdin.isTTY) {
       try {
-        const { input } = await import('@inquirer/prompts');
-        beatEditNotes = await input({
+        const ans = await navInput({
           message: `Enter edit/improvement instructions for Beat ${beat.num} (Press Enter for literary polish & depth):`,
-          default: ''
+          default: '',
+          prefill: 'editable'
         });
+        if (isEscapeBack(ans)) {
+          b--;
+          continue;
+        }
+        beatEditNotes = ans;
       } catch {}
     }
 
@@ -1138,6 +1181,13 @@ ${isRevision ? `Write the revised and improved narrative prose for Beat ${beat.n
             previousChapterSummary ? `### Chapter ${chapterNum - 1} Summary:\n${previousChapterSummary}` : ''
           ].filter(Boolean).join('\n\n');
 
+          const surroundingCondensedBeats = await loadCondensedBeats({
+            chapterNum,
+            beats,
+            excludeBeatNum: beat.num,
+            cwd
+          });
+
           criticResult = await runContinuityCritic({
             beatProse,
             beat,
@@ -1145,7 +1195,9 @@ ${isRevision ? `Write the revised and improved narrative prose for Beat ${beat.n
             tier2Chunks: tier2,
             pastChapterSummaries: pastSummariesForCritic,
             lastProseSnippet: activeLastSnippet,
-            planContent,
+            surroundingCondensedBeats,
+            chapterSummary,
+            beatClarifications,
             chapterInstructions,
             globalInstructions: globalInstructionsBlock,
             groqClient,
@@ -1235,6 +1287,13 @@ ${isRevision ? `Write the revised and improved narrative prose for Beat ${beat.n
         break;
       } else if (review.action === 'retry') {
         retryFeedback = review.feedback || 'Improve prose flow, pacing, and sensory engagement.';
+      } else if (review.action === 'back') {
+        console.log(chalk.yellow(`\nBeat ${beat.num} prose draft discarded.`));
+        if (isRevision && !userInstruction && process.stdin.isTTY) {
+          b--;
+          break;
+        }
+        return;
       } else if (review.action === 'pause') {
         if (!isTargetedBeat) {
           await setActiveBeat(chapterNum, beat.num, cwd);
@@ -1350,8 +1409,7 @@ export async function runFullChapterEditWorkflow({
   ensureStdinRaw();
   if (!userInstruction && process.stdin.isTTY) {
     try {
-      const { select } = await import('@inquirer/prompts');
-      fullManuscriptEditMode = await select({
+      fullManuscriptEditMode = await navSelect({
         message: `Chapter ${chapterNum} manuscript already exists. How would you like to edit it?`,
         choices: [
           { name: '1. Generate with additional prompt (AI editorial pass on full manuscript)', value: 'generate_prompt' },
@@ -1364,7 +1422,7 @@ export async function runFullChapterEditWorkflow({
     }
   }
 
-  if (fullManuscriptEditMode === 'cancel') {
+  if (isEscapeBack(fullManuscriptEditMode) || fullManuscriptEditMode === 'cancel') {
     return;
   }
 
@@ -1395,7 +1453,7 @@ export async function runFullChapterEditWorkflow({
     if (beatsMap.size > 0) {
       await fs.writeFile(chapterFile, serializeChapterBeats(header, beatsMap), 'utf8');
 
-      // Re-condense revised beats into .condensed/chapters/chapter-XX/prose.md
+      // Re-condense revised beats into .condensed/chapters/chapter-XX/chapter-so-far.md
       const condenseSpinner = createSpinner(`Re-condensing ${beatsMap.size} revised beats with 20B model...`).start();
       try {
         for (const [beatNum, beatProse] of beatsMap.entries()) {
@@ -1411,7 +1469,7 @@ export async function runFullChapterEditWorkflow({
             config
           });
         }
-        condenseSpinner.succeed(`Revised beats condensed into .condensed/chapters/chapter-${padded}/prose.md`);
+        condenseSpinner.succeed(`Revised beats condensed into .condensed/chapters/chapter-${padded}/chapter-so-far.md`);
       } catch (err) {
         condenseSpinner.fail(`Failed to re-condense revised beats: ${err.message}`);
       }
@@ -1426,11 +1484,15 @@ export async function runFullChapterEditWorkflow({
   ensureStdinRaw();
   if (!editInstructions && process.stdin.isTTY) {
     try {
-      const { input } = await import('@inquirer/prompts');
-      editInstructions = await input({
+      const ans = await navInput({
         message: `Enter editorial instructions for Chapter ${chapterNum} (Press Enter for literary polish):`,
-        default: 'Enhance narrative momentum, deepen sensory atmosphere, polish dialogue cadence, and heighten dramatic stakes.'
+        default: 'Enhance narrative momentum, deepen sensory atmosphere, polish dialogue cadence, and heighten dramatic stakes.',
+        prefill: 'editable'
       });
+      if (isEscapeBack(ans)) {
+        return;
+      }
+      editInstructions = ans;
     } catch {}
   }
   if (!editInstructions) {
@@ -1478,7 +1540,7 @@ export async function runFullChapterEditWorkflow({
   const systemPrompt = `${hierarchyXml}
 
 <chapter_plan>
-${planContent ? planContent.trim() : '(No beat plan)'}
+${planContent ? stripCreativityComments(planContent) : '(No beat plan)'}
 </chapter_plan>
 
 <writing_style_rules>
@@ -1555,7 +1617,7 @@ Revise and polish Chapter ${chapterNum} according to the editorial direction. El
     if (beatsMap.size > 0) {
       await fs.writeFile(chapterFile, serializeChapterBeats(header, beatsMap), 'utf8');
 
-      // Re-condense revised beats into .condensed/chapters/chapter-XX/prose.md
+      // Re-condense revised beats into .condensed/chapters/chapter-XX/chapter-so-far.md
       const condenseSpinner = createSpinner(`Re-condensing ${beatsMap.size} revised beats with 20B model...`).start();
       try {
         for (const [beatNum, beatProse] of beatsMap.entries()) {
@@ -1571,7 +1633,7 @@ Revise and polish Chapter ${chapterNum} according to the editorial direction. El
             config
           });
         }
-        condenseSpinner.succeed(`Revised beats condensed into .condensed/chapters/chapter-${padded}/prose.md`);
+        condenseSpinner.succeed(`Revised beats condensed into .condensed/chapters/chapter-${padded}/chapter-so-far.md`);
       } catch (err) {
         condenseSpinner.fail(`Failed to re-condense revised beats: ${err.message}`);
       }

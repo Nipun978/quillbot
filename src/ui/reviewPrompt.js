@@ -18,6 +18,7 @@ import {
 import { input } from '@inquirer/prompts';
 import chalk from 'chalk';
 import { ensureStdinRaw, suspendStdinProtection } from './ttyManager.js';
+import { isEscapeKey, navInput, isEscapeBack } from './navPrompt.js';
 
 export const hotkeySelect = createPrompt((config, done) => {
   const { message, choices = [], cooldownSeconds = 0, isPaid = false } = config;
@@ -48,6 +49,12 @@ export const hotkeySelect = createPrompt((config, done) => {
   }, []);
 
   useKeypress((key, rl) => {
+    // 0. Esc key: return back
+    if (isEscapeKey(key)) {
+      done('back');
+      return;
+    }
+
     // 1. Developer / Paid Plan: Spacebar skips cooldown instantly for accept and retry
     if (isPaid && isSpaceKey(key) && countRef.current > 0) {
       countRef.current = 0;
@@ -113,7 +120,7 @@ export const hotkeySelect = createPrompt((config, done) => {
       return isSelected ? chalk.cyan.bold(`${pointer}${displayName}`) : `${pointer}${displayName}`;
     }),
     notice ? notice : '',
-    chalk.dim(`\nPress hotkey [${choices.filter((c) => c.key).map((c) => c.key.toUpperCase()).join('/')}] or ↑↓ navigate • ⏎ select`)
+    chalk.dim(`\nPress hotkey [${choices.filter((c) => c.key).map((c) => c.key.toUpperCase()).join('/')}] or ↑↓ navigate • ⏎ select • Esc back`)
   ].filter(Boolean);
 
   return lines.join('\n');
@@ -200,6 +207,7 @@ export async function promptReviewWorkflow({
   draftContent = '',
   itemLabel = 'draft',
   allowPause = true,
+  allowCreativityChange = false,
   preferredEditor = '',
   criticIssues = [],
   cooldownSeconds = undefined,
@@ -251,6 +259,14 @@ export async function promptReviewWorkflow({
     });
   }
 
+  if (allowCreativityChange) {
+    choices.push({
+      key: 'c',
+      name: '[C]reativity - Change planning creativity level & regenerate',
+      value: 'change_creativity'
+    });
+  }
+
   if (allowPause) {
     choices.push({ key: 'p', name: '[P]ause  - Save progress and return to prompt', value: 'pause' });
   }
@@ -274,6 +290,14 @@ export async function promptReviewWorkflow({
     return { action: 'accept', content: draftContent };
   }
 
+  if (action === 'change_creativity') {
+    return { action: 'change_creativity', content: draftContent };
+  }
+
+  if (action === 'back') {
+    return { action: 'back', content: draftContent };
+  }
+
   if (action === 'fix_critic') {
     let targetIssues = criticIssues;
 
@@ -281,10 +305,27 @@ export async function promptReviewWorkflow({
       ensureStdinRaw();
       let issueSelection = '';
       try {
-        issueSelection = await input({
+        issueSelection = await navInput({
           message: `Select issue numbers to fix (e.g. "1 2 6", "1-4", or "all" [default: all]):`,
           default: 'all'
         });
+        if (isEscapeBack(issueSelection)) {
+          const updatedElapsed = Math.floor((Date.now() - reviewStartTime) / 1000);
+          const updatedRemaining = Math.max(0, effectiveCooldown - updatedElapsed);
+          return promptReviewWorkflow({
+            draftContent,
+            itemLabel,
+            allowPause,
+            allowCreativityChange,
+            preferredEditor,
+            criticIssues,
+            cooldownSeconds: updatedRemaining,
+            isPaid: effectiveIsPaid,
+            quotaManager,
+            config,
+            model
+          });
+        }
       } catch {
         issueSelection = 'all';
       }
@@ -311,10 +352,27 @@ export async function promptReviewWorkflow({
   }
 
   if (action === 'retry') {
-    const feedback = await input({
+    const feedback = await navInput({
       message: 'Enter revision feedback for regeneration:'
     });
-    return { action: 'retry', content: draftContent, feedback: feedback.trim() };
+    if (isEscapeBack(feedback)) {
+      const updatedElapsed = Math.floor((Date.now() - reviewStartTime) / 1000);
+      const updatedRemaining = Math.max(0, effectiveCooldown - updatedElapsed);
+      return promptReviewWorkflow({
+        draftContent,
+        itemLabel,
+        allowPause,
+        allowCreativityChange,
+        preferredEditor,
+        criticIssues,
+        cooldownSeconds: updatedRemaining,
+        isPaid: effectiveIsPaid,
+        quotaManager,
+        config,
+        model
+      });
+    }
+    return { action: 'retry', content: draftContent, feedback: (feedback || '').trim() };
   }
 
   if (action === 'edit') {
@@ -351,6 +409,7 @@ export async function promptReviewWorkflow({
         draftContent: edited,
         itemLabel,
         allowPause,
+        allowCreativityChange,
         preferredEditor,
         criticIssues,
         cooldownSeconds: updatedRemaining,
@@ -361,13 +420,14 @@ export async function promptReviewWorkflow({
       });
     }
 
-    if (postEditAction === 'discard') {
+    if (postEditAction === 'discard' || postEditAction === 'back') {
       const updatedElapsed = Math.floor((Date.now() - reviewStartTime) / 1000);
       const updatedRemaining = Math.max(0, effectiveCooldown - updatedElapsed);
       return promptReviewWorkflow({
         draftContent,
         itemLabel,
         allowPause,
+        allowCreativityChange,
         preferredEditor,
         criticIssues,
         cooldownSeconds: updatedRemaining,

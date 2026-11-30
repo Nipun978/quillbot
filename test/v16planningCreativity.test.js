@@ -85,6 +85,13 @@ test('3. buildPlanningCreativityDirective guides purposeful sensory grounding an
 
   const highlyExpressiveDirective = buildPlanningCreativityDirective('highly expressive');
   assert.match(highlyExpressiveDirective, /Vivid Atmospheric & Sensory Immersion/i);
+  assert.match(highlyExpressiveDirective, /Dramatic Tension & Micro-Turns/i);
+  assert.match(highlyExpressiveDirective, /Dialogue & Silence/i);
+
+  // Header scope omits Beat Outline step instructions and provides chapter-level framing
+  const headerDirective = buildPlanningCreativityDirective('expressive', 'header');
+  assert.match(headerDirective, /CHAPTER FOUNDATION CREATIVITY DIRECTIVE/i);
+  assert.doesNotMatch(headerDirective, /sequential numbered points/i);
 });
 
 test('4. buildCreativityDirective enforces strict plan-bound prose and bans ungrounded physical inventions', () => {
