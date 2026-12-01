@@ -11,11 +11,12 @@ import {
   buildCreativityDirective
 } from '../llm/prompts.js';
 import { createSpinner, printMarkdown } from '../ui/renderer.js';
-import { promptReviewWorkflow, openInEditor, hotkeySelect } from '../ui/reviewPrompt.js';
+import { openInEditor, hotkeySelect } from '../ui/reviewPrompt.js';
 import { syncAllFiles } from '../rag/fileSync.js';
-import { saveConfig, updateInstructionsFile, enhanceWritingStyleWithAi, getCreativityTemperatures, getExecutionProfile } from '../config/configManager.js';
+import { saveConfig, updateInstructionsFile, enhanceWritingStyleWithAi, getExecutionProfile } from '../config/configManager.js';
 import { ensureCondensedDirectories } from '../config/condensedManager.js';
 import { ensureStdinRaw } from '../ui/ttyManager.js';
+import { resolveUiAdapter, isEscapeBack } from '../ui/uiAdapter.js';
 
 async function generateCondensedSummary(text, label, groqClient, temperature = 0.2) {
   if (!text || !groqClient) {
@@ -75,11 +76,15 @@ export async function promptAndIngestReferenceMaterials({
   cwd = process.cwd(),
   vectorStore,
   embedder,
-  config = {}
+  config = {},
+  ui = null
 }) {
   const isPaid = config?.apiTier === 'paid' || config?.apiTier === 'developer';
   if (!isPaid) {
     return [];
+  }
+  if (ui && typeof ui.promptReferenceMaterials === 'function') {
+    return ui.promptReferenceMaterials({ cwd, vectorStore, embedder, config });
   }
 
   const refDir = path.join(cwd, 'story-bible', 'references');
@@ -210,37 +215,148 @@ export async function promptAndIngestReferenceMaterials({
   return ingestedFiles;
 }
 
+async function generateAndReviewBibleDoc({
+  activeUi,
+  stepLabel,
+  spinnerText,
+  successText,
+  failPrefix,
+  previewHeader,
+  itemLabel,
+  targetPath,
+  fileName,
+  systemPrompt,
+  buildUserPrompt,
+  defaultFeedback,
+  planTemp,
+  sessionId,
+  workflow,
+  groqClient,
+  config,
+  cwd
+}) {
+  activeUi.notify('cyan', `\n  ${stepLabel}`);
+  let content = '';
+  let accepted = false;
+  let feedback = '';
+  const largeModel = config.models?.large || 'openai/gpt-oss-120b';
+  const isPaid = config?.apiTier === 'paid' || config?.apiTier === 'developer';
+
+  while (!accepted) {
+    const spinner = activeUi.spinner(spinnerText).start();
+    try {
+      const userPrompt = buildUserPrompt(feedback);
+
+      if (groqClient?.quotaManager) {
+        const cd = config?.cooldownSeconds !== undefined ? config.cooldownSeconds : (activeUi.isInteractive ? 45 : 0);
+        await groqClient.quotaManager.enforceGenerationCooldown({
+          cooldownSeconds: cd,
+          isPaid,
+          onWait: activeUi.createCooldownHandler?.({ isPaid, model: largeModel, reason: 'cooldown' }),
+          signal: activeUi.signal
+        });
+      }
+
+      content = await groqClient.chatCompletion({
+        model: 'large',
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt }
+        ],
+        temperature: planTemp,
+        sessionId,
+        workflow
+      });
+
+      spinner.succeed(successText);
+      if (groqClient?.quotaManager) {
+        groqClient.quotaManager.recordGenerationEnd();
+      }
+    } catch (err) {
+      spinner.fail(`${failPrefix}: ${err.message}`);
+      return { aborted: true, content: '' };
+    }
+
+    activeUi.printPreview(previewHeader, content);
+
+    const review = await activeUi.reviewDraft({
+      draftContent: content,
+      targetPath: `story-bible/${fileName}`,
+      itemLabel,
+      allowPause: !activeUi.isCli,
+      preferredEditor: config.editor,
+      quotaManager: groqClient?.quotaManager,
+      config,
+      model: largeModel
+    });
+
+    if (review.action === 'accept') {
+      content = review.content.trim();
+      accepted = true;
+      await fs.writeFile(targetPath, content, 'utf8');
+      activeUi.notify('success', `✓ Saved story-bible/${fileName}`);
+      activeUi.emitMeta('files_changed', { paths: [`story-bible/${fileName}`] });
+    } else if (review.action === 'retry') {
+      feedback = review.feedback || defaultFeedback;
+    } else if (review.action === 'back' || review.action === 'pause' || review.action === 'cancel') {
+      activeUi.notify('warn', `\nPaused / cancelled during story-bible/${fileName}.`);
+      return { aborted: true, content: '' };
+    }
+  }
+
+  return { aborted: false, content };
+}
+
 export async function runInitProjectWorkflow({
   cwd = process.cwd(),
   groqClient,
   vectorStore,
   embedder,
   config,
-  synopsis: initialSynopsis = ''
+  synopsis: initialSynopsis = '',
+  ui = null
 }) {
-  console.log(chalk.bold.cyan('\n  /init: Step-by-Step Story Bible Generator'));
-  console.log(chalk.dim(`  Project: ${chalk.green(config.projectTitle || 'Untitled Novel')}`));
-  console.log(chalk.dim('  Quillbot will generate each Story Bible file sequentially with human-in-the-loop review.\n'));
+  const activeUi = resolveUiAdapter(ui);
+  activeUi.notify('cyan', '\n  /init: Step-by-Step Story Bible Generator');
+  activeUi.notify('dim', `  Project: ${config.projectTitle || 'Untitled Novel'}`);
+  activeUi.notify('dim', '  Quillbot will generate each Story Bible file sequentially with human-in-the-loop review.\n');
 
   // 1. Setup Title & Writing Style if needed
   if (!config.projectTitle || !config.writingStyle) {
-    ensureStdinRaw();
-    const projectTitle = await input({
-      message: 'Project / Novel Title:',
-      default: config.projectTitle || 'Untitled Novel'
-    });
+    const projectTitle = activeUi.isCli
+      ? await (async () => {
+          ensureStdinRaw();
+          return input({
+            message: 'Project / Novel Title:',
+            default: config.projectTitle || 'Untitled Novel'
+          });
+        })()
+      : await activeUi.promptText({
+          message: 'Project / Novel Title:',
+          defaultValue: config.projectTitle || 'Untitled Novel',
+          allowBack: false
+        });
+    if (isEscapeBack(projectTitle)) return;
 
-    const writingStyle = await input({
-      message: 'Writing Style Preferences (e.g. POV, tone, pacing, prose style):',
-      default: config.writingStyle || 'Third-person limited, atmospheric, psychologically nuanced, sensory-rich prose'
-    });
+    const writingStyle = activeUi.isCli
+      ? await input({
+          message: 'Writing Style Preferences (e.g. POV, tone, pacing, prose style):',
+          default: config.writingStyle || 'Third-person limited, atmospheric, psychologically nuanced, sensory-rich prose'
+        })
+      : await activeUi.promptText({
+          message: 'Writing Style Preferences (e.g. POV, tone, pacing, prose style):',
+          defaultValue: config.writingStyle || 'Third-person limited, atmospheric, psychologically nuanced, sensory-rich prose',
+          multiline: true,
+          allowBack: false
+        });
+    if (isEscapeBack(writingStyle)) return;
 
-    config.projectTitle = projectTitle.trim() || 'Untitled Novel';
-    config.writingStyle = writingStyle.trim() || config.writingStyle;
+    config.projectTitle = String(projectTitle || '').trim() || 'Untitled Novel';
+    config.writingStyle = String(writingStyle || '').trim() || config.writingStyle;
 
     // Requirement 1: Stylize user writing instructions using 20B model under 100 words
     if (config.groqApiKey) {
-      const styleSpinner = createSpinner('Stylizing global writing instructions with 20B model (< 100 words)...').start();
+      const styleSpinner = activeUi.spinner('Stylizing global writing instructions with 20B model (< 100 words)...').start();
       try {
         config.enhancedWritingStyle = await enhanceWritingStyleWithAi({
           projectTitle: config.projectTitle,
@@ -267,7 +383,7 @@ export async function runInitProjectWorkflow({
     config.writingStyle &&
     (!config.enhancedWritingStyle || config.enhancedWritingStyle.trim() === config.writingStyle.trim())
   ) {
-    const styleSpinner = createSpinner('Stylizing global writing instructions with 20B model (< 100 words)...').start();
+    const styleSpinner = activeUi.spinner('Stylizing global writing instructions with 20B model (< 100 words)...').start();
     try {
       const enhanced = await enhanceWritingStyleWithAi({
         projectTitle: config.projectTitle,
@@ -295,23 +411,32 @@ export async function runInitProjectWorkflow({
 
   let synopsis = initialSynopsis;
   if (!synopsis) {
-    ensureStdinRaw();
-    synopsis = await input({
-      message: 'Paste or type your story premise / synopsis:'
-    });
+    if (activeUi.isCli) {
+      ensureStdinRaw();
+      synopsis = await input({
+        message: 'Paste or type your story premise / synopsis:'
+      });
+    } else {
+      synopsis = await activeUi.promptText({
+        message: 'Paste or describe your story premise / synopsis:',
+        multiline: true,
+        placeholder: 'Describe your protagonist, setting, core conflict, and key turning points...'
+      });
+      if (isEscapeBack(synopsis)) return;
+    }
   }
 
   if (!synopsis || !synopsis.trim()) {
-    console.log(chalk.yellow('No synopsis provided. Aborting /init.'));
+    activeUi.notify('warn', 'No synopsis provided. Aborting /init.');
     return;
   }
 
   // Step 0: Generate open clarifying questions using 120B model at high reasoning before Bible generation
   let authorClarifications = '';
   if (config.groqApiKey) {
-    console.log(chalk.bold.cyan('\n  Analyzing synopsis and formulating clarifying questions (120B model)...'));
+    activeUi.notify('cyan', '\n  Analyzing synopsis and formulating clarifying questions (120B model)...');
     const questionsProfile = getExecutionProfile('INIT_QUESTIONS', config);
-    const qSpinner = createSpinner('Generating targeted open questions on premise & stakes...').start();
+    const qSpinner = activeUi.spinner('Generating targeted open questions on premise & stakes...').start();
     let questionsDraft = '';
     try {
       const qPrompt = `Project Title: ${config.projectTitle || 'Untitled Novel'}
@@ -339,17 +464,25 @@ ${synopsis.trim()}`;
     }
 
     if (questionsDraft && questionsDraft.trim()) {
-      console.log(chalk.cyan('Opening questions in your editor for clarifications. Answer what you wish, then save and close.'));
+      activeUi.notify('cyan', activeUi.isCli
+        ? 'Opening questions in your editor for clarifications. Answer what you wish, then save and close.'
+        : 'Clarifying questions opened in the Center Editor. Answer what you wish and click Submit (or Skip).');
       try {
-        const answeredQuestions = await openInEditor(questionsDraft, config.editor);
-        if (answeredQuestions && answeredQuestions.trim() && answeredQuestions.trim() !== questionsDraft.trim()) {
-          authorClarifications = answeredQuestions.trim();
-          console.log(chalk.green('✓ Author clarifications saved. Incorporating into Story Bible generation.'));
+        const editRes = await activeUi.editDocument({
+          kind: 'clarifications',
+          title: `Story Clarifications: ${config.projectTitle || 'Novel'}`,
+          content: questionsDraft,
+          preferredEditor: config.editor,
+          helpText: 'Answer below each **Author Answer:** line, then click Submit & Continue (or Skip).'
+        });
+        if (editRes.submitted && editRes.content && editRes.content.trim() && editRes.content.trim() !== questionsDraft.trim()) {
+          authorClarifications = editRes.content.trim();
+          activeUi.notify('success', '✓ Author clarifications saved. Incorporating into Story Bible generation.');
         } else {
-          console.log(chalk.dim('No additional clarifications entered. Continuing with original synopsis.'));
+          activeUi.notify('dim', 'No additional clarifications entered. Continuing with original synopsis.');
         }
       } catch (err) {
-        console.log(chalk.yellow(`Could not open editor (${err.message}). Continuing with original synopsis.`));
+        activeUi.notify('warn', `Could not open editor (${err.message}). Continuing with original synopsis.`);
       }
     }
   }
@@ -365,22 +498,19 @@ ${synopsis.trim()}`;
       cwd,
       vectorStore,
       embedder,
-      config
+      config,
+      ui: activeUi
     });
   }
 
   const referenceContext = await loadReferenceMaterialsContext(cwd, config);
   if (referenceContext && isPaid) {
-    console.log(chalk.cyan('Incorporating author reference material(s) into Story Bible generation.'));
+    activeUi.notify('cyan', 'Incorporating author reference material(s) into Story Bible generation.');
   }
 
   const fidelityDirective = (isPaid && referenceContext)
     ? '(Fidelity Directive: Strict zero-hallucination. Record ONLY events, factions, and constraints explicitly present in the synopsis, author clarifications, or author reference materials. For omitted categories, state "Not specified by author".)'
     : '(Fidelity Directive: Strict zero-hallucination. Record ONLY events, factions, and constraints explicitly present in the synopsis or author clarifications. For omitted categories, state "Not specified by author".)';
-
-  const activeStyle = config.enhancedWritingStyle
-    ? config.enhancedWritingStyle.trim()
-    : (config.writingStyle || '');
 
   const creativity = config?.generation?.creativity || config?.creativity || 'off';
   const creativityDirective = buildCreativityDirective(creativity);
@@ -388,352 +518,135 @@ ${synopsis.trim()}`;
   const planTemp = execProfile.temperaturePlan;
   const summaryTemp = execProfile.temperatureSummaries;
 
-  // -------------------------------------------------------------
+  const basePromptHeader = `Project Title: ${config.projectTitle}
+Thematic Tone & Setting Palette:
+${config.writingStyle || 'Atmospheric, grounded, psychologically nuanced'}
+(Format Directive: Maintain strictly objective, third-person archival prose. Do NOT write in first-person 'I'.)
+${fidelityDirective}
+
+Story Synopsis:
+${synopsis.trim()}
+${authorClarifications ? `\n<author_clarifications>\n${authorClarifications}\n</author_clarifications>` : ''}${isPaid && referenceContext ? `\n<author_reference_materials>\n${referenceContext}\n</author_reference_materials>` : ''}`;
+
   // STEP 1: plot-overview.md
-  // -------------------------------------------------------------
-  console.log(chalk.bold.cyan('\n  [1/4] Generating Plot Overview (story-bible/plot-overview.md)...'));
-  let overviewContent = '';
-  let overviewAccepted = false;
-  let overviewFeedback = '';
+  const overviewRes = await generateAndReviewBibleDoc({
+    activeUi,
+    stepLabel: '[1/4] Generating Plot Overview (story-bible/plot-overview.md)...',
+    spinnerText: 'Drafting plot overview in paragraph format...',
+    successText: 'Plot Overview generated.',
+    failPrefix: 'Failed to generate plot overview',
+    previewHeader: '--- Plot Overview Preview ---',
+    itemLabel: 'Plot Overview (plot-overview.md)',
+    targetPath: path.join(bibleDir, 'plot-overview.md'),
+    fileName: 'plot-overview.md',
+    systemPrompt: INIT_OVERVIEW_SYSTEM_PROMPT,
+    buildUserPrompt: (fb) => `${basePromptHeader}\n\n${creativityDirective}${fb ? `\nRevision Feedback from author:\n${fb}` : ''}`,
+    defaultFeedback: 'Please deepen the central conflict and timeline milestones.',
+    planTemp,
+    sessionId: 'init_overview',
+    workflow: 'INIT_OVERVIEW',
+    groqClient,
+    config,
+    cwd
+  });
+  if (overviewRes.aborted) return;
 
-  while (!overviewAccepted) {
-    const spinner = createSpinner('Drafting plot overview in paragraph format...').start();
-    try {
-      const userPrompt = `Project Title: ${config.projectTitle}
-Thematic Tone & Setting Palette:
-${config.writingStyle || 'Atmospheric, grounded, psychologically nuanced'}
-(Format Directive: Maintain strictly objective, third-person archival prose. Do NOT write in first-person 'I'.)
-${fidelityDirective}
+  const condensedOverview = await generateCondensedSummary(overviewRes.content, 'Plot Overview', groqClient, summaryTemp);
 
-Story Synopsis:
-${synopsis.trim()}
-${authorClarifications ? `\n<author_clarifications>\n${authorClarifications}\n</author_clarifications>` : ''}${isPaid && referenceContext ? `\n<author_reference_materials>\n${referenceContext}\n</author_reference_materials>` : ''}
-
-${creativityDirective}
-${overviewFeedback ? `\nRevision Feedback from author:\n${overviewFeedback}` : ''}`;
-
-      if (groqClient?.quotaManager) {
-        const cd = config?.cooldownSeconds !== undefined ? config.cooldownSeconds : (process.stdin?.isTTY ? 45 : 0);
-        await groqClient.quotaManager.enforceGenerationCooldown({
-          cooldownSeconds: cd,
-          isPaid: config?.apiTier === 'paid' || config?.apiTier === 'developer'
-        });
-      }
-
-      overviewContent = await groqClient.chatCompletion({
-        model: 'large',
-        messages: [
-          { role: 'system', content: INIT_OVERVIEW_SYSTEM_PROMPT },
-          { role: 'user', content: userPrompt }
-        ],
-        temperature: planTemp,
-        sessionId: 'init_overview',
-        workflow: 'INIT_OVERVIEW'
-      });
-
-      spinner.succeed('Plot Overview generated.');
-      if (groqClient?.quotaManager) {
-        groqClient.quotaManager.recordGenerationEnd();
-      }
-    } catch (err) {
-      spinner.fail(`Failed to generate plot overview: ${err.message}`);
-      return;
-    }
-
-    console.log('\n' + chalk.bold.magenta('--- Plot Overview Preview ---'));
-    printMarkdown(overviewContent);
-
-    const review = await promptReviewWorkflow({
-      draftContent: overviewContent,
-      itemLabel: 'Plot Overview (plot-overview.md)',
-      allowPause: false,
-      preferredEditor: config.editor,
-      quotaManager: groqClient?.quotaManager,
-      config,
-      model: config.models?.large || 'openai/gpt-oss-120b'
-    });
-
-    if (review.action === 'accept') {
-      overviewContent = review.content.trim();
-      overviewAccepted = true;
-      await fs.writeFile(path.join(bibleDir, 'plot-overview.md'), overviewContent, 'utf8');
-      console.log(chalk.green('✓ Saved story-bible/plot-overview.md'));
-    } else if (review.action === 'retry') {
-      overviewFeedback = review.feedback || 'Please deepen the central conflict and timeline milestones.';
-    }
-  }
-
-  // Create condensed overview to pass to next steps (Requirement 8: Do not send entire files!)
-  const condensedOverview = await generateCondensedSummary(overviewContent, 'Plot Overview', groqClient, summaryTemp);
-
-  // -------------------------------------------------------------
   // STEP 2: characters.md
-  // -------------------------------------------------------------
-  console.log(chalk.bold.cyan('\n  [2/4] Generating Characters (story-bible/characters.md)...'));
-  let charactersContent = '';
-  let charactersAccepted = false;
-  let charactersFeedback = '';
+  const charactersRes = await generateAndReviewBibleDoc({
+    activeUi,
+    stepLabel: '[2/4] Generating Characters (story-bible/characters.md)...',
+    spinnerText: 'Drafting character profiles in paragraph format...',
+    successText: 'Character profiles generated.',
+    failPrefix: 'Failed to generate characters',
+    previewHeader: '--- Characters Preview ---',
+    itemLabel: 'Characters (characters.md)',
+    targetPath: path.join(bibleDir, 'characters.md'),
+    fileName: 'characters.md',
+    systemPrompt: INIT_CHARACTERS_SYSTEM_PROMPT,
+    buildUserPrompt: (fb) => `${basePromptHeader}\n\n<condensed_plot_overview>\n${condensedOverview}\n</condensed_plot_overview>\n\n${creativityDirective}${fb ? `\nRevision Feedback from author:\n${fb}` : ''}`,
+    defaultFeedback: 'Please sharpen motivations and character voices.',
+    planTemp,
+    sessionId: 'init_characters',
+    workflow: 'INIT_CHARACTERS',
+    groqClient,
+    config,
+    cwd
+  });
+  if (charactersRes.aborted) return;
 
-  while (!charactersAccepted) {
-    const spinner = createSpinner('Drafting character profiles in paragraph format...').start();
-    try {
-      // Notice: Only sending synopsis + condensed overview, NOT entire plot-overview.md
-      const userPrompt = `Project Title: ${config.projectTitle}
-Thematic Tone & Setting Palette:
-${config.writingStyle || 'Atmospheric, grounded, psychologically nuanced'}
-(Format Directive: Maintain strictly objective, third-person archival prose. Do NOT write in first-person 'I'.)
-${fidelityDirective}
+  const condensedCharacters = await generateCondensedSummary(charactersRes.content, 'Character Cast', groqClient, summaryTemp);
 
-Story Synopsis:
-${synopsis.trim()}
-${authorClarifications ? `\n<author_clarifications>\n${authorClarifications}\n</author_clarifications>` : ''}${isPaid && referenceContext ? `\n<author_reference_materials>\n${referenceContext}\n</author_reference_materials>` : ''}
-
-<condensed_plot_overview>
-${condensedOverview}
-</condensed_plot_overview>
-
-${creativityDirective}
-${charactersFeedback ? `\nRevision Feedback from author:\n${charactersFeedback}` : ''}`;
-
-      if (groqClient?.quotaManager) {
-        const cd = config?.cooldownSeconds !== undefined ? config.cooldownSeconds : (process.stdin?.isTTY ? 45 : 0);
-        await groqClient.quotaManager.enforceGenerationCooldown({
-          cooldownSeconds: cd,
-          isPaid: config?.apiTier === 'paid' || config?.apiTier === 'developer'
-        });
-      }
-
-      charactersContent = await groqClient.chatCompletion({
-        model: 'large',
-        messages: [
-          { role: 'system', content: INIT_CHARACTERS_SYSTEM_PROMPT },
-          { role: 'user', content: userPrompt }
-        ],
-        temperature: planTemp,
-        sessionId: 'init_characters',
-        workflow: 'INIT_CHARACTERS'
-      });
-
-      spinner.succeed('Character profiles generated.');
-      if (groqClient?.quotaManager) {
-        groqClient.quotaManager.recordGenerationEnd();
-      }
-    } catch (err) {
-      spinner.fail(`Failed to generate characters: ${err.message}`);
-      return;
-    }
-
-    console.log('\n' + chalk.bold.magenta('--- Characters Preview ---'));
-    printMarkdown(charactersContent);
-
-    const review = await promptReviewWorkflow({
-      draftContent: charactersContent,
-      itemLabel: 'Characters (characters.md)',
-      allowPause: false,
-      preferredEditor: config.editor,
-      quotaManager: groqClient?.quotaManager,
-      config,
-      model: config.models?.large || 'openai/gpt-oss-120b'
-    });
-
-    if (review.action === 'accept') {
-      charactersContent = review.content.trim();
-      charactersAccepted = true;
-      await fs.writeFile(path.join(bibleDir, 'characters.md'), charactersContent, 'utf8');
-      console.log(chalk.green('✓ Saved story-bible/characters.md'));
-    } else if (review.action === 'retry') {
-      charactersFeedback = review.feedback || 'Please sharpen motivations and character voices.';
-    }
-  }
-
-  // Create condensed character cast
-  const condensedCharacters = await generateCondensedSummary(charactersContent, 'Character Cast', groqClient, summaryTemp);
-
-  // -------------------------------------------------------------
   // STEP 3: locations.md
-  // -------------------------------------------------------------
-  console.log(chalk.bold.cyan('\n  [3/4] Generating Locations (story-bible/locations.md)...'));
-  let locationsContent = '';
-  let locationsAccepted = false;
-  let locationsFeedback = '';
+  const locationsRes = await generateAndReviewBibleDoc({
+    activeUi,
+    stepLabel: '[3/4] Generating Locations (story-bible/locations.md)...',
+    spinnerText: 'Drafting setting and location descriptions in paragraph format...',
+    successText: 'Locations generated.',
+    failPrefix: 'Failed to generate locations',
+    previewHeader: '--- Locations Preview ---',
+    itemLabel: 'Locations (locations.md)',
+    targetPath: path.join(bibleDir, 'locations.md'),
+    fileName: 'locations.md',
+    systemPrompt: INIT_LOCATIONS_SYSTEM_PROMPT,
+    buildUserPrompt: (fb) => `${basePromptHeader}\n\n<condensed_narrative_context>\n${condensedOverview}\n</condensed_narrative_context>\n\n<key_character_roster>\n${condensedCharacters}\n</key_character_roster>\n\n${creativityDirective}${fb ? `\nRevision Feedback from author:\n${fb}` : ''}`,
+    defaultFeedback: 'Please enhance sensory texture and atmospheric tone.',
+    planTemp,
+    sessionId: 'init_locations',
+    workflow: 'INIT_LOCATIONS',
+    groqClient,
+    config,
+    cwd
+  });
+  if (locationsRes.aborted) return;
 
-  while (!locationsAccepted) {
-    const spinner = createSpinner('Drafting setting and location descriptions in paragraph format...').start();
-    try {
-      // Notice: Only sending synopsis + condensed overview + condensed characters
-      const userPrompt = `Project Title: ${config.projectTitle}
-Thematic Tone & Setting Palette:
-${config.writingStyle || 'Atmospheric, grounded, psychologically nuanced'}
-(Format Directive: Maintain strictly objective, third-person archival prose. Do NOT write in first-person 'I'.)
-${fidelityDirective}
+  const condensedLocations = await generateCondensedSummary(locationsRes.content, 'Locations', groqClient, summaryTemp);
 
-Story Synopsis:
-${synopsis.trim()}
-${authorClarifications ? `\n<author_clarifications>\n${authorClarifications}\n</author_clarifications>` : ''}${isPaid && referenceContext ? `\n<author_reference_materials>\n${referenceContext}\n</author_reference_materials>` : ''}
-
-<condensed_narrative_context>
-${condensedOverview}
-</condensed_narrative_context>
-
-<key_character_roster>
-${condensedCharacters}
-</key_character_roster>
-
-${creativityDirective}
-${locationsFeedback ? `\nRevision Feedback from author:\n${locationsFeedback}` : ''}`;
-
-      if (groqClient?.quotaManager) {
-        const cd = config?.cooldownSeconds !== undefined ? config.cooldownSeconds : (process.stdin?.isTTY ? 45 : 0);
-        await groqClient.quotaManager.enforceGenerationCooldown({
-          cooldownSeconds: cd,
-          isPaid: config?.apiTier === 'paid' || config?.apiTier === 'developer'
-        });
-      }
-
-      locationsContent = await groqClient.chatCompletion({
-        model: 'large',
-        messages: [
-          { role: 'system', content: INIT_LOCATIONS_SYSTEM_PROMPT },
-          { role: 'user', content: userPrompt }
-        ],
-        temperature: planTemp,
-        sessionId: 'init_locations',
-        workflow: 'INIT_LOCATIONS'
-      });
-
-      spinner.succeed('Locations generated.');
-      if (groqClient?.quotaManager) {
-        groqClient.quotaManager.recordGenerationEnd();
-      }
-    } catch (err) {
-      spinner.fail(`Failed to generate locations: ${err.message}`);
-      return;
-    }
-
-    console.log('\n' + chalk.bold.magenta('--- Locations Preview ---'));
-    printMarkdown(locationsContent);
-
-    const review = await promptReviewWorkflow({
-      draftContent: locationsContent,
-      itemLabel: 'Locations (locations.md)',
-      allowPause: false,
-      preferredEditor: config.editor,
-      quotaManager: groqClient?.quotaManager,
-      config,
-      model: config.models?.large || 'openai/gpt-oss-120b'
-    });
-
-    if (review.action === 'accept') {
-      locationsContent = review.content.trim();
-      locationsAccepted = true;
-      await fs.writeFile(path.join(bibleDir, 'locations.md'), locationsContent, 'utf8');
-      console.log(chalk.green('✓ Saved story-bible/locations.md'));
-    } else if (review.action === 'retry') {
-      locationsFeedback = review.feedback || 'Please enhance sensory texture and atmospheric tone.';
-    }
-  }
-
-  // Create condensed locations summary
-  const condensedLocations = await generateCondensedSummary(locationsContent, 'Locations', groqClient, summaryTemp);
-
-  // -------------------------------------------------------------
   // STEP 4: world-and-lore.md
-  // -------------------------------------------------------------
-  console.log(chalk.bold.cyan('\n  [4/4] Generating World & Lore (story-bible/world-and-lore.md)...'));
-  let worldContent = '';
-  let worldAccepted = false;
-  let worldFeedback = '';
+  const worldRes = await generateAndReviewBibleDoc({
+    activeUi,
+    stepLabel: '[4/4] Generating World & Lore (story-bible/world-and-lore.md)...',
+    spinnerText: 'Drafting world rules, magic/tech, and historical lore in paragraph format...',
+    successText: 'World & Lore generated.',
+    failPrefix: 'Failed to generate world and lore',
+    previewHeader: '--- World & Lore Preview ---',
+    itemLabel: 'World & Lore (world-and-lore.md)',
+    targetPath: path.join(bibleDir, 'world-and-lore.md'),
+    fileName: 'world-and-lore.md',
+    systemPrompt: INIT_WORLD_LORE_SYSTEM_PROMPT,
+    buildUserPrompt: (fb) => `${basePromptHeader}\n\n<condensed_narrative_context>\n${condensedOverview}\n</condensed_narrative_context>\n\n<key_locations_summary>\n${condensedLocations}\n</key_locations_summary>\n\n${creativityDirective}${fb ? `\nRevision Feedback from author:\n${fb}` : ''}`,
+    defaultFeedback: 'Please clarify canon rules and societal dynamics.',
+    planTemp,
+    sessionId: 'init_world_lore',
+    workflow: 'INIT_WORLD_LORE',
+    groqClient,
+    config,
+    cwd
+  });
+  if (worldRes.aborted) return;
 
-  while (!worldAccepted) {
-    const spinner = createSpinner('Drafting world rules, magic/tech, and historical lore in paragraph format...').start();
-    try {
-      // Notice: Only sending synopsis + condensed overview + condensed locations
-      const userPrompt = `Project Title: ${config.projectTitle}
-Thematic Tone & Setting Palette:
-${config.writingStyle || 'Atmospheric, grounded, psychologically nuanced'}
-(Format Directive: Maintain strictly objective, third-person archival prose. Do NOT write in first-person 'I'.)
-${fidelityDirective}
-
-Story Synopsis:
-${synopsis.trim()}
-${authorClarifications ? `\n<author_clarifications>\n${authorClarifications}\n</author_clarifications>` : ''}${isPaid && referenceContext ? `\n<author_reference_materials>\n${referenceContext}\n</author_reference_materials>` : ''}
-
-<condensed_narrative_context>
-${condensedOverview}
-</condensed_narrative_context>
-
-<key_locations_summary>
-${condensedLocations}
-</key_locations_summary>
-
-${creativityDirective}
-${worldFeedback ? `\nRevision Feedback from author:\n${worldFeedback}` : ''}`;
-
-      if (groqClient?.quotaManager) {
-        const cd = config?.cooldownSeconds !== undefined ? config.cooldownSeconds : (process.stdin?.isTTY ? 45 : 0);
-        await groqClient.quotaManager.enforceGenerationCooldown({
-          cooldownSeconds: cd,
-          isPaid: config?.apiTier === 'paid' || config?.apiTier === 'developer'
-        });
-      }
-
-      worldContent = await groqClient.chatCompletion({
-        model: 'large',
-        messages: [
-          { role: 'system', content: INIT_WORLD_LORE_SYSTEM_PROMPT },
-          { role: 'user', content: userPrompt }
-        ],
-        temperature: planTemp,
-        sessionId: 'init_world_lore',
-        workflow: 'INIT_WORLD_LORE'
-      });
-
-      spinner.succeed('World & Lore generated.');
-      if (groqClient?.quotaManager) {
-        groqClient.quotaManager.recordGenerationEnd();
-      }
-    } catch (err) {
-      spinner.fail(`Failed to generate world and lore: ${err.message}`);
-      return;
-    }
-
-    console.log('\n' + chalk.bold.magenta('--- World & Lore Preview ---'));
-    printMarkdown(worldContent);
-
-    const review = await promptReviewWorkflow({
-      draftContent: worldContent,
-      itemLabel: 'World & Lore (world-and-lore.md)',
-      allowPause: false,
-      preferredEditor: config.editor,
-      quotaManager: groqClient?.quotaManager,
-      config,
-      model: config.models?.large || 'openai/gpt-oss-120b'
-    });
-
-    if (review.action === 'accept') {
-      worldContent = review.content.trim();
-      worldAccepted = true;
-      await fs.writeFile(path.join(bibleDir, 'world-and-lore.md'), worldContent, 'utf8');
-      console.log(chalk.green('✓ Saved story-bible/world-and-lore.md'));
-    } else if (review.action === 'retry') {
-      worldFeedback = review.feedback || 'Please clarify canon rules and societal dynamics.';
-    }
-  }
-
-  // -------------------------------------------------------------
   // STEP 5: Finalize and Index
-  // -------------------------------------------------------------
   const storySoFarPath = path.join(cwd, '.condensed', 'story-so-far.md');
   try {
     await fs.writeFile(storySoFarPath, '# Story So Far\n\n(No chapters written yet.)\n', { flag: 'wx' });
   } catch {}
 
-  console.log(chalk.bold.green('\n  🎉 Successfully initialized all 4 Story Bible files in story-bible/!'));
+  activeUi.notify('success', '\n  🎉 Successfully initialized all 4 Story Bible files in story-bible/!');
 
-  const syncSpinner = createSpinner('Indexing Story Bible into LanceDB...').start();
+  const syncSpinner = activeUi.spinner('Indexing Story Bible into LanceDB...').start();
   try {
     const syncRes = await syncAllFiles({ cwd, vectorStore, embedder, config });
     syncSpinner.succeed(`Indexed ${syncRes.indexedCount} chunks into local hybrid RAG.`);
+    activeUi.emitMeta('files_changed', {
+      paths: [
+        'story-bible/plot-overview.md',
+        'story-bible/characters.md',
+        'story-bible/locations.md',
+        'story-bible/world-and-lore.md',
+        '.condensed/story-so-far.md'
+      ]
+    });
   } catch (err) {
     syncSpinner.fail(`Failed to index: ${err.message}`);
   }

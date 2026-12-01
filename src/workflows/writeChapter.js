@@ -13,11 +13,9 @@ import { loadInstructions, getCreativityTemperatures, getCreativityExecutionProf
 import { createBackup } from '../config/backupManager.js';
 import { setActiveBeat, loadState } from '../config/stateManager.js';
 import { padChapter } from './planChapter.js';
-import { createSpinner } from '../ui/renderer.js';
-import { promptReviewWorkflow, openInEditor } from '../ui/reviewPrompt.js';
+import { formatCriticFixFeedback } from '../ui/reviewPrompt.js';
 import { syncAllFiles } from '../rag/fileSync.js';
-import { ensureStdinRaw } from '../ui/ttyManager.js';
-import { navInput, navSelect, isEscapeBack, ESCAPE_BACK } from '../ui/navPrompt.js';
+import { resolveUiAdapter, isEscapeBack } from '../ui/uiAdapter.js';
 import {
   loadStoryContextForChapter,
   loadCondensedBeats,
@@ -283,14 +281,19 @@ export async function commitBeatToChapter({
   chapterDir,
   beatNum,
   finalProse,
-  cwd = process.cwd()
+  cwd = process.cwd(),
+  ui = null
 }) {
   await fs.mkdir(chapterDir, { recursive: true });
 
   // 1. Safety Backup: Create a backup of chapter.md before modifying so previous manuscript is NEVER lost
   const backupPath = await createBackup(chapterFile, cwd);
   if (backupPath) {
-    console.log(chalk.dim(`[Safety Backup] Saved chapter backup to ${path.relative(cwd, backupPath)}`));
+    if (ui) {
+      ui.emitMeta('backup', { relativePath: path.relative(cwd, backupPath) });
+    } else {
+      console.log(chalk.dim(`[Safety Backup] Saved chapter backup to ${path.relative(cwd, backupPath)}`));
+    }
   }
 
   let existing = '';
@@ -514,18 +517,24 @@ async function finalizeAcceptedBeat({
   groqClient,
   vectorStore,
   embedder,
-  config
+  config,
+  ui = null
 }) {
+  const activeUi = resolveUiAdapter(ui);
+  const relChapterPath = `project/chapter-${padded}/chapter.md`;
+  const relCondensedPath = `.condensed/chapters/chapter-${padded}/chapter-so-far.md`;
+
   await commitBeatToChapter({
     chapterFile,
     chapterDir,
     beatNum: beat.num,
     finalProse,
-    cwd
+    cwd,
+    ui: activeUi
   });
 
   // Condense beat prose into .condensed/chapters/chapter-XX/chapter-so-far.md
-  const condenseSpinner = createSpinner(`Condensing Beat ${beat.num} prose with 20B model...`).start();
+  const condenseSpinner = activeUi.spinner(`Condensing Beat ${beat.num} prose with 20B model...`).start();
   try {
     await saveCondensedBeatProse({
       chapterNum,
@@ -537,13 +546,15 @@ async function finalizeAcceptedBeat({
       cwd,
       config
     });
-    condenseSpinner.succeed(`Beat ${beat.num} prose condensed into .condensed/chapters/chapter-${padded}/chapter-so-far.md`);
+    condenseSpinner.succeed(`Beat ${beat.num} prose condensed into ${relCondensedPath}`);
   } catch (err) {
     condenseSpinner.fail(`Failed to condense Beat ${beat.num} prose: ${err.message}`);
   }
 
+  activeUi.emitMeta('files_changed', { paths: [relChapterPath, relCondensedPath] });
+
   if (isTargetedBeat) {
-    console.log(chalk.green(`\nBeat ${beat.num} rewritten and updated in project/chapter-${padded}/chapter.md`));
+    activeUi.notify('success', `\nBeat ${beat.num} rewritten and updated in ${relChapterPath}`);
 
     // Check if all beats in the chapter are completed or if summary.md already exists
     const { completedNums: updatedCompleted } = await getCompletedBeatsInChapter(chapterFile);
@@ -555,8 +566,8 @@ async function finalizeAcceptedBeat({
     } catch {}
 
     if (allCompleted || summaryExists) {
-      console.log(chalk.cyan(`\nRe-generating chapter summary to reflect rewritten Beat ${beat.num}...`));
-      await generateChapterSummary({ chapterNum, chapterFile, summaryFile, groqClient, cwd, vectorStore, embedder, config });
+      activeUi.notify('cyan', `\nRe-generating chapter summary to reflect rewritten Beat ${beat.num}...`);
+      await generateChapterSummary({ chapterNum, chapterFile, summaryFile, groqClient, cwd, vectorStore, embedder, config, ui: activeUi });
     }
 
     return { done: true };
@@ -564,14 +575,13 @@ async function finalizeAcceptedBeat({
 
   // Standard sequential flow
   await setActiveBeat(chapterNum, beat.num + 1, cwd);
-  console.log(chalk.green(`\nBeat ${beat.num} accepted and committed to project/chapter-${padded}/chapter.md (earlier beats preserved)`));
+  activeUi.notify('success', `\nBeat ${beat.num} accepted and committed to ${relChapterPath} (earlier beats preserved)`);
 
   const nextBeatInPlan = beats.find((b) => b.num === beat.num + 1);
   const totalPlannedBeats = beats.length;
 
-  // Interactive post-beat menu in TTY:
-  if (process.stdin.isTTY) {
-    ensureStdinRaw();
+  // Interactive post-beat menu:
+  if (activeUi.isInteractive) {
     const writeChoices = [];
     if (nextBeatInPlan) {
       writeChoices.push({
@@ -587,7 +597,7 @@ async function finalizeAcceptedBeat({
 
     let postBeatAction = 'write_next';
     try {
-      postBeatAction = await navSelect({
+      postBeatAction = await activeUi.select({
         message: `Beat ${beat.num} written. What would you like to do next?`,
         choices: writeChoices
       });
@@ -596,16 +606,16 @@ async function finalizeAcceptedBeat({
     }
 
     if (isEscapeBack(postBeatAction) || postBeatAction === 'pause') {
-      console.log(chalk.yellow(`\nPaused after Beat ${beat.num}. Next beat is Beat ${beat.num + 1}. Resume anytime with /write ${chapterNum}`));
+      activeUi.notify('warn', `\nPaused after Beat ${beat.num}. Next beat is Beat ${beat.num + 1}. Resume anytime with /write ${chapterNum}`);
       return { done: true };
     }
     if (postBeatAction === 'end_chapter') {
-      console.log(chalk.bold.green(`\nEnding Chapter ${chapterNum} after Beat ${beat.num}...`));
-      await generateChapterSummary({ chapterNum, chapterFile, summaryFile, groqClient, cwd, vectorStore, embedder, config });
+      activeUi.notify('success', `\nEnding Chapter ${chapterNum} after Beat ${beat.num}...`);
+      await generateChapterSummary({ chapterNum, chapterFile, summaryFile, groqClient, cwd, vectorStore, embedder, config, ui: activeUi });
       return { done: true };
     }
     if (postBeatAction === 'plan_next') {
-      console.log(chalk.bold.cyan(`\nTransitioning to plan Beat ${totalPlannedBeats + 1} for Chapter ${chapterNum}...`));
+      activeUi.notify('cyan', `\nTransitioning to plan Beat ${totalPlannedBeats + 1} for Chapter ${chapterNum}...`);
       const { runPlanChapterWorkflow } = await import('./planChapter.js');
       await runPlanChapterWorkflow({
         chapterArg: `${chapterNum} add`,
@@ -613,7 +623,8 @@ async function finalizeAcceptedBeat({
         groqClient,
         vectorStore,
         embedder,
-        config
+        config,
+        ui: activeUi
       });
       return { done: true };
     }
@@ -630,8 +641,10 @@ export async function runWriteChapterWorkflow({
   embedder,
   reranker,
   conversationMgr,
-  config
+  config,
+  ui = null
 }) {
+  const activeUi = resolveUiAdapter(ui);
   // Parse chapter, optional target beat number, and optional user edit instruction:
   // e.g. "1", "1 2", "1 --beat 2", "1 2 Make Jonathan more suspicious", "1 --edit"
   let chapterNum = NaN;
@@ -661,13 +674,12 @@ export async function runWriteChapterWorkflow({
   }
 
   if (isNaN(chapterNum) || chapterNum < 1) {
-    ensureStdinRaw();
-    if (process.stdin.isTTY) {
+    if (activeUi.isInteractive) {
       try {
         const state = await loadState(cwd);
-        const chInput = await navInput({
+        const chInput = await activeUi.promptText({
           message: 'Enter chapter number to write:',
-          default: String(state.activeChapter || 1),
+          defaultValue: String(state.activeChapter || 1),
           prefill: 'editable'
         });
         if (isEscapeBack(chInput)) {
@@ -679,7 +691,7 @@ export async function runWriteChapterWorkflow({
   }
 
   if (isNaN(chapterNum) || chapterNum < 1) {
-    console.log(chalk.yellow('Please specify a valid chapter number to write.'));
+    activeUi.notify('warn', 'Please specify a valid chapter number to write.');
     return;
   }
 
@@ -688,20 +700,21 @@ export async function runWriteChapterWorkflow({
   const planFile = path.join(chapterDir, 'plan.md');
   const chapterFile = path.join(chapterDir, 'chapter.md');
   const summaryFile = path.join(chapterDir, 'summary.md');
+  const relChapterPath = `project/chapter-${padded}/chapter.md`;
 
   // Verify plan exists
   let planContent = '';
   try {
     planContent = await fs.readFile(planFile, 'utf8');
   } catch {
-    console.log(chalk.red(`\nNo plan found at project/chapter-${padded}/plan.md.`));
-    console.log(chalk.yellow(`Please run /plan ${chapterNum} first to create a beat plan.`));
+    activeUi.notify('error', `\nNo plan found at project/chapter-${padded}/plan.md.`);
+    activeUi.notify('warn', `Please run /plan ${chapterNum} first to create a beat plan.`);
     return;
   }
 
   const beats = parseBeatsFromPlan(planContent);
   if (beats.length === 0) {
-    console.log(chalk.red('\nCould not parse any beats from plan.md. Format must match: ### Beat N: [Title]'));
+    activeUi.notify('error', '\nCould not parse any beats from plan.md. Format must match: ### Beat N: [Title]');
     return;
   }
 
@@ -711,16 +724,16 @@ export async function runWriteChapterWorkflow({
   if (isTargetedBeat) {
     const matchedBeat = beats.find((b) => b.num === targetBeatNum);
     if (!matchedBeat) {
-      console.log(chalk.red(`\nBeat ${targetBeatNum} not found in plan.md for Chapter ${chapterNum}.`));
-      console.log(chalk.yellow(`Available beats: ${beats.map((b) => b.num).join(', ')}`));
+      activeUi.notify('error', `\nBeat ${targetBeatNum} not found in plan.md for Chapter ${chapterNum}.`);
+      activeUi.notify('warn', `Available beats: ${beats.map((b) => b.num).join(', ')}`);
       return;
     }
     beatsToProcess = [matchedBeat];
     const existingTargetProse = await getBeatProseFromChapter(chapterFile, targetBeatNum);
     if (existingTargetProse) {
-      console.log(chalk.bold.cyan(`\n  Targeted Edit/Rewrite: Chapter ${chapterNum}, Beat ${targetBeatNum}: "${matchedBeat.title}"`));
+      activeUi.notify('cyan', `\n  Targeted Edit/Rewrite: Chapter ${chapterNum}, Beat ${targetBeatNum}: "${matchedBeat.title}"`);
     } else {
-      console.log(chalk.bold.cyan(`\n  Writing Chapter ${chapterNum}, Beat ${targetBeatNum}: "${matchedBeat.title}"`));
+      activeUi.notify('cyan', `\n  Writing Chapter ${chapterNum}, Beat ${targetBeatNum}: "${matchedBeat.title}"`);
     }
   } else {
     // Check completed beats in chapter
@@ -739,15 +752,14 @@ export async function runWriteChapterWorkflow({
 
     // If all beats in this chapter are already written, enter Chapter Edit Mode!
     if (currentBeatIndex >= beats.length) {
-      console.log(chalk.bold.cyan(`\n  Chapter ${chapterNum} is already written (${beats.length} of ${beats.length} beats present).`));
-      console.log(chalk.bold.yellow(`  Entering Chapter Edit Mode...`));
+      activeUi.notify('cyan', `\n  Chapter ${chapterNum} is already written (${beats.length} of ${beats.length} beats present).`);
+      activeUi.notify('warn', '  Entering Chapter Edit Mode...');
 
       while (true) {
         let editChoice = 'all_beats';
-        ensureStdinRaw();
-        if (process.stdin.isTTY) {
+        if (activeUi.isInteractive) {
           try {
-            editChoice = await navSelect({
+            editChoice = await activeUi.select({
               message: `Chapter ${chapterNum} is already written. How would you like to edit it?`,
               choices: [
                 { name: `1. Edit a specific beat (Choose Beat 1–${beats.length})`, value: 'single_beat' },
@@ -766,15 +778,14 @@ export async function runWriteChapterWorkflow({
           return;
         }
         if (editChoice === 'summary_only') {
-          await generateChapterSummary({ chapterNum, chapterFile, summaryFile, groqClient, cwd, vectorStore, embedder, config });
+          await generateChapterSummary({ chapterNum, chapterFile, summaryFile, groqClient, cwd, vectorStore, embedder, config, ui: activeUi });
           return;
         }
         if (editChoice === 'single_beat') {
           let chosenBeatNum = 1;
-          ensureStdinRaw();
-          if (process.stdin.isTTY) {
+          if (activeUi.isInteractive) {
             try {
-              chosenBeatNum = await navSelect({
+              chosenBeatNum = await activeUi.select({
                 message: `Select beat in Chapter ${chapterNum} to edit:`,
                 choices: beats.map((b) => ({
                   name: `Beat ${b.num}: ${b.title}`,
@@ -807,19 +818,22 @@ export async function runWriteChapterWorkflow({
             reranker,
             config,
             cwd,
-            userInstruction
+            userInstruction,
+            ui: activeUi
           });
           return;
         }
       }
     } else {
-      console.log(chalk.bold.cyan(`\n  Writing Chapter ${chapterNum} Beat-by-Beat (${beats.length} Beats Total)`));
+      activeUi.notify('cyan', `\n  Writing Chapter ${chapterNum} Beat-by-Beat (${beats.length} Beats Total)`);
       beatsToProcess = beats.slice(currentBeatIndex);
     }
   }
 
   const instructions = await loadInstructions(cwd);
   const tailWordLimit = config.generation?.continuityTailWords || 350;
+  const isPaid = Boolean(config?.apiTier === 'paid' || config?.apiTier === 'developer');
+  const largeModel = config.models?.large || 'openai/gpt-oss-120b';
 
   // Process beats
   for (let b = 0; b < beatsToProcess.length; b++) {
@@ -827,27 +841,30 @@ export async function runWriteChapterWorkflow({
     const existingBeatProse = await getBeatProseFromChapter(chapterFile, beat.num);
     const isRevision = Boolean(existingBeatProse && existingBeatProse.trim());
 
-    console.log(chalk.bold.magenta(`\n========================================`));
-    if (isRevision) {
-      console.log(chalk.bold.magenta(`  Editing Beat ${beat.num} of ${beats.length}: ${beat.title}`));
+    if (activeUi.isCli) {
+      console.log(chalk.bold.magenta(`\n========================================`));
+      if (isRevision) {
+        console.log(chalk.bold.magenta(`  Editing Beat ${beat.num} of ${beats.length}: ${beat.title}`));
+      } else {
+        console.log(chalk.bold.magenta(`  Writing Beat ${beat.num} of ${beats.length}: ${beat.title}`));
+      }
+      console.log(chalk.bold.magenta(`========================================`));
+      console.log(chalk.dim(`  Characters: ${beat.characters || 'Unspecified'}`));
+      console.log(chalk.dim(`  Location:   ${beat.location || 'Unspecified'}`));
+      console.log(chalk.dim(`  Action:     ${beat.action || 'Unspecified'}\n`));
     } else {
-      console.log(chalk.bold.magenta(`  Writing Beat ${beat.num} of ${beats.length}: ${beat.title}`));
+      activeUi.notify('cyan', `${isRevision ? 'Editing' : 'Writing'} **Beat ${beat.num} of ${beats.length}: ${beat.title}** (${beat.characters || 'Unspecified'} — ${beat.location || 'Unspecified'})`);
     }
-    console.log(chalk.bold.magenta(`========================================`));
-    console.log(chalk.dim(`  Characters: ${beat.characters || 'Unspecified'}`));
-    console.log(chalk.dim(`  Location:   ${beat.location || 'Unspecified'}`));
-    console.log(chalk.dim(`  Action:     ${beat.action || 'Unspecified'}\n`));
 
     // If editing existing beat, provide choice between AI prompt re-generation or opening in editor
     let beatEditMode = 'generate_prompt';
-    ensureStdinRaw();
-    if (isRevision && !userInstruction && process.stdin.isTTY) {
+    if (isRevision && !userInstruction && activeUi.isInteractive) {
       try {
-        beatEditMode = await navSelect({
+        beatEditMode = await activeUi.select({
           message: `Beat ${beat.num} prose already exists. How would you like to edit it?`,
           choices: [
             { name: '1. Generate with additional prompt (AI revision with instructions)', value: 'generate_prompt' },
-            { name: '2. Open in editor (manual edits to beat prose)', value: 'editor' },
+            { name: activeUi.isCli ? '2. Open in editor (manual edits to beat prose)' : '2. Edit directly in Center Pane', value: 'editor' },
             { name: '← Skip / Keep current prose', value: 'skip' }
           ]
         });
@@ -865,24 +882,32 @@ export async function runWriteChapterWorkflow({
     }
 
     if (beatEditMode === 'skip') {
-      console.log(chalk.yellow(`\nSkipping Beat ${beat.num}. Existing prose kept intact.`));
+      activeUi.notify('warn', `\nSkipping Beat ${beat.num}. Existing prose kept intact.`);
       continue;
     }
 
     if (beatEditMode === 'editor') {
-      const editedProse = await openInEditor(existingBeatProse, config.editor);
+      const editedRes = await activeUi.editDocument({
+        kind: 'beat_prose',
+        title: `Edit Chapter ${chapterNum} Beat ${beat.num} Prose`,
+        content: existingBeatProse,
+        preferredEditor: config.editor,
+        targetPath: relChapterPath
+      });
+      const editedProse = editedRes.content;
 
-      console.log(chalk.bold.green(`\nEdited Beat ${beat.num} Prose Preview:\n`));
-      console.log(chalk.white(editedProse));
+      activeUi.printPreview(`Edited Beat ${beat.num} Prose Preview:`, editedProse, { markdown: false });
 
-      const review = await promptReviewWorkflow({
+      const review = await activeUi.reviewDraft({
         draftContent: editedProse,
+        previousContent: existingBeatProse,
+        targetPath: relChapterPath,
         itemLabel: `Beat ${beat.num} Prose`,
         allowPause: true,
         preferredEditor: config.editor,
         quotaManager: groqClient?.quotaManager,
         config,
-        model: config.models?.large || 'openai/gpt-oss-120b'
+        model: largeModel
       });
 
       if (review.action === 'back') {
@@ -893,11 +918,11 @@ export async function runWriteChapterWorkflow({
         if (!isTargetedBeat) {
           await setActiveBeat(chapterNum, beat.num, cwd);
         }
-        console.log(chalk.yellow(`\nPaused at Beat ${beat.num}. Progress saved. You can resume with /write ${chapterNum}`));
+        activeUi.notify('warn', `\nPaused at Beat ${beat.num}. Progress saved. You can resume with /write ${chapterNum}`);
         return;
       }
       if (review.action !== 'accept') {
-        console.log(chalk.yellow(`\nBeat ${beat.num} edits discarded.`));
+        activeUi.notify('warn', `\nBeat ${beat.num} edits discarded.`);
         continue;
       }
 
@@ -915,7 +940,8 @@ export async function runWriteChapterWorkflow({
         groqClient,
         vectorStore,
         embedder,
-        config
+        config,
+        ui: activeUi
       });
 
       if (res.done) {
@@ -926,13 +952,13 @@ export async function runWriteChapterWorkflow({
 
     // If editing existing beat with prompt and user did not pass instructions in CLI, ask interactively
     let beatEditNotes = userInstruction;
-    ensureStdinRaw();
-    if (isRevision && !beatEditNotes && process.stdin.isTTY) {
+    if (isRevision && !beatEditNotes && activeUi.isInteractive) {
       try {
-        const ans = await navInput({
+        const ans = await activeUi.promptText({
           message: `Enter edit/improvement instructions for Beat ${beat.num} (Press Enter for literary polish & depth):`,
-          default: '',
-          prefill: 'editable'
+          defaultValue: '',
+          prefill: 'editable',
+          multiline: true
         });
         if (isEscapeBack(ans)) {
           b--;
@@ -942,8 +968,7 @@ export async function runWriteChapterWorkflow({
       } catch {}
     }
 
-    // 1. Dedicated Tier 1 Story Bible retrieval (so Tier 2 plan.md never crowds out canon)
-    // plus optional Tier 2/3 supplemental retrieval
+    // 1. Dedicated Tier 1 Story Bible retrieval
     const bibleQueryTerms = [beat.characters, beat.location, beat.title, (beat.action || '').slice(0, 220), beatEditNotes]
       .filter(Boolean)
       .join(' ');
@@ -951,7 +976,6 @@ export async function runWriteChapterWorkflow({
     let tier2 = [];
     if (bibleQueryTerms.trim()) {
       try {
-        const isPaid = Boolean(config?.apiTier === 'paid' || config?.apiTier === 'developer');
         const queryVector = await embedder.embedQuery(bibleQueryTerms);
         const bibleCandidates = await vectorStore.hybridSearch({
           queryText: bibleQueryTerms,
@@ -1003,15 +1027,13 @@ export async function runWriteChapterWorkflow({
     }
 
     // 4. Prompt Assembly (Optimized for Groq Prefix Caching & Deterministic Continuity)
-    const { title: chapterTitle, chapterSummary, chapterInstructions } = parseChapterPlanHeader(planContent);
+    const { chapterSummary, chapterInstructions } = parseChapterPlanHeader(planContent);
 
-    // Requirement 5: Story So Far (1..N-2) & Preceding Chapter Summary (N-1) loaded deterministically
     const { storySoFar, previousChapterSummary } = await loadStoryContextForChapter({
       currentChapterNum: chapterNum,
       cwd
     });
 
-    // Requirement 6: Prior condensed prose, trailing snippet, and next beat foresight
     const {
       priorCondensedProse,
       lastProseSnippet: tailSnippet,
@@ -1107,9 +1129,6 @@ ${beatEditNotes || 'Enhance the sensory immersion, dialogue rhythm, emotional de
     let beatAccepted = false;
 
     while (!beatAccepted) {
-      // Dynamic user prompt structured for Groq KV-prefix caching:
-      // Invariant chapter foundation & macro continuity first, followed by scene progression,
-      // and dynamic per-beat lore and target beat details at the end.
       const dynamicUserPrompt = `${macroContinuityBlock ? `<macro_story_continuity>\n${macroContinuityBlock}\n</macro_story_continuity>\n\n` : ''}<chapter_scene_progression>
 ${sceneProgressionBlock}
 </chapter_scene_progression>
@@ -1136,14 +1155,21 @@ ${isRevision ? `Write the revised and improved narrative prose for Beat ${beat.n
 - Output ONLY the continuous narrative prose for Beat ${beat.num}.`}`;
 
       if (groqClient?.quotaManager) {
-        const cd = config?.cooldownSeconds !== undefined ? config.cooldownSeconds : (process.stdin?.isTTY ? 45 : 0);
+        const cd = config?.cooldownSeconds !== undefined ? config.cooldownSeconds : (activeUi.isInteractive ? 45 : 0);
         await groqClient.quotaManager.enforceGenerationCooldown({
           cooldownSeconds: cd,
-          isPaid: config?.apiTier === 'paid' || config?.apiTier === 'developer'
+          isPaid,
+          onWait: activeUi.createCooldownHandler?.({ isPaid, model: largeModel, reason: 'cooldown' }),
+          signal: activeUi.signal
         });
       }
 
-      process.stdout.write(chalk.bold.green(`\nGenerating Beat ${beat.num} prose:\n\n`));
+      const sink = activeUi.createStreamSink({
+        mode: 'raw',
+        targetPath: relChapterPath,
+        label: `Beat ${beat.num}: ${beat.title}`,
+        header: activeUi.isCli ? chalk.bold.green(`\nGenerating Beat ${beat.num} prose:\n\n`) : ''
+      });
       beatProse = '';
 
       try {
@@ -1159,22 +1185,23 @@ ${isRevision ? `Write the revised and improved narrative prose for Beat ${beat.n
           sessionId: `chapter_${chapterNum}_beat_${beat.num}`,
           workflow: isRevision ? 'EDIT_BEAT' : 'WRITE_BEAT',
           onChunk: (delta) => {
-            process.stdout.write(delta);
+            sink.push(delta);
           }
         });
-        console.log('\n');
+        sink.end(beatProse);
         if (groqClient?.quotaManager) {
           groqClient.quotaManager.recordGenerationEnd();
         }
       } catch (err) {
-        console.error(chalk.red(`\nBeat generation failed: ${err.message}`));
+        sink.end(beatProse);
+        activeUi.notify('error', `\nBeat generation failed: ${err.message}`);
         return;
       }
 
       // Feature 2: Automatic Continuity Critic Pass (Pre-Review Audit)
       let criticResult = { passed: true, severity: 'none', issues: [] };
       if (config.generation?.enableContinuityCritic !== false) {
-        const criticSpinner = createSpinner('Running Continuity Critic check against Story Bible & timeline...').start();
+        const criticSpinner = activeUi.spinner('Running Continuity Critic check against Story Bible & timeline...').start();
         try {
           const pastSummariesForCritic = [
             storySoFar ? `### Story So Far (Chapters 1 to ${Math.max(1, chapterNum - 2)}):\n${storySoFar}` : '',
@@ -1205,61 +1232,70 @@ ${isRevision ? `Write the revised and improved narrative prose for Beat ${beat.n
           });
 
           if (criticResult.skipped) {
-            criticSpinner.warn(chalk.yellow(`Continuity Critic skipped (${criticResult.skipReason || 'API/JSON error'}) — review manually.`));
+            criticSpinner.warn(`Continuity Critic skipped (${criticResult.skipReason || 'API/JSON error'}) — review manually.`);
           } else if (criticResult.passed || !criticResult.issues || criticResult.issues.length === 0) {
             if (criticResult.missingCanon) {
-              criticSpinner.warn(chalk.yellow('Continuity Critic: Passed beat check, but 0 Story Bible canon chunks were retrieved.'));
+              criticSpinner.warn('Continuity Critic: Passed beat check, but 0 Story Bible canon chunks were retrieved.');
             } else {
-              criticSpinner.succeed(chalk.green('Continuity Critic: Passed (0 canon or timeline contradictions detected)'));
+              criticSpinner.succeed('Continuity Critic: Passed (0 canon or timeline contradictions detected)');
             }
           } else {
-            criticSpinner.warn(chalk.yellow(`Continuity Critic: ${criticResult.issues.length} issue(s) flagged (${criticResult.severity})`));
+            criticSpinner.warn(`Continuity Critic: ${criticResult.issues.length} issue(s) flagged (${criticResult.severity})`);
           }
 
-          // 4-Point Visual Checklist
-          const cl = criticResult.checklist || {
-            planFollowed: true,
-            authorVisionMet: true,
-            instructionsFollowed: true,
-            grammarCorrect: true
-          };
-          const checkMark = (ok) => (ok ? chalk.green('[✓]') : chalk.red('[✗]'));
-          console.log(chalk.bold('\n--- Pre-Review Audit Checklist ---'));
-          console.log(`  ${checkMark(cl.planFollowed)} Plan Followed:        ${cl.planFollowed ? 'All outline steps & dialogue tags executed' : 'Discrepancy with Beat Outline / dialogue tags'}`);
-          console.log(`  ${checkMark(cl.authorVisionMet)} Author Vision:        ${cl.authorVisionMet ? 'Beat purpose and emotional subtext achieved' : 'Author\'s Notes vision/subtext not fully reflected'}`);
-          console.log(`  ${checkMark(cl.instructionsFollowed)} Instructions:         ${cl.instructionsFollowed ? 'Beat & chapter constraints respected' : 'Beat or chapter instructions violated'}`);
-          console.log(`  ${checkMark(cl.grammarCorrect)} Grammar & Spelling:   ${cl.grammarCorrect ? 'No typographical or syntactic errors' : 'Spelling, grammar, or punctuation errors found'}`);
+          activeUi.emitMeta('critic_report', {
+            chapterNum,
+            beatNum: beat.num,
+            ...criticResult
+          });
 
-          if (criticResult.issues && criticResult.issues.length > 0) {
-            console.log(chalk.yellow.bold(`\n⚠ Continuity & Plan Critic Flagged ${criticResult.issues.length} Issue(s) [Severity: ${criticResult.severity}]:`));
-            criticResult.issues.forEach((issue, idx) => {
-              const tag = issue.category || issue.type || 'continuity';
-              console.log(chalk.yellow(`  ${idx + 1}. [${tag}] ${issue.description}`));
-              if (issue.quote) {
-                console.log(chalk.dim(`     Quote: "${issue.quote}"`));
-              }
-              if (issue.fixSuggestion) {
-                console.log(chalk.cyan(`     Fix:   ${issue.fixSuggestion}`));
-              }
-            });
+          if (activeUi.isCli) {
+            const cl = criticResult.checklist || {
+              planFollowed: true,
+              authorVisionMet: true,
+              instructionsFollowed: true,
+              grammarCorrect: true
+            };
+            const checkMark = (ok) => (ok ? chalk.green('[✓]') : chalk.red('[✗]'));
+            console.log(chalk.bold('\n--- Pre-Review Audit Checklist ---'));
+            console.log(`  ${checkMark(cl.planFollowed)} Plan Followed:        ${cl.planFollowed ? 'All outline steps & dialogue tags executed' : 'Discrepancy with Beat Outline / dialogue tags'}`);
+            console.log(`  ${checkMark(cl.authorVisionMet)} Author Vision:        ${cl.authorVisionMet ? 'Beat purpose and emotional subtext achieved' : 'Author\'s Notes vision/subtext not fully reflected'}`);
+            console.log(`  ${checkMark(cl.instructionsFollowed)} Instructions:         ${cl.instructionsFollowed ? 'Beat & chapter constraints respected' : 'Beat or chapter instructions violated'}`);
+            console.log(`  ${checkMark(cl.grammarCorrect)} Grammar & Spelling:   ${cl.grammarCorrect ? 'No typographical or syntactic errors' : 'Spelling, grammar, or punctuation errors found'}`);
+
+            if (criticResult.issues && criticResult.issues.length > 0) {
+              console.log(chalk.yellow.bold(`\n⚠ Continuity & Plan Critic Flagged ${criticResult.issues.length} Issue(s) [Severity: ${criticResult.severity}]:`));
+              criticResult.issues.forEach((issue, idx) => {
+                const tag = issue.category || issue.type || 'continuity';
+                console.log(chalk.yellow(`  ${idx + 1}. [${tag}] ${issue.description}`));
+                if (issue.quote) {
+                  console.log(chalk.dim(`     Quote: "${issue.quote}"`));
+                }
+                if (issue.fixSuggestion) {
+                  console.log(chalk.cyan(`     Fix:   ${issue.fixSuggestion}`));
+                }
+              });
+            }
+            console.log('');
           }
-          console.log('');
         } catch {
           criticSpinner.stop();
         }
       }
 
       // Review Gate with Critic Issues injected for auto-fix hotkey
-      const review = await promptReviewWorkflow({
+      const review = await activeUi.reviewDraft({
         draftContent: beatProse,
+        previousContent: existingBeatProse,
+        targetPath: relChapterPath,
         itemLabel: `Beat ${beat.num} Prose`,
         allowPause: true,
         preferredEditor: config.editor,
-
         criticIssues: criticResult.issues || [],
+        criticChecklist: criticResult.checklist || null,
         quotaManager: groqClient?.quotaManager,
         config,
-        model: config.models?.large || 'openai/gpt-oss-120b'
+        model: largeModel
       });
 
       if (review.action === 'accept') {
@@ -1278,18 +1314,21 @@ ${isRevision ? `Write the revised and improved narrative prose for Beat ${beat.n
           groqClient,
           vectorStore,
           embedder,
-          config
+          config,
+          ui: activeUi
         });
 
         if (res.done) {
           return;
         }
         break;
+      } else if (review.action === 'fix_critic') {
+        retryFeedback = formatCriticFixFeedback(criticResult.issues || [], review.selectedIssueIndices);
       } else if (review.action === 'retry') {
         retryFeedback = review.feedback || 'Improve prose flow, pacing, and sensory engagement.';
       } else if (review.action === 'back') {
-        console.log(chalk.yellow(`\nBeat ${beat.num} prose draft discarded.`));
-        if (isRevision && !userInstruction && process.stdin.isTTY) {
+        activeUi.notify('warn', `\nBeat ${beat.num} prose draft discarded.`);
+        if (isRevision && !userInstruction && activeUi.isInteractive) {
           b--;
           break;
         }
@@ -1298,15 +1337,15 @@ ${isRevision ? `Write the revised and improved narrative prose for Beat ${beat.n
         if (!isTargetedBeat) {
           await setActiveBeat(chapterNum, beat.num, cwd);
         }
-        console.log(chalk.yellow(`\nPaused at Beat ${beat.num}. Progress saved. You can resume with /write ${chapterNum}`));
+        activeUi.notify('warn', `\nPaused at Beat ${beat.num}. Progress saved. You can resume with /write ${chapterNum}`);
         return;
       }
     }
   }
 
   // All beats written! Chapter Completion Hook (standard flow)
-  console.log(chalk.bold.green(`\nChapter ${chapterNum} successfully written to completion!`));
-  await generateChapterSummary({ chapterNum, chapterFile, summaryFile, groqClient, cwd, vectorStore, embedder, config });
+  activeUi.notify('success', `\nChapter ${chapterNum} successfully written to completion!`);
+  await generateChapterSummary({ chapterNum, chapterFile, summaryFile, groqClient, cwd, vectorStore, embedder, config, ui: activeUi });
 }
 
 export async function generateChapterSummary({
@@ -1317,9 +1356,13 @@ export async function generateChapterSummary({
   cwd,
   vectorStore,
   embedder,
-  config
+  config,
+  ui = null
 }) {
-  const spinner = createSpinner(`Generating 250-word canonical summary for Chapter ${chapterNum}...`).start();
+  const activeUi = resolveUiAdapter(ui);
+  const padded = padChapter(chapterNum);
+  const relSummaryPath = `project/chapter-${padded}/summary.md`;
+  const spinner = activeUi.spinner(`Generating 250-word canonical summary for Chapter ${chapterNum}...`).start();
 
   try {
     const rawProse = await fs.readFile(chapterFile, 'utf8');
@@ -1345,18 +1388,18 @@ export async function generateChapterSummary({
 
     await createBackup(summaryFile, cwd);
     await fs.writeFile(summaryFile, summaryText.trim(), 'utf8');
-    spinner.succeed(`Saved summary to project/chapter-${padChapter(chapterNum)}/summary.md`);
+    spinner.succeed(`Saved summary to ${relSummaryPath}`);
 
     // Requirement 4 & 5: Update story-so-far.md
     let chapterTitle = '';
     try {
-      const planFile = path.join(cwd, 'project', `chapter-${padChapter(chapterNum)}`, 'plan.md');
+      const planFile = path.join(cwd, 'project', `chapter-${padded}`, 'plan.md');
       const planContent = await fs.readFile(planFile, 'utf8');
       const header = parseChapterPlanHeader(planContent);
       chapterTitle = header.title || '';
     } catch {}
 
-    const ssfSpinner = createSpinner('Condensing chapter summary into Story So Far with 20B model...').start();
+    const ssfSpinner = activeUi.spinner('Condensing chapter summary into Story So Far with 20B model...').start();
     try {
       await updateStorySoFar({
         chapterNum,
@@ -1371,9 +1414,10 @@ export async function generateChapterSummary({
       ssfSpinner.fail(`Failed to update Story So Far: ${err.message}`);
     }
 
-    const syncSpinner = createSpinner('Syncing full chapter and canonical summary to LanceDB...').start();
+    const syncSpinner = activeUi.spinner('Syncing full chapter and canonical summary to LanceDB...').start();
     await syncAllFiles({ cwd, vectorStore, embedder, config });
     syncSpinner.succeed('Chapter and summary indexed into LanceDB.');
+    activeUi.emitMeta('files_changed', { paths: [relSummaryPath, '.condensed/story-so-far.md'] });
   } catch (err) {
     spinner.fail(`Failed to generate chapter summary: ${err.message}`);
   }
@@ -1393,27 +1437,31 @@ export async function runFullChapterEditWorkflow({
   reranker,
   config,
   cwd,
-  userInstruction = ''
+  userInstruction = '',
+  ui = null
 }) {
+  const activeUi = resolveUiAdapter(ui);
   const padded = padChapter(chapterNum);
+  const relChapterPath = `project/chapter-${padded}/chapter.md`;
+  const relCondensedPath = `.condensed/chapters/chapter-${padded}/chapter-so-far.md`;
+
   let chapterRaw = '';
   try {
     chapterRaw = await fs.readFile(chapterFile, 'utf8');
   } catch {
-    console.log(chalk.red(`\nNo manuscript found at project/chapter-${padded}/chapter.md.`));
+    activeUi.notify('error', `\nNo manuscript found at ${relChapterPath}.`);
     return;
   }
 
   let editInstructions = userInstruction;
   let fullManuscriptEditMode = 'generate_prompt';
-  ensureStdinRaw();
-  if (!userInstruction && process.stdin.isTTY) {
+  if (!userInstruction && activeUi.isInteractive) {
     try {
-      fullManuscriptEditMode = await navSelect({
+      fullManuscriptEditMode = await activeUi.select({
         message: `Chapter ${chapterNum} manuscript already exists. How would you like to edit it?`,
         choices: [
           { name: '1. Generate with additional prompt (AI editorial pass on full manuscript)', value: 'generate_prompt' },
-          { name: '2. Open in editor (manual edits to chapter.md)', value: 'editor' },
+          { name: activeUi.isCli ? '2. Open in editor (manual edits to chapter.md)' : '2. Edit directly in Center Pane', value: 'editor' },
           { name: '← Cancel / Return', value: 'cancel' }
         ]
       });
@@ -1427,13 +1475,25 @@ export async function runFullChapterEditWorkflow({
   }
 
   if (fullManuscriptEditMode === 'editor') {
-    const editedChapter = await openInEditor(chapterRaw, config.editor);
+    const editedRes = await activeUi.editDocument({
+      kind: 'chapter_manuscript',
+      title: `Edit Chapter ${chapterNum} Manuscript`,
+      content: chapterRaw,
+      preferredEditor: config.editor,
+      targetPath: relChapterPath
+    });
+    const editedChapter = editedRes.content;
 
-    console.log(chalk.bold.green(`\nEdited Chapter ${chapterNum} Manuscript Preview:\n`));
-    console.log(chalk.white(editedChapter.slice(0, 500) + (editedChapter.length > 500 ? '\n...(truncated preview)...' : '')));
+    activeUi.printPreview(
+      `Edited Chapter ${chapterNum} Manuscript Preview:`,
+      editedChapter.slice(0, 500) + (editedChapter.length > 500 ? '\n...(truncated preview)...' : ''),
+      { markdown: false }
+    );
 
-    const review = await promptReviewWorkflow({
+    const review = await activeUi.reviewDraft({
       draftContent: editedChapter,
+      previousContent: chapterRaw,
+      targetPath: relChapterPath,
       itemLabel: `Chapter ${chapterNum} Manuscript`,
       allowPause: false,
       preferredEditor: config.editor,
@@ -1443,7 +1503,7 @@ export async function runFullChapterEditWorkflow({
     });
 
     if (review.action !== 'accept') {
-      console.log(chalk.yellow(`\nChapter ${chapterNum} revision discarded. Original manuscript kept intact.`));
+      activeUi.notify('warn', `\nChapter ${chapterNum} revision discarded. Original manuscript kept intact.`);
       return;
     }
 
@@ -1454,7 +1514,7 @@ export async function runFullChapterEditWorkflow({
       await fs.writeFile(chapterFile, serializeChapterBeats(header, beatsMap), 'utf8');
 
       // Re-condense revised beats into .condensed/chapters/chapter-XX/chapter-so-far.md
-      const condenseSpinner = createSpinner(`Re-condensing ${beatsMap.size} revised beats with 20B model...`).start();
+      const condenseSpinner = activeUi.spinner(`Re-condensing ${beatsMap.size} revised beats with 20B model...`).start();
       try {
         for (const [beatNum, beatProse] of beatsMap.entries()) {
           const matchedPlanBeat = planBeats.find((b) => b.num === beatNum);
@@ -1469,25 +1529,26 @@ export async function runFullChapterEditWorkflow({
             config
           });
         }
-        condenseSpinner.succeed(`Revised beats condensed into .condensed/chapters/chapter-${padded}/chapter-so-far.md`);
+        condenseSpinner.succeed(`Revised beats condensed into ${relCondensedPath}`);
       } catch (err) {
         condenseSpinner.fail(`Failed to re-condense revised beats: ${err.message}`);
       }
     } else {
       await fs.writeFile(chapterFile, review.content.trim() + '\n', 'utf8');
     }
-    console.log(chalk.green(`\nChapter ${chapterNum} updated in project/chapter-${padded}/chapter.md`));
-    await generateChapterSummary({ chapterNum, chapterFile, summaryFile, groqClient, cwd, vectorStore, embedder, config });
+    activeUi.notify('success', `\nChapter ${chapterNum} updated in ${relChapterPath}`);
+    activeUi.emitMeta('files_changed', { paths: [relChapterPath, relCondensedPath] });
+    await generateChapterSummary({ chapterNum, chapterFile, summaryFile, groqClient, cwd, vectorStore, embedder, config, ui: activeUi });
     return;
   }
 
-  ensureStdinRaw();
-  if (!editInstructions && process.stdin.isTTY) {
+  if (!editInstructions && activeUi.isInteractive) {
     try {
-      const ans = await navInput({
+      const ans = await activeUi.promptText({
         message: `Enter editorial instructions for Chapter ${chapterNum} (Press Enter for literary polish):`,
-        default: 'Enhance narrative momentum, deepen sensory atmosphere, polish dialogue cadence, and heighten dramatic stakes.',
-        prefill: 'editable'
+        defaultValue: 'Enhance narrative momentum, deepen sensory atmosphere, polish dialogue cadence, and heighten dramatic stakes.',
+        prefill: 'editable',
+        multiline: true
       });
       if (isEscapeBack(ans)) {
         return;
@@ -1499,15 +1560,21 @@ export async function runFullChapterEditWorkflow({
     editInstructions = 'Enhance narrative momentum, deepen sensory atmosphere, polish dialogue cadence, and heighten dramatic stakes.';
   }
 
-  console.log(chalk.bold.magenta(`\n========================================`));
-  console.log(chalk.bold.magenta(`  Full Editorial Pass: Chapter ${chapterNum} Manuscript`));
-  console.log(chalk.bold.magenta(`========================================`));
-  console.log(chalk.dim(`  Editorial Direction: ${editInstructions}\n`));
+  if (activeUi.isCli) {
+    console.log(chalk.bold.magenta(`\n========================================`));
+    console.log(chalk.bold.magenta(`  Full Editorial Pass: Chapter ${chapterNum} Manuscript`));
+    console.log(chalk.bold.magenta(`========================================`));
+    console.log(chalk.dim(`  Editorial Direction: ${editInstructions}\n`));
+  } else {
+    activeUi.notify('cyan', `Running Full Editorial Pass for **Chapter ${chapterNum}** (${editInstructions})`);
+  }
+
+  const isPaid = Boolean(config?.apiTier === 'paid' || config?.apiTier === 'developer');
+  const largeModel = config.models?.large || 'openai/gpt-oss-120b';
 
   // Scoped Story Bible RAG for chapter revision
   let ragChunks = [];
   try {
-    const isPaid = Boolean(config?.apiTier === 'paid' || config?.apiTier === 'developer');
     const queryVector = await embedder.embedQuery(editInstructions);
     const candidates = await vectorStore.hybridSearch({
       queryText: editInstructions,
@@ -1553,97 +1620,115 @@ Your objective is to revise, polish, and elevate the author's full chapter manus
 CRITICAL FORMATTING RULE:
 You MUST preserve all \`<!-- BEAT N -->\` structural comments intact in their correct sequential positions between scenes.`;
 
-  const userPrompt = `### FULL CHAPTER ${chapterNum} MANUSCRIPT TO EDIT:
+  const editProfile = getExecutionProfile('EDIT_CHAPTER', config);
+  let retryFeedback = '';
+
+  while (true) {
+    const userPrompt = `### FULL CHAPTER ${chapterNum} MANUSCRIPT TO EDIT:
 ${chapterRaw}
 
 ### AUTHOR'S EDITORIAL DIRECTION:
-${editInstructions}
+${editInstructions}${retryFeedback ? `\n\n### REVISION FEEDBACK:\n${retryFeedback}` : ''}
 
 Revise and polish Chapter ${chapterNum} according to the editorial direction. Elevate the prose, heighten immersion, and preserve all <!-- BEAT N --> markers.`;
 
-  if (groqClient?.quotaManager) {
-    const cd = config?.cooldownSeconds !== undefined ? config.cooldownSeconds : (process.stdin?.isTTY ? 45 : 0);
-    await groqClient.quotaManager.enforceGenerationCooldown({
-      cooldownSeconds: cd,
-      isPaid: config?.apiTier === 'paid' || config?.apiTier === 'developer'
-    });
-  }
-
-  process.stdout.write(chalk.bold.green(`\nGenerating revised Chapter ${chapterNum} manuscript:\n\n`));
-
-  const editProfile = getExecutionProfile('EDIT_CHAPTER', config);
-  let revisedChapter = '';
-  try {
-    revisedChapter = await groqClient.streamChatCompletion({
-      model: 'large',
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt }
-      ],
-      temperature: editProfile.temperatureWrite,
-      maxTokens: 8192,
-      reasoningEffort: editProfile.reasoningEffort,
-      sessionId: `chapter_${chapterNum}`,
-      workflow: 'EDIT_CHAPTER',
-      onChunk: (delta) => {
-        process.stdout.write(delta);
-      }
-    });
-    console.log('\n');
     if (groqClient?.quotaManager) {
-      groqClient.quotaManager.recordGenerationEnd();
+      const cd = config?.cooldownSeconds !== undefined ? config.cooldownSeconds : (activeUi.isInteractive ? 45 : 0);
+      await groqClient.quotaManager.enforceGenerationCooldown({
+        cooldownSeconds: cd,
+        isPaid,
+        onWait: activeUi.createCooldownHandler?.({ isPaid, model: largeModel, reason: 'cooldown' }),
+        signal: activeUi.signal
+      });
     }
 
-  } catch (err) {
-    console.error(chalk.red(`\nChapter revision failed: ${err.message}`));
-    return;
-  }
+    const sink = activeUi.createStreamSink({
+      mode: 'raw',
+      targetPath: relChapterPath,
+      label: `Chapter ${chapterNum} Full Edit`,
+      header: activeUi.isCli ? chalk.bold.green(`\nGenerating revised Chapter ${chapterNum} manuscript:\n\n`) : ''
+    });
 
-  const review = await promptReviewWorkflow({
-    draftContent: revisedChapter,
-    itemLabel: `Chapter ${chapterNum} Manuscript`,
-    allowPause: false,
-    preferredEditor: config.editor,
-    quotaManager: groqClient?.quotaManager,
-    config,
-    model: config.models?.large || 'openai/gpt-oss-120b'
-  });
-
-  if (review.action === 'accept') {
-    await createBackup(chapterFile, cwd);
-    // Parse beats to ensure ordering is guaranteed
-    const { header, beatsMap } = parseChapterBeats(review.content);
-    const planBeats = planContent ? parseBeatsFromPlan(planContent) : [];
-    if (beatsMap.size > 0) {
-      await fs.writeFile(chapterFile, serializeChapterBeats(header, beatsMap), 'utf8');
-
-      // Re-condense revised beats into .condensed/chapters/chapter-XX/chapter-so-far.md
-      const condenseSpinner = createSpinner(`Re-condensing ${beatsMap.size} revised beats with 20B model...`).start();
-      try {
-        for (const [beatNum, beatProse] of beatsMap.entries()) {
-          const matchedPlanBeat = planBeats.find((b) => b.num === beatNum);
-          await saveCondensedBeatProse({
-            chapterNum,
-            beatNum,
-            beatTitle: matchedPlanBeat?.title || `Scene ${beatNum}`,
-            proseText: beatProse,
-            planText: matchedPlanBeat?.rawBlock || matchedPlanBeat?.action || '',
-            groqClient,
-            cwd,
-            config
-          });
+    let revisedChapter = '';
+    try {
+      revisedChapter = await groqClient.streamChatCompletion({
+        model: 'large',
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt }
+        ],
+        temperature: editProfile.temperatureWrite,
+        maxTokens: 8192,
+        reasoningEffort: editProfile.reasoningEffort,
+        sessionId: `chapter_${chapterNum}`,
+        workflow: 'EDIT_CHAPTER',
+        onChunk: (delta) => {
+          sink.push(delta);
         }
-        condenseSpinner.succeed(`Revised beats condensed into .condensed/chapters/chapter-${padded}/chapter-so-far.md`);
-      } catch (err) {
-        condenseSpinner.fail(`Failed to re-condense revised beats: ${err.message}`);
+      });
+      sink.end(revisedChapter);
+      if (groqClient?.quotaManager) {
+        groqClient.quotaManager.recordGenerationEnd();
       }
-    } else {
-      await fs.writeFile(chapterFile, review.content.trim() + '\n', 'utf8');
+    } catch (err) {
+      sink.end(revisedChapter);
+      activeUi.notify('error', `\nChapter revision failed: ${err.message}`);
+      return;
     }
-    console.log(chalk.green(`\nChapter ${chapterNum} updated in project/chapter-${padded}/chapter.md`));
-    await generateChapterSummary({ chapterNum, chapterFile, summaryFile, groqClient, cwd, vectorStore, embedder, config });
-  } else {
-    console.log(chalk.yellow(`\nChapter ${chapterNum} revision discarded. Original manuscript kept intact.`));
+
+    const review = await activeUi.reviewDraft({
+      draftContent: revisedChapter,
+      previousContent: chapterRaw,
+      targetPath: relChapterPath,
+      itemLabel: `Chapter ${chapterNum} Manuscript`,
+      allowPause: false,
+      preferredEditor: config.editor,
+      quotaManager: groqClient?.quotaManager,
+      config,
+      model: largeModel
+    });
+
+    if (review.action === 'retry') {
+      retryFeedback = review.feedback || 'Refine pacing and prose clarity.';
+      continue;
+    }
+
+    if (review.action === 'accept') {
+      await createBackup(chapterFile, cwd);
+      const { header, beatsMap } = parseChapterBeats(review.content);
+      const planBeats = planContent ? parseBeatsFromPlan(planContent) : [];
+      if (beatsMap.size > 0) {
+        await fs.writeFile(chapterFile, serializeChapterBeats(header, beatsMap), 'utf8');
+
+        const condenseSpinner = activeUi.spinner(`Re-condensing ${beatsMap.size} revised beats with 20B model...`).start();
+        try {
+          for (const [beatNum, beatProse] of beatsMap.entries()) {
+            const matchedPlanBeat = planBeats.find((b) => b.num === beatNum);
+            await saveCondensedBeatProse({
+              chapterNum,
+              beatNum,
+              beatTitle: matchedPlanBeat?.title || `Scene ${beatNum}`,
+              proseText: beatProse,
+              planText: matchedPlanBeat?.rawBlock || matchedPlanBeat?.action || '',
+              groqClient,
+              cwd,
+              config
+            });
+          }
+          condenseSpinner.succeed(`Revised beats condensed into ${relCondensedPath}`);
+        } catch (err) {
+          condenseSpinner.fail(`Failed to re-condense revised beats: ${err.message}`);
+        }
+      } else {
+        await fs.writeFile(chapterFile, review.content.trim() + '\n', 'utf8');
+      }
+      activeUi.notify('success', `\nChapter ${chapterNum} updated in ${relChapterPath}`);
+      activeUi.emitMeta('files_changed', { paths: [relChapterPath, relCondensedPath] });
+      await generateChapterSummary({ chapterNum, chapterFile, summaryFile, groqClient, cwd, vectorStore, embedder, config, ui: activeUi });
+    } else {
+      activeUi.notify('warn', `\nChapter ${chapterNum} revision discarded. Original manuscript kept intact.`);
+    }
+    return;
   }
 }
 

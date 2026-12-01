@@ -1,0 +1,701 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import {
+  Archive,
+  AtSign,
+  Check,
+  ChevronDown,
+  Clock,
+  FileCode2,
+  FolderOpen,
+  History,
+  Loader2,
+  MessageSquarePlus,
+  Send,
+  Slash,
+  Square,
+  X
+} from 'lucide-react';
+import type {
+  ArchivedSessionSummary,
+  ChatTimelineEntry,
+  CooldownState,
+  EditorContextSelection,
+  OpenTab,
+  PromptRequestData,
+  QuotaDashboard,
+  ReviewRequestData,
+  WorkspaceFileNode,
+  WorkspaceTree
+} from '../../types/ide';
+import { PromptCard } from './PromptCard';
+import { ReviewCard } from './ReviewCard';
+
+const SLASH_COMMANDS = [
+  { cmd: '/write', desc: 'Write or edit chapter beats sequentially or targeted' },
+  { cmd: '/plan', desc: 'Plan chapter beats, edit single beat, or add beat' },
+  { cmd: '/bible', desc: 'Query, create, edit, list, or save Story Bible lore' },
+  { cmd: '/init', desc: 'Seed Story Bible files from synopsis' },
+  { cmd: '/export', desc: 'Compile clean manuscript (.md or .txt)' },
+  { cmd: '/sync', desc: 'Sync workspace files to LanceDB Hybrid RAG' },
+  { cmd: '/status', desc: 'Show project stats, active beat & quota summary' },
+  { cmd: '/config', desc: 'Open Settings & API configuration' },
+  { cmd: '/new', desc: 'Archive current chat and start fresh session' },
+  { cmd: '/load', desc: 'Restore an archived conversation session' },
+  { cmd: '/archive', desc: 'Archive active conversation to disk' },
+  { cmd: '/help', desc: 'Display command guide' }
+];
+
+function flattenFilePaths(nodes: WorkspaceFileNode[]): string[] {
+  const out: string[] = [];
+  for (const n of nodes) {
+    if (n.type === 'file') out.push(n.path);
+    else if (n.children) out.push(...flattenFilePaths(n.children));
+  }
+  return out;
+}
+
+interface ChatSidebarProps {
+  timeline: ChatTimelineEntry[];
+  isRunning: boolean;
+  runningCommand: string | null;
+  spinnerText: string | null;
+  pendingPrompt: PromptRequestData | null;
+  pendingReview: ReviewRequestData | null;
+  editedDraftOverride?: string;
+  cooldown: CooldownState | null;
+  waitingDocTitle: string | null;
+  activeTab: OpenTab | null;
+  selection: EditorContextSelection | null;
+  tree: WorkspaceTree | null;
+  activeSessionId: string;
+  archivedSessions: ArchivedSessionSummary[];
+  quota: QuotaDashboard | null;
+  onSendMessage: (
+    text: string,
+    editorContext: {
+      includeActiveFile: boolean;
+      activeFile?: { path: string; content: string } | null;
+      selection?: EditorContextSelection | null;
+      mentionedFiles: string[];
+    } | null
+  ) => void;
+  onRespondPrompt: (requestId: string, payload: Record<string, unknown>) => void;
+  onSkipCooldown: (requestId: string) => void;
+  onCancelWorkflow: () => void;
+  onOpenCenterEdit: (review: ReviewRequestData) => void;
+  onOpenFileCitation: (relPath: string) => void;
+  onNewSession: () => void;
+  onArchiveSession: () => void;
+  onLoadSession: (filename: string) => void;
+}
+
+export function ChatSidebar({
+  timeline,
+  isRunning,
+  runningCommand,
+  spinnerText,
+  pendingPrompt,
+  pendingReview,
+  editedDraftOverride,
+  cooldown,
+  waitingDocTitle,
+  activeTab,
+  selection,
+  tree,
+  activeSessionId,
+  archivedSessions,
+  quota,
+  onSendMessage,
+  onRespondPrompt,
+  onSkipCooldown,
+  onCancelWorkflow,
+  onOpenCenterEdit,
+  onOpenFileCitation,
+  onNewSession,
+  onArchiveSession,
+  onLoadSession
+}: ChatSidebarProps) {
+  const [inputText, setInputText] = useState('');
+  const [includeActiveFile, setIncludeActiveFile] = useState(false);
+  const [includeSelection, setIncludeSelection] = useState(true);
+  const [mentionedFiles, setMentionedFiles] = useState<string[]>([]);
+  const [showSessionMenu, setShowSessionMenu] = useState(false);
+  const [slashIdx, setSlashIdx] = useState(0);
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [timeline.length, pendingPrompt?.requestId, pendingReview?.requestId, spinnerText, cooldown?.remaining]);
+
+  const allFiles = useMemo(() => {
+    if (!tree) return [];
+    return flattenFilePaths(tree.rawTree);
+  }, [tree]);
+
+  const showSlashMenu = inputText.startsWith('/') && !inputText.includes(' ');
+  const slashMatches = useMemo(() => {
+    if (!showSlashMenu) return [];
+    const q = inputText.toLowerCase();
+    const filtered = SLASH_COMMANDS.filter((c) => c.cmd.startsWith(q));
+    return filtered.length > 0 ? filtered : SLASH_COMMANDS;
+  }, [showSlashMenu, inputText]);
+
+  const mentionMatches = useMemo(() => {
+    if (mentionQuery === null) return [];
+    const q = mentionQuery.toLowerCase();
+    return allFiles.filter((p) => p.toLowerCase().includes(q)).slice(0, 8);
+  }, [mentionQuery, allFiles]);
+
+  const handleInputChange = (val: string) => {
+    setInputText(val);
+    setSlashIdx(0);
+    const atMatch = val.match(/(?:^|\s)@([^\s]*)$/);
+    if (atMatch) {
+      setMentionQuery(atMatch[1]);
+    } else {
+      setMentionQuery(null);
+    }
+  };
+
+  const applySlashCommand = (cmd: string) => {
+    setInputText(`${cmd} `);
+  };
+
+  const applyMention = (filePath: string) => {
+    setMentionedFiles((prev) => (prev.includes(filePath) ? prev : [...prev, filePath]));
+    setInputText((prev) => prev.replace(/(?:^|\s)@[^\s]*$/, ' ').trimStart());
+    setMentionQuery(null);
+  };
+
+  const handleSend = () => {
+    const trimmed = inputText.trim();
+    if (!trimmed || isRunning) return;
+
+    const hasContext =
+      (includeActiveFile && activeTab && !activeTab.specialKind) ||
+      (includeSelection && selection && selection.text.trim()) ||
+      mentionedFiles.length > 0;
+
+    onSendMessage(
+      trimmed,
+      hasContext
+        ? {
+            includeActiveFile: Boolean(includeActiveFile && activeTab && !activeTab.specialKind),
+            activeFile:
+              includeActiveFile && activeTab && !activeTab.specialKind
+                ? { path: activeTab.path, content: activeTab.content }
+                : null,
+            selection: includeSelection ? selection : null,
+            mentionedFiles
+          }
+        : null
+    );
+    setInputText('');
+    setMentionQuery(null);
+  };
+
+  return (
+    <aside
+      className="h-full flex flex-col border-l min-w-0"
+      style={{ background: 'var(--bg-panel)', borderColor: 'var(--border)' }}
+    >
+      {/* Header with Session Switcher */}
+      <div
+        className="px-3 py-2 border-b flex items-center justify-between gap-2 shrink-0 relative"
+        style={{ borderColor: 'var(--border)' }}
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
+            Quillbot Agent
+          </span>
+
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setShowSessionMenu((v) => !v)}
+              className="flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] hover:bg-[var(--bg-hover)]"
+              style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+              title="Switch, archive, or create conversation sessions"
+            >
+              <History className="w-3 h-3" />
+              <span className="truncate max-w-[110px]">{activeSessionId || 'session'}</span>
+              <ChevronDown className="w-3 h-3" />
+            </button>
+
+            {showSessionMenu && (
+              <div
+                className="absolute left-0 top-7 w-72 rounded-lg border shadow-2xl p-2 z-50 text-xs space-y-1.5"
+                style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+              >
+                <div className="flex items-center gap-1 pb-1.5 border-b" style={{ borderColor: 'var(--border)' }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onNewSession();
+                      setShowSessionMenu(false);
+                    }}
+                    className="flex-1 flex items-center justify-center gap-1 px-2 py-1 rounded font-medium"
+                    style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
+                  >
+                    <MessageSquarePlus className="w-3 h-3" />
+                    New Session
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onArchiveSession();
+                      setShowSessionMenu(false);
+                    }}
+                    className="flex items-center gap-1 px-2 py-1 rounded border hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: 'var(--border)' }}
+                  >
+                    <Archive className="w-3 h-3" />
+                    Archive
+                  </button>
+                </div>
+
+                <div className="text-[10px] uppercase tracking-wider px-1" style={{ color: 'var(--text-muted)' }}>
+                  Archived Sessions ({archivedSessions.length})
+                </div>
+                <div className="max-h-48 overflow-y-auto space-y-1">
+                  {archivedSessions.map((s) => (
+                    <button
+                      key={s.filename}
+                      type="button"
+                      onClick={() => {
+                        onLoadSession(s.filename);
+                        setShowSessionMenu(false);
+                      }}
+                      className="w-full text-left px-2 py-1.5 rounded border hover:bg-[var(--bg-hover)]"
+                      style={{ background: 'var(--bg-panel)', borderColor: 'var(--border)' }}
+                    >
+                      <div className="font-medium truncate flex items-center justify-between">
+                        <span>{s.id}</span>
+                        <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                          {s.turnCount} turns
+                        </span>
+                      </div>
+                      <div className="text-[10px] truncate" style={{ color: 'var(--text-muted)' }}>
+                        {s.preview || 'Empty session'}
+                      </div>
+                    </button>
+                  ))}
+                  {archivedSessions.length === 0 && (
+                    <div className="px-2 py-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      No archived sessions yet.
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1">
+          {isRunning && (
+            <button
+              type="button"
+              onClick={onCancelWorkflow}
+              title="Stop active workflow"
+              className="flex items-center gap-1 px-2 py-1 rounded text-[11px] border"
+              style={{
+                background: 'var(--danger-bg)',
+                borderColor: 'var(--danger-border)',
+                color: 'var(--danger-text)'
+              }}
+            >
+              <Square className="w-3 h-3 fill-current" />
+              Stop
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Chat & Workflow Stream */}
+      <div ref={scrollRef} className="flex-1 overflow-y-auto p-3 space-y-3">
+        {timeline.map((item) => {
+          if (item.kind === 'user') {
+            return (
+              <div key={item.id} className="flex flex-col items-end gap-1">
+                {item.contextBadges && item.contextBadges.length > 0 && (
+                  <div className="flex flex-wrap justify-end gap-1">
+                    {item.contextBadges.map((b, i) => (
+                      <span
+                        key={i}
+                        className="text-[10px] px-1.5 py-0.5 rounded border"
+                        style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)', color: 'var(--cyan)' }}
+                      >
+                        {b}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <div
+                  className="max-w-[90%] rounded-lg px-3 py-2 text-xs whitespace-pre-wrap"
+                  style={{ background: 'var(--accent)', color: '#fff' }}
+                >
+                  {item.content}
+                </div>
+              </div>
+            );
+          }
+
+          if (item.kind === 'log') {
+            const logStyle =
+              item.level === 'error'
+                ? { background: 'var(--danger-bg)', borderColor: 'var(--danger-border)', color: 'var(--danger-text)' }
+                : item.level === 'warn'
+                  ? { background: 'var(--warn-bg)', borderColor: 'var(--warn-border)', color: 'var(--warn-text)' }
+                  : item.level === 'success'
+                    ? { background: 'var(--success-bg)', borderColor: 'var(--success-border)', color: 'var(--success-text)' }
+                    : { background: 'var(--bg-elevated)', borderColor: 'var(--border)', color: 'var(--text-secondary)' };
+            return (
+              <div key={item.id} className="rounded-md border px-2.5 py-1.5 text-[11px] quill-markdown" style={logStyle}>
+                <ReactMarkdown remarkPlugins={[remarkGfm]}>{item.content}</ReactMarkdown>
+              </div>
+            );
+          }
+
+          return (
+            <div
+              key={item.id}
+              className="rounded-lg border p-3 text-xs space-y-2"
+              style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)' }}
+            >
+              {item.streamLabel && (
+                <div className="text-[11px] font-semibold flex items-center gap-1.5" style={{ color: 'var(--cyan)' }}>
+                  {item.isStreaming && <Loader2 className="w-3 h-3 animate-spin" />}
+                  <span>{item.streamLabel}</span>
+                </div>
+              )}
+
+              {item.improvisedQuery && (
+                <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                  RAG query: “{item.improvisedQuery}”
+                </div>
+              )}
+
+              <div className="quill-markdown">
+                <ReactMarkdown remarkPlugins={[remarkGfm]}>{item.content || ' '}</ReactMarkdown>
+              </div>
+
+              {item.citations && item.citations.length > 0 && (
+                <div className="pt-1.5 border-t flex flex-wrap gap-1" style={{ borderColor: 'var(--border)' }}>
+                  {item.citations.map((src) => (
+                    <button
+                      key={src}
+                      type="button"
+                      onClick={() => onOpenFileCitation(src)}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] border hover:bg-[var(--bg-hover)]"
+                      style={{ background: 'var(--bg-panel)', borderColor: 'var(--border)', color: 'var(--cyan)' }}
+                    >
+                      <FolderOpen className="w-2.5 h-2.5" />
+                      {src}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
+
+        {/* Active Spinner */}
+        {spinnerText && (
+          <div
+            className="flex items-center gap-2 px-2.5 py-1.5 rounded border text-[11px]"
+            style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)', color: 'var(--text-secondary)' }}
+          >
+            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" style={{ color: 'var(--accent-hover)' }} />
+            <span>{spinnerText}</span>
+          </div>
+        )}
+
+        {/* Active Generation / 429 Cooldown */}
+        {cooldown && (
+          <div
+            className="px-3 py-2 rounded-lg border text-xs space-y-1.5"
+            style={{
+              background: 'var(--warn-bg)',
+              borderColor: 'var(--warn-border)',
+              color: 'var(--warn-text)'
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 font-medium">
+                <Clock className="w-3.5 h-3.5 animate-pulse" style={{ color: 'var(--warn)' }} />
+                {cooldown.reason === 'rate_limit_429' ? 'Groq 429 Rate Limit' : 'Rate Limit Cooldown'}: {cooldown.remaining}s
+              </span>
+              {cooldown.isPaid && (
+                <button
+                  type="button"
+                  onClick={() => onSkipCooldown(cooldown.requestId)}
+                  className="px-2 py-0.5 rounded border text-[10px] font-medium"
+                  style={{
+                    background: 'var(--success-bg)',
+                    borderColor: 'var(--success-border)',
+                    color: 'var(--success-text)'
+                  }}
+                >
+                  Skip [Space]
+                </button>
+              )}
+            </div>
+            <div className="w-full h-1.5 rounded-full overflow-hidden bg-black/20">
+              <div
+                className="h-full transition-all duration-500"
+                style={{
+                  background: 'var(--warn-bar)',
+                  width: `${Math.max(5, Math.min(100, ((cooldown.total - cooldown.remaining) / Math.max(1, cooldown.total)) * 100))}%`
+                }}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Waiting on Center-Pane Clarifications */}
+        {waitingDocTitle && (
+          <div
+            className="rounded-lg border p-3 text-xs flex items-center gap-2"
+            style={{ background: 'var(--accent-soft)', borderColor: 'var(--accent)' }}
+          >
+            <FileCode2 className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-hover)' }} />
+            <div>
+              <div className="font-semibold">Editing in Center Pane</div>
+              <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                Complete <strong>{waitingDocTitle}</strong> in the center editor and click Submit (or Skip).
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Active Interactive Prompt or Review Card */}
+        {pendingPrompt && <PromptCard prompt={pendingPrompt} onRespond={onRespondPrompt} />}
+        {pendingReview && (
+          <ReviewCard
+            review={pendingReview}
+            editedDraftOverride={editedDraftOverride}
+            onRespond={onRespondPrompt}
+            onOpenCenterEdit={onOpenCenterEdit}
+          />
+        )}
+      </div>
+
+      {/* Composer */}
+      <div className="p-2.5 border-t space-y-2 shrink-0 relative" style={{ borderColor: 'var(--border)' }}>
+        {/* Slash Autocomplete Menu */}
+        {showSlashMenu && slashMatches.length > 0 && (
+          <div
+            className="absolute left-2.5 right-2.5 bottom-full mb-1 rounded-lg border shadow-2xl max-h-60 overflow-y-auto z-40 p-1"
+            style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+          >
+            {slashMatches.map((item, idx) => (
+              <button
+                key={item.cmd}
+                type="button"
+                onClick={() => applySlashCommand(item.cmd)}
+                className="w-full text-left px-2.5 py-1.5 rounded text-xs flex items-center justify-between gap-2"
+                style={{
+                  background: idx === slashIdx ? 'var(--accent-soft)' : 'transparent',
+                  color: 'var(--text-primary)'
+                }}
+              >
+                <span className="font-semibold text-[var(--cyan)]">{item.cmd}</span>
+                <span className="text-[11px] truncate" style={{ color: 'var(--text-muted)' }}>
+                  {item.desc}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* @File Mention Autocomplete */}
+        {mentionQuery !== null && mentionMatches.length > 0 && (
+          <div
+            className="absolute left-2.5 right-2.5 bottom-full mb-1 rounded-lg border shadow-2xl max-h-48 overflow-y-auto z-40 p-1"
+            style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+          >
+            {mentionMatches.map((filePath) => (
+              <button
+                key={filePath}
+                type="button"
+                onClick={() => applyMention(filePath)}
+                className="w-full text-left px-2.5 py-1 rounded text-xs flex items-center gap-2 hover:bg-[var(--bg-hover)]"
+              >
+                <AtSign className="w-3 h-3 shrink-0" style={{ color: 'var(--accent-hover)' }} />
+                <span className="truncate">{filePath}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Context Chips */}
+        <div className="flex flex-wrap items-center gap-1">
+          {activeTab && !activeTab.specialKind && (
+            <button
+              type="button"
+              onClick={() => setIncludeActiveFile((v) => !v)}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] border transition-colors"
+              style={{
+                background: includeActiveFile ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                borderColor: includeActiveFile ? 'var(--accent)' : 'var(--border)',
+                color: includeActiveFile ? 'var(--accent-hover)' : 'var(--text-muted)'
+              }}
+              title="Toggle attaching active Center Editor file to RAG query"
+            >
+              {includeActiveFile ? <Check className="w-2.5 h-2.5" /> : <FileCode2 className="w-2.5 h-2.5" />}
+              <span>Active: {activeTab.name}</span>
+            </button>
+          )}
+
+          {selection && selection.text.trim() && (
+            <button
+              type="button"
+              onClick={() => setIncludeSelection((v) => !v)}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] border"
+              style={{
+                background: includeSelection ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                borderColor: includeSelection ? 'var(--accent)' : 'var(--border)',
+                color: includeSelection ? 'var(--cyan)' : 'var(--text-muted)'
+              }}
+              title="Toggle attaching selected lines from Center Editor"
+            >
+              <span>
+                Sel L{selection.startLine}–{selection.endLine}
+              </span>
+            </button>
+          )}
+
+          {mentionedFiles.map((fp) => (
+            <span
+              key={fp}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] border"
+              style={{ background: 'var(--accent-soft)', borderColor: 'var(--accent)', color: 'var(--text-primary)' }}
+            >
+              <span>@{fp.split('/').pop()}</span>
+              <button
+                type="button"
+                onClick={() => setMentionedFiles((prev) => prev.filter((p) => p !== fp))}
+              >
+                <X className="w-2.5 h-2.5" />
+              </button>
+            </span>
+          ))}
+        </div>
+
+        {/* Input Box */}
+        <div
+          className="rounded-lg border p-2 flex flex-col gap-1.5"
+          style={{ background: 'var(--bg-input)', borderColor: 'var(--border-strong)' }}
+        >
+          <textarea
+            rows={2}
+            value={inputText}
+            disabled={isRunning}
+            onChange={(e) => handleInputChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (showSlashMenu && slashMatches.length > 0) {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setSlashIdx((i) => (i + 1) % slashMatches.length);
+                  return;
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setSlashIdx((i) => (i - 1 + slashMatches.length) % slashMatches.length);
+                  return;
+                }
+                if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                  e.preventDefault();
+                  applySlashCommand(slashMatches[slashIdx].cmd);
+                  return;
+                }
+              }
+              if (e.key === 'Escape' && inputText) {
+                e.preventDefault();
+                setInputText('');
+                setMentionQuery(null);
+                return;
+              }
+              if (e.key === 'Enter' && (!e.shiftKey || e.ctrlKey || e.metaKey)) {
+                e.preventDefault();
+                handleSend();
+              }
+            }}
+            placeholder={
+              isRunning
+                ? `Running ${runningCommand || 'workflow'}…`
+                : 'Ask about your story, @file, or type / for commands…'
+            }
+            className="w-full bg-transparent text-xs outline-none resize-none disabled:opacity-50"
+            style={{ color: 'var(--text-primary)' }}
+          />
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-1.5 text-[10px]" style={{ color: 'var(--text-muted)' }}>
+              <button
+                type="button"
+                onClick={() => handleInputChange('/')}
+                className="flex items-center gap-0.5 px-1.5 py-0.5 rounded hover:bg-[var(--bg-hover)]"
+              >
+                <Slash className="w-3 h-3" />
+                Commands
+              </button>
+              <button
+                type="button"
+                onClick={() => handleInputChange(`${inputText}${inputText && !inputText.endsWith(' ') ? ' ' : ''}@`)}
+                className="flex items-center gap-0.5 px-1.5 py-0.5 rounded hover:bg-[var(--bg-hover)]"
+              >
+                <AtSign className="w-3 h-3" />
+                Attach File
+              </button>
+            </div>
+            <button
+              type="button"
+              disabled={!inputText.trim() || isRunning}
+              onClick={handleSend}
+              className="flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium disabled:opacity-40"
+              style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
+            >
+              <Send className="w-3 h-3" />
+              Send
+            </button>
+          </div>
+        </div>
+
+        {/* Live Quota Telemetry Bar right below chat text box */}
+        {quota?.models && quota.models.length > 0 && (
+          <div
+            className="rounded-md border px-2.5 py-1.5 space-y-1 text-[10px]"
+            style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)' }}
+          >
+            {quota.models.map((m) => (
+              <div key={m.model} className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+                <span className="font-semibold truncate max-w-[135px]" style={{ color: 'var(--cyan)' }} title={m.model}>
+                  {m.model.split('/').pop()}
+                </span>
+                <div className="flex flex-wrap items-center gap-2 tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+                  <span title="Tokens Per Minute (remaining / limit)">
+                    TPM {m.remainingTpm?.toLocaleString?.()}/{m.limitTpm?.toLocaleString?.()}
+                  </span>
+                  <span title="Requests Per Minute (used / limit)">
+                    RPM {m.usedRpm}/{m.limitRpm}
+                  </span>
+                  <span title="Requests Per Day (remaining / limit)">
+                    RPD {m.limitRpd == null ? `${m.usedRpd}/∞` : `${m.remainingRpd}/${m.limitRpd}`}
+                  </span>
+                  <span title="Tokens Per Day (used / limit)">
+                    TPD {m.limitTpd == null ? `${m.usedTpd?.toLocaleString?.()}/∞` : `${m.usedTpd?.toLocaleString?.()}/${m.limitTpd?.toLocaleString?.()}`}
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+}

@@ -77,9 +77,11 @@ export async function waitForOllama(baseUrl = 'http://127.0.0.1:11434', maxWaitM
 /**
  * Automatically pulls an embedding model from Ollama if not present
  */
-export async function pullOllamaModel(baseUrl = 'http://127.0.0.1:11434', model = 'embeddinggemma') {
+export async function pullOllamaModel(baseUrl = 'http://127.0.0.1:11434', model = 'embeddinggemma', onStatus = null) {
   const cleanBase = baseUrl.replace(/\/$/, '');
-  const spinner = createSpinner(`Pulling Ollama model '${model}'... (one-time setup)`).start();
+  const msg = `Pulling Ollama model '${model}'... (one-time setup)`;
+  const spinner = onStatus ? null : createSpinner(msg).start();
+  onStatus?.({ phase: 'pulling', message: msg, ok: true });
 
   try {
     const res = await fetch(`${cleanBase}/api/pull`, {
@@ -89,15 +91,21 @@ export async function pullOllamaModel(baseUrl = 'http://127.0.0.1:11434', model 
     });
 
     if (res.ok) {
-      spinner.succeed(`Ollama model '${model}' downloaded successfully.`);
+      const okMsg = `Ollama model '${model}' downloaded successfully.`;
+      spinner?.succeed(okMsg);
+      onStatus?.({ phase: 'pulled', message: okMsg, ok: true });
       return true;
     } else {
       const errText = await res.text();
-      spinner.warn(`Failed to auto-pull '${model}': ${errText}. Run 'ollama pull ${model}' manually.`);
+      const warnMsg = `Failed to auto-pull '${model}': ${errText}. Run 'ollama pull ${model}' manually.`;
+      spinner?.warn(warnMsg);
+      onStatus?.({ phase: 'pull_error', message: warnMsg, ok: false });
       return false;
     }
   } catch (err) {
-    spinner.warn(`Error pulling '${model}': ${err.message}. Run 'ollama pull ${model}' manually.`);
+    const warnMsg = `Error pulling '${model}': ${err.message}. Run 'ollama pull ${model}' manually.`;
+    spinner?.warn(warnMsg);
+    onStatus?.({ phase: 'pull_error', message: warnMsg, ok: false });
     return false;
   }
 }
@@ -107,28 +115,36 @@ export async function pullOllamaModel(baseUrl = 'http://127.0.0.1:11434', model 
  * starts `ollama serve` automatically in background and waits for it.
  */
 export async function ensureOllamaRunning({
-  baseUrl = 'http://127.0.0.1:11434'
+  baseUrl = 'http://127.0.0.1:11434',
+  onStatus = null
 } = {}) {
   const cleanBase = baseUrl.replace(/\/$/, '');
   const isUp = await probeOllama(cleanBase, 2000);
 
   if (isUp) {
+    onStatus?.({ phase: 'ready', message: 'Ollama server connected.', ok: true });
     return { ok: true, alreadyRunning: true };
   }
 
   // If remote address, we cannot auto-start
   if (!isLocalOllama(cleanBase)) {
+    const errMsg = `Could not connect to remote Ollama server at ${cleanBase}.`;
+    onStatus?.({ phase: 'offline', message: errMsg, ok: false });
     return {
       ok: false,
-      error: `Could not connect to remote Ollama server at ${cleanBase}.`
+      error: errMsg
     };
   }
 
-  const spinner = createSpinner("Ollama not running. Starting 'ollama serve' in background...").start();
+  const startMsg = "Ollama not running. Starting 'ollama serve' in background...";
+  const spinner = onStatus ? null : createSpinner(startMsg).start();
+  onStatus?.({ phase: 'starting', message: startMsg, ok: true });
   const spawned = startOllamaProcess();
 
   if (!spawned) {
-    spinner.fail("Could not spawn 'ollama serve'. Ensure Ollama is installed and in your PATH.");
+    const failMsg = "Could not spawn 'ollama serve'. Ensure Ollama is installed and in your PATH.";
+    spinner?.fail(failMsg);
+    onStatus?.({ phase: 'error', message: failMsg, ok: false });
     return {
       ok: false,
       error: 'Ollama command not found in PATH.'
@@ -137,10 +153,14 @@ export async function ensureOllamaRunning({
 
   const ready = await waitForOllama(cleanBase, 12000);
   if (ready) {
-    spinner.succeed("Ollama server started successfully ('ollama serve').");
+    const okMsg = "Ollama server started successfully ('ollama serve').";
+    spinner?.succeed(okMsg);
+    onStatus?.({ phase: 'ready', message: okMsg, ok: true });
     return { ok: true, autoStarted: true };
   } else {
-    spinner.warn("Launched 'ollama serve', but server did not respond within timeout.");
+    const warnMsg = "Launched 'ollama serve', but server did not respond within timeout.";
+    spinner?.warn(warnMsg);
+    onStatus?.({ phase: 'offline', message: warnMsg, ok: false });
     return {
       ok: false,
       error: `Could not connect to Ollama at ${cleanBase} after auto-start attempt.`

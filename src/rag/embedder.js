@@ -14,9 +14,9 @@ export class OllamaEmbedder {
     this.dimensions = config.ollama?.embeddingDimensions || this.dimensions;
   }
 
-  async checkConnection({ autoStart = true } = {}) {
+  async checkConnection({ autoStart = true, onStatus = null } = {}) {
     if (autoStart) {
-      const ensureRes = await ensureOllamaRunning({ baseUrl: this.baseUrl, model: this.model });
+      const ensureRes = await ensureOllamaRunning({ baseUrl: this.baseUrl, model: this.model, onStatus });
       if (!ensureRes.ok) {
         return {
           ok: false,
@@ -45,7 +45,7 @@ export class OllamaEmbedder {
 
       if (!hasModel && autoStart) {
         // Automatically attempt to pull the model if missing
-        await pullOllamaModel(this.baseUrl, this.model);
+        await pullOllamaModel(this.baseUrl, this.model, onStatus);
         const retryTags = await fetch(`${this.baseUrl}/api/tags`, {
           method: 'GET',
           headers: { 'Content-Type': 'application/json' },

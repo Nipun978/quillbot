@@ -652,3 +652,153 @@ export async function runOnboardingWizard(cwd = process.cwd()) {
   console.log(chalk.green('Setup complete! Configuration saved to .quillbot/config.json\n'));
   return newConfig;
 }
+
+/**
+ * Returns a copy of config with the raw Groq API key masked for safe UI consumption.
+ */
+export function maskConfigForUi(config = {}) {
+  const rawKey = String(config?.groqApiKey || '');
+  let groqApiKeyMasked = '';
+  if (rawKey.length > 8) {
+    groqApiKeyMasked = `${rawKey.slice(0, 4)}••••${rawKey.slice(-4)}`;
+  } else if (rawKey.length > 0) {
+    groqApiKeyMasked = '••••';
+  }
+  const { groqApiKey: _omitted, ...safeConfig } = config || {};
+  return {
+    ...safeConfig,
+    hasGroqApiKey: Boolean(rawKey.trim()),
+    groqApiKeyMasked
+  };
+}
+
+/**
+ * Validates, probes (if key changed), and persists configuration updates from the Web IDE.
+ */
+export async function validateAndSaveConfigUpdate(cwd = process.cwd(), updates = {}) {
+  const existing = (await hasConfig(cwd)) ? await loadConfig(cwd) : getDefaultConfig();
+  const defaults = getDefaultConfig();
+
+  const candidateKey = typeof updates.groqApiKey === 'string' && updates.groqApiKey.trim()
+    ? updates.groqApiKey.trim()
+    : existing.groqApiKey;
+
+  if (!candidateKey) {
+    throw new Error('Groq API Key is required.');
+  }
+
+  let probeResult = null;
+  let apiTier = updates.apiTier || existing.apiTier || 'free';
+  let rateLimits = existing.rateLimits || defaults.rateLimits;
+  let cooldownSeconds = updates.cooldownSeconds !== undefined
+    ? Number(updates.cooldownSeconds)
+    : existing.cooldownSeconds;
+
+  const smallModel = (updates.models?.small || existing.models?.small || defaults.models.small).trim();
+  const largeModel = (updates.models?.large || existing.models?.large || defaults.models.large).trim();
+
+  const keyChanged = typeof updates.groqApiKey === 'string' && updates.groqApiKey.trim() && updates.groqApiKey.trim() !== existing.groqApiKey;
+  if (!updates.skipProbe && (keyChanged || updates.reprobe)) {
+    probeResult = await probeApiKey({ apiKey: candidateKey, model: smallModel });
+    if (!probeResult.valid) {
+      throw new Error(probeResult.error || `Groq API Key rejected (HTTP ${probeResult.status || 401}).`);
+    }
+    apiTier = probeResult.tier === 'developer' ? 'paid' : 'free';
+    rateLimits = probeResult.limits || rateLimits;
+    if (updates.cooldownSeconds === undefined) {
+      cooldownSeconds = apiTier === 'paid' ? 0 : 45;
+    }
+  }
+
+  const isPaid = apiTier === 'paid' || apiTier === 'developer';
+  const projectTitle = (updates.projectTitle !== undefined ? String(updates.projectTitle) : existing.projectTitle).trim() || 'Untitled Novel';
+  const writingStyle = (updates.writingStyle !== undefined ? String(updates.writingStyle) : existing.writingStyle).trim() || defaults.writingStyle;
+
+  let enhancedWritingStyle = existing.enhancedWritingStyle || '';
+  const styleChanged = writingStyle !== existing.writingStyle;
+  if (typeof updates.enhancedWritingStyle === 'string' && updates.enhancedWritingStyle.trim() && !updates.reEnhanceStyle) {
+    enhancedWritingStyle = updates.enhancedWritingStyle.trim();
+  } else if (updates.reEnhanceStyle || (styleChanged && updates.autoEnhanceStyle !== false) || (!enhancedWritingStyle && updates.autoEnhanceStyle)) {
+    enhancedWritingStyle = await enhanceWritingStyleWithAi({
+      projectTitle,
+      writingStyle,
+      groqApiKey: candidateKey,
+      model: smallModel,
+      baseUrl: updates.groqBaseUrl || existing.groqBaseUrl || existing.baseUrl
+    });
+  }
+
+  let requestedEffort = String(
+    updates.generation?.defaultReasoningEffort ||
+    updates.defaultReasoningEffort ||
+    existing.generation?.defaultReasoningEffort ||
+    'medium'
+  ).toLowerCase();
+  if (!REASONING_LEVELS.includes(requestedEffort)) requestedEffort = 'medium';
+  if (!isPaid && requestedEffort === 'high') requestedEffort = 'medium';
+
+  let planningCreativity = String(
+    updates.generation?.planningCreativity ||
+    updates.defaultPlanningCreativity ||
+    existing.generation?.planningCreativity ||
+    'balanced'
+  ).toLowerCase().trim();
+  if (!PLANNING_CREATIVITY_LEVELS.includes(planningCreativity)) {
+    planningCreativity = 'balanced';
+  }
+
+  const nextConfig = {
+    ...defaults,
+    ...existing,
+    ...(updates.groqBaseUrl !== undefined ? { groqBaseUrl: updates.groqBaseUrl } : {}),
+    projectTitle,
+    writingStyle,
+    enhancedWritingStyle,
+    groqApiKey: candidateKey,
+    apiTier,
+    cooldownSeconds: Number.isFinite(cooldownSeconds) ? Math.max(0, cooldownSeconds) : (isPaid ? 0 : 45),
+    rateLimits,
+    defaultPlanningCreativity: planningCreativity,
+    editor: (updates.editor !== undefined ? String(updates.editor) : existing.editor || defaults.editor).trim(),
+    models: {
+      small: smallModel,
+      large: largeModel
+    },
+    ollama: {
+      ...defaults.ollama,
+      ...(existing.ollama || {}),
+      ...(updates.ollama || {})
+    },
+    rag: {
+      ...defaults.rag,
+      ...(existing.rag || {}),
+      ...(updates.rag || {})
+    },
+    generation: {
+      ...defaults.generation,
+      ...(existing.generation || {}),
+      ...(updates.generation || {}),
+      defaultReasoningEffort: requestedEffort,
+      defaultPlanningCreativity: planningCreativity,
+      planningCreativity,
+      temperaturePlan: resolvePlanningTemperature(planningCreativity),
+      temperatureWrite: INVARIANT_TEMPERATURES.temperatureWrite,
+      temperatureSummaries: INVARIANT_TEMPERATURES.temperatureSummaries,
+      creativity: 'off'
+    }
+  };
+
+  await ensureProjectDirectories(cwd, nextConfig);
+  await saveConfig(nextConfig, cwd);
+  await updateInstructionsFile(cwd, {
+    projectTitle: nextConfig.projectTitle,
+    writingStyle: nextConfig.writingStyle,
+    enhancedWritingStyle: nextConfig.enhancedWritingStyle
+  });
+
+  return {
+    config: nextConfig,
+    maskedConfig: maskConfigForUi(nextConfig),
+    probeResult
+  };
+}

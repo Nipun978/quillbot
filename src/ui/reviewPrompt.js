@@ -203,6 +203,28 @@ export function parseIssueIndices(inputStr, totalIssues) {
   return Array.from(selected).sort((a, b) => a - b);
 }
 
+/**
+ * Formats Continuity Critic issues into structured revision feedback for regeneration.
+ */
+export function formatCriticFixFeedback(criticIssues = [], selectedIndices = null) {
+  const indices = Array.isArray(selectedIndices) && selectedIndices.length > 0
+    ? selectedIndices
+    : criticIssues.map((_, i) => i);
+  let targetIssues = indices.map((i) => criticIssues[i]).filter(Boolean);
+  if (targetIssues.length === 0) {
+    targetIssues = criticIssues;
+  }
+
+  const formattedCriticFixInstructions = targetIssues.map((issue, idx) => {
+    const typeStr = (issue.category || issue.type) ? `[${issue.category || issue.type}] ` : '';
+    const quoteStr = issue.quote ? `\n- Quote: "${issue.quote}"` : '';
+    const fixStr = issue.fixSuggestion ? `\n- Fix: ${issue.fixSuggestion}` : '';
+    return `${idx + 1}. ${typeStr}${issue.description}${quoteStr}${fixStr}`;
+  }).join('\n\n');
+
+  return `Please fix the following issues detected by Continuity & Plan Critic:\n\n${formattedCriticFixInstructions}`;
+}
+
 export async function promptReviewWorkflow({
   draftContent = '',
   itemLabel = 'draft',
@@ -299,8 +321,7 @@ export async function promptReviewWorkflow({
   }
 
   if (action === 'fix_critic') {
-    let targetIssues = criticIssues;
-
+    let selectedIndices = null;
     if (criticIssues.length > 1 && process.stdin.isTTY) {
       ensureStdinRaw();
       let issueSelection = '';
@@ -330,24 +351,13 @@ export async function promptReviewWorkflow({
         issueSelection = 'all';
       }
 
-      const selectedIndices = parseIssueIndices(issueSelection, criticIssues.length);
-      targetIssues = selectedIndices.map((i) => criticIssues[i]).filter(Boolean);
-      if (targetIssues.length === 0) {
-        targetIssues = criticIssues;
-      }
+      selectedIndices = parseIssueIndices(issueSelection, criticIssues.length);
     }
-
-    const formattedCriticFixInstructions = targetIssues.map((issue, idx) => {
-      const typeStr = (issue.category || issue.type) ? `[${issue.category || issue.type}] ` : '';
-      const quoteStr = issue.quote ? `\n- Quote: "${issue.quote}"` : '';
-      const fixStr = issue.fixSuggestion ? `\n- Fix: ${issue.fixSuggestion}` : '';
-      return `${idx + 1}. ${typeStr}${issue.description}${quoteStr}${fixStr}`;
-    }).join('\n\n');
 
     return {
       action: 'retry',
       content: draftContent,
-      feedback: `Please fix the following issues detected by Continuity & Plan Critic:\n\n${formattedCriticFixInstructions}`
+      feedback: formatCriticFixFeedback(criticIssues, selectedIndices)
     };
   }
 

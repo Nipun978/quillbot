@@ -1,7 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import chalk from 'chalk';
-import { navInput, navSelect, isEscapeBack, ESCAPE_BACK } from '../ui/navPrompt.js';
 import {
   PLAN_CHAPTER_SYSTEM_PROMPT,
   PLAN_CHAPTER_HEADER_SYSTEM_PROMPT,
@@ -19,15 +18,26 @@ import {
 import { setActiveBeat, loadState } from '../config/stateManager.js';
 import { createBackup } from '../config/backupManager.js';
 import { parseBeatsFromPlan, parseChapterPlanHeader } from './writeChapter.js';
-import { createSpinner, printMarkdown } from '../ui/renderer.js';
-import { promptReviewWorkflow, openInEditor } from '../ui/reviewPrompt.js';
 import { syncAllFiles } from '../rag/fileSync.js';
-import { ensureStdinRaw } from '../ui/ttyManager.js';
+import { resolveUiAdapter, isEscapeBack, ESCAPE_BACK } from '../ui/uiAdapter.js';
 import {
   saveCondensedBeatPlan,
   loadPlanningContinuityContext,
   loadStoryContextForChapter
 } from '../config/condensedManager.js';
+
+async function syncPlanIndex({ cwd, planFile, chapterNum, vectorStore, embedder, config }) {
+  if (vectorStore && typeof vectorStore.syncFile === 'function') {
+    await vectorStore.syncFile(planFile, 'project-plan', {
+      chapter_number: chapterNum,
+      authority_tier: 2
+    });
+    return;
+  }
+  if (vectorStore && embedder) {
+    await syncAllFiles({ cwd, vectorStore, embedder, config });
+  }
+}
 
 export function padChapter(num) {
   return String(num).padStart(2, '0');
@@ -89,16 +99,16 @@ function buildMacroStorySummaryString({ storySoFar = '', previousChapterSummary 
 }
 
 export async function promptPlanningCreativity(config = {}, options = {}) {
+  const activeUi = resolveUiAdapter(options.ui);
   const configDefault = config?.generation?.planningCreativity || config?.defaultPlanningCreativity || config?.planningCreativity || 'balanced';
   const requestedDefault = String(options.defaultLevel || '').toLowerCase().trim();
   const defaultLevel = PLANNING_CREATIVITY_LEVELS.includes(requestedDefault) ? requestedDefault : configDefault;
   const allowBack = Boolean(options.allowBack);
 
-  if (!process.stdin.isTTY) {
+  if (!activeUi.isInteractive) {
     return defaultLevel;
   }
 
-  ensureStdinRaw();
   const choices = [
     {
       name: `${chalk.bold('balanced (0.5)')}          — Recommended: Grounded sensory micro-details & non-verbal subtext`,
@@ -123,10 +133,10 @@ export async function promptPlanningCreativity(config = {}, options = {}) {
   ];
 
   try {
-    const res = await navSelect({
+    const res = await activeUi.select({
       message: options.message || `Select Planning Creativity Level [default: ${defaultLevel}]:`,
       choices,
-      default: defaultLevel,
+      defaultValue: defaultLevel,
       showBackHint: allowBack
     });
     if (isEscapeBack(res)) {
@@ -146,13 +156,15 @@ async function promptBeatInputsWithCreativity({
   defaultCreativity = 'balanced',
   explicitCreativity = null,
   skipTextPrompts = false,
-  config = {}
+  config = {},
+  ui = null
 }) {
+  const activeUi = resolveUiAdapter(ui);
   let beatEvents = initialEvents;
   let beatNotes = initialNotes;
   let beatCreativity = explicitCreativity || defaultCreativity;
 
-  if (!process.stdin.isTTY) {
+  if (!activeUi.isInteractive) {
     return {
       cancelled: false,
       beatEvents,
@@ -161,7 +173,6 @@ async function promptBeatInputsWithCreativity({
     };
   }
 
-  ensureStdinRaw();
   const maxStep = explicitCreativity ? 1 : 2;
   let inputStep = skipTextPrompts ? 2 : 0;
 
@@ -176,12 +187,13 @@ async function promptBeatInputsWithCreativity({
 
   while (inputStep >= 0 && inputStep <= maxStep) {
     if (inputStep === 0) {
-      const ans = await navInput({
+      const ans = await activeUi.promptText({
         message: isEditingExisting
           ? `What changes or improvements would you like for Beat ${beatNum}? (Press Enter for dramatic polish):`
           : `What should happen in Beat ${beatNum}? (Brief ideas, plot action, or press Enter for AI direction):`,
-        default: beatEvents,
-        prefill: beatEvents ? 'editable' : 'tab'
+        defaultValue: beatEvents,
+        prefill: beatEvents ? 'editable' : 'tab',
+        multiline: true
       });
       if (isEscapeBack(ans)) {
         return { cancelled: true, beatEvents, beatNotes, beatCreativity };
@@ -189,10 +201,11 @@ async function promptBeatInputsWithCreativity({
       beatEvents = ans || '';
       inputStep = 1;
     } else if (inputStep === 1) {
-      const ans = await navInput({
+      const ans = await activeUi.promptText({
         message: `Paste any author notes, dialogue lines, or beat instructions for Beat ${beatNum} (or press Enter to skip):`,
-        default: beatNotes,
-        prefill: beatNotes ? 'editable' : 'tab'
+        defaultValue: beatNotes,
+        prefill: beatNotes ? 'editable' : 'tab',
+        multiline: true
       });
       if (isEscapeBack(ans)) {
         inputStep = 0;
@@ -204,7 +217,8 @@ async function promptBeatInputsWithCreativity({
       const picked = await promptPlanningCreativity(config, {
         defaultLevel: beatCreativity,
         message: `Select Planning Creativity for Beat ${beatNum} [default: ${beatCreativity}]:`,
-        allowBack: true
+        allowBack: true,
+        ui: activeUi
       });
       if (isEscapeBack(picked)) {
         if (skipTextPrompts) {
@@ -230,10 +244,12 @@ async function reviewWithCreativitySupport({
   reviewArgs,
   currentCreativity,
   config,
-  creativityMessage = 'Select new planning creativity level:'
+  creativityMessage = 'Select new planning creativity level:',
+  ui = null
 }) {
+  const activeUi = resolveUiAdapter(ui);
   while (true) {
-    const review = await promptReviewWorkflow({
+    const review = await activeUi.reviewDraft({
       ...reviewArgs,
       allowCreativityChange: true
     });
@@ -243,7 +259,8 @@ async function reviewWithCreativitySupport({
     const picked = await promptPlanningCreativity(config, {
       defaultLevel: currentCreativity,
       message: creativityMessage,
-      allowBack: true
+      allowBack: true,
+      ui: activeUi
     });
     if (!isEscapeBack(picked)) {
       return {
@@ -420,9 +437,13 @@ export async function runEditSingleBeatPlanWorkflow({
   conversationMgr,
   config,
   userGuidance = '',
-  explicitCreativity = null
+  explicitCreativity = null,
+  ui = null
 }) {
+  const activeUi = resolveUiAdapter(ui);
   const padded = padChapter(chapterNum);
+  const relPlanPath = `project/chapter-${padded}/plan.md`;
+  const relCondensedPath = `.condensed/chapters/chapter-${padded}/chapter-so-far.md`;
   let targetNum = typeof targetBeatNum === 'number' ? targetBeatNum : null;
 
   if (targetBeatNum === 'add' || targetNum === null) {
@@ -438,9 +459,9 @@ export async function runEditSingleBeatPlanWorkflow({
   const defaultBeatCreativity = explicitCreativity || matchedBeat?.planningCreativity || existingHeader.planningCreativity || configDefaultCreativity;
 
   if (isEditingExisting) {
-    console.log(chalk.bold.cyan(`\n  Editing Planned Beat ${targetNum} of Chapter ${chapterNum}: "${matchedBeat.title}"`));
+    activeUi.notify('cyan', `\n  Editing Planned Beat ${targetNum} of Chapter ${chapterNum}: "${matchedBeat.title}"`);
   } else {
-    console.log(chalk.bold.cyan(`\n  Adding Beat ${targetNum} to Chapter ${chapterNum} Plan`));
+    activeUi.notify('cyan', `\n  Adding Beat ${targetNum} to Chapter ${chapterNum} Plan`);
   }
 
   let beatEditMode = 'generate_prompt';
@@ -450,14 +471,13 @@ export async function runEditSingleBeatPlanWorkflow({
   let selectedPlanningCreativity = defaultBeatCreativity;
 
   while (true) {
-    ensureStdinRaw();
-    if (isEditingExisting && !userGuidance && process.stdin.isTTY) {
+    if (isEditingExisting && !userGuidance && activeUi.isInteractive) {
       try {
-        beatEditMode = await navSelect({
+        beatEditMode = await activeUi.select({
           message: `Beat ${targetNum} plan already exists ("${matchedBeat.title}"). How would you like to edit it?`,
           choices: [
             { name: '1. Generate with additional prompt (AI re-planning with instructions)', value: 'generate_prompt' },
-            { name: '2. Open in editor (manual edits to beat plan)', value: 'editor' },
+            { name: activeUi.isCli ? '2. Open in editor (manual edits to beat plan)' : '2. Edit directly in Center Pane', value: 'editor' },
             { name: '← Cancel / Return', value: 'cancel' }
           ]
         });
@@ -473,13 +493,21 @@ export async function runEditSingleBeatPlanWorkflow({
         const rawToEdit = stripCreativityComments(
           matchedBeat.rawBlock || `### Beat ${matchedBeat.num}: ${matchedBeat.title}\n- **Characters:** ${matchedBeat.characters || ''}\n- **Setting:** ${matchedBeat.location || ''}\n- **Beat Outline:**\n${matchedBeat.beatOutline || matchedBeat.action || ''}\n- **Author's Notes:** ${matchedBeat.authorNotes || matchedBeat.goalHook || ''}\n- **Beat Instructions:** ${matchedBeat.beatInstructions || ''}`
         );
-        const editedBeatPlan = await openInEditor(rawToEdit, config.editor);
+        const editedRes = await activeUi.editDocument({
+          kind: 'beat_plan',
+          title: `Edit Chapter ${chapterNum} Beat ${targetNum} Plan`,
+          content: rawToEdit,
+          preferredEditor: config.editor,
+          targetPath: relPlanPath
+        });
+        const editedBeatPlan = editedRes.content;
 
-        console.log('\n' + chalk.bold.magenta(`--- Beat ${targetNum} Plan Preview ---`));
-        printMarkdown(editedBeatPlan);
+        activeUi.printPreview(`--- Beat ${targetNum} Plan Preview ---`, editedBeatPlan);
 
-        const review = await promptReviewWorkflow({
+        const review = await activeUi.reviewDraft({
           draftContent: editedBeatPlan,
+          previousContent: rawToEdit,
+          targetPath: relPlanPath,
           itemLabel: `Chapter ${chapterNum} Beat ${targetNum} Plan`,
           allowPause: false,
           preferredEditor: config.editor,
@@ -492,7 +520,7 @@ export async function runEditSingleBeatPlanWorkflow({
           continue;
         }
         if (review.action !== 'accept') {
-          console.log(chalk.yellow(`\nBeat ${targetNum} edits discarded.`));
+          activeUi.notify('warn', `\nBeat ${targetNum} edits discarded.`);
           return '__back__';
         }
 
@@ -509,7 +537,7 @@ export async function runEditSingleBeatPlanWorkflow({
 
         const updatedBeats = parseBeatsFromPlan(updatedPlan);
         const matched = updatedBeats.find((b) => b.num === targetNum) || { num: targetNum, title: `Beat ${targetNum}`, rawBlock: finalBeatPlan };
-        const condenseSpinner = createSpinner(`Condensing Beat ${targetNum} plan with 20B model...`).start();
+        const condenseSpinner = activeUi.spinner(`Condensing Beat ${targetNum} plan with 20B model...`).start();
         try {
           await saveCondensedBeatPlan({
             chapterNum,
@@ -520,19 +548,17 @@ export async function runEditSingleBeatPlanWorkflow({
             cwd,
             config
           });
-          condenseSpinner.succeed(`Beat ${targetNum} condensed into .condensed/chapters/chapter-${padded}/chapter-so-far.md`);
+          condenseSpinner.succeed(`Beat ${targetNum} condensed into ${relCondensedPath}`);
         } catch (err) {
           condenseSpinner.fail(`Failed to condense Beat ${targetNum} plan: ${err.message}`);
         }
 
-        console.log(chalk.green(`\nBeat ${targetNum} saved into project/chapter-${padded}/plan.md`));
+        activeUi.notify('success', `\nBeat ${targetNum} saved into ${relPlanPath}`);
+        activeUi.emitMeta('files_changed', { paths: [relPlanPath, relCondensedPath] });
 
-        const syncSpinner = createSpinner('Syncing updated plan to LanceDB...').start();
+        const syncSpinner = activeUi.spinner('Syncing updated plan to LanceDB...').start();
         try {
-          await vectorStore.syncFile(planFile, 'project-plan', {
-            chapter_number: chapterNum,
-            authority_tier: 2
-          });
+          await syncPlanIndex({ cwd, planFile, chapterNum, vectorStore, embedder, config });
           syncSpinner.succeed('Updated plan indexed into LanceDB.');
         } catch (err) {
           syncSpinner.warn(`LanceDB indexing warning: ${err.message}`);
@@ -542,7 +568,7 @@ export async function runEditSingleBeatPlanWorkflow({
       }
     }
 
-    if (process.stdin.isTTY) {
+    if (activeUi.isInteractive) {
       const inputRes = await promptBeatInputsWithCreativity({
         beatNum: targetNum,
         isEditingExisting,
@@ -551,7 +577,8 @@ export async function runEditSingleBeatPlanWorkflow({
         defaultCreativity: selectedPlanningCreativity,
         explicitCreativity,
         skipTextPrompts: Boolean(userGuidance),
-        config
+        config,
+        ui: activeUi
       });
 
       if (inputRes.cancelled) {
@@ -573,7 +600,7 @@ export async function runEditSingleBeatPlanWorkflow({
       }
     }
 
-    const spinner = createSpinner('Gathering story lore & beat context...').start();
+    const spinner = activeUi.spinner('Gathering story lore & beat context...').start();
     const instructions = await loadInstructions(cwd);
     const { storySoFar, previousChapterSummary } = await loadStoryContextForChapter({
       currentChapterNum: chapterNum,
@@ -632,6 +659,7 @@ export async function runEditSingleBeatPlanWorkflow({
     let accepted = false;
     let finalBeatPlan = '';
     let returnedBackFromReview = false;
+    const largeModel = config.models?.large || 'openai/gpt-oss-120b';
 
     while (!accepted) {
       const profile = getExecutionProfile('PLAN_BEAT', config, selectedPlanningCreativity);
@@ -640,7 +668,7 @@ export async function runEditSingleBeatPlanWorkflow({
       const reasoningEffort = profile.reasoningEffort;
       const maxTokens = profile.maxTokens;
 
-      const beatSpinner = createSpinner(
+      const beatSpinner = activeUi.spinner(
         isEditingExisting
           ? `Re-planning Beat ${targetNum} for Chapter ${chapterNum} (${selectedPlanningCreativity}, temp ${planTemp})...`
           : `Drafting Beat ${targetNum} for Chapter ${chapterNum} (${selectedPlanningCreativity}, temp ${planTemp})...`
@@ -685,10 +713,12 @@ Generate the streamlined planning blueprint for Beat ${targetNum} matching:
 - **Beat Instructions:** [Concise beat-level prose directives: pacing, tone, and emotional distance. NO camera/screenplay jargon.]`;
 
         if (groqClient?.quotaManager) {
-          const cd = config?.cooldownSeconds !== undefined ? config.cooldownSeconds : (process.stdin?.isTTY ? 45 : 0);
+          const cd = config?.cooldownSeconds !== undefined ? config.cooldownSeconds : (activeUi.isInteractive ? 45 : 0);
           await groqClient.quotaManager.enforceGenerationCooldown({
             cooldownSeconds: cd,
-            isPaid: config?.apiTier === 'paid' || config?.apiTier === 'developer'
+            isPaid,
+            onWait: activeUi.createCooldownHandler?.({ isPaid, model: largeModel, reason: 'cooldown' }),
+            signal: activeUi.signal
           });
         }
 
@@ -714,22 +744,24 @@ Generate the streamlined planning blueprint for Beat ${targetNum} matching:
         return;
       }
 
-      console.log('\n' + chalk.bold.magenta(`--- Beat ${targetNum} Plan Preview ---`));
-      printMarkdown(finalBeatPlan);
+      activeUi.printPreview(`--- Beat ${targetNum} Plan Preview ---`, finalBeatPlan);
 
       const { review, nextCreativity } = await reviewWithCreativitySupport({
         reviewArgs: {
           draftContent: finalBeatPlan,
+          previousContent: matchedBeat ? stripCreativityComments(matchedBeat.rawBlock || '') : '',
+          targetPath: relPlanPath,
           itemLabel: `Chapter ${chapterNum} Beat ${targetNum} Plan`,
           allowPause: false,
           preferredEditor: config.editor,
           quotaManager: groqClient?.quotaManager,
           config,
-          model: config.models?.large || 'openai/gpt-oss-120b'
+          model: largeModel
         },
         currentCreativity: selectedPlanningCreativity,
         config,
-        creativityMessage: `Select new Planning Creativity for Beat ${targetNum}:`
+        creativityMessage: `Select new Planning Creativity for Beat ${targetNum}:`,
+        ui: activeUi
       });
 
       if (review.action === 'accept') {
@@ -740,8 +772,8 @@ Generate the streamlined planning blueprint for Beat ${targetNum} matching:
       } else if (review.action === 'retry') {
         currentFeedback = review.feedback || 'Please refine the action and goal/hook.';
       } else if (review.action === 'back') {
-        console.log(chalk.yellow(`\nBeat ${targetNum} plan draft discarded.`));
-        if (!userGuidance && process.stdin.isTTY) {
+        activeUi.notify('warn', `\nBeat ${targetNum} plan draft discarded.`);
+        if (!userGuidance && activeUi.isInteractive) {
           returnedBackFromReview = true;
           break;
         }
@@ -761,7 +793,7 @@ Generate the streamlined planning blueprint for Beat ${targetNum} matching:
 
     const updatedBeats = parseBeatsFromPlan(updatedPlan);
     const matched = updatedBeats.find((b) => b.num === targetNum) || { num: targetNum, title: `Beat ${targetNum}`, rawBlock: finalBeatPlan };
-    const condenseSpinner = createSpinner(`Condensing Beat ${targetNum} plan with 20B model...`).start();
+    const condenseSpinner = activeUi.spinner(`Condensing Beat ${targetNum} plan with 20B model...`).start();
     try {
       await saveCondensedBeatPlan({
         chapterNum,
@@ -772,16 +804,17 @@ Generate the streamlined planning blueprint for Beat ${targetNum} matching:
         cwd,
         config
       });
-      condenseSpinner.succeed(`Beat ${targetNum} condensed into .condensed/chapters/chapter-${padded}/chapter-so-far.md`);
+      condenseSpinner.succeed(`Beat ${targetNum} condensed into ${relCondensedPath}`);
     } catch (err) {
       condenseSpinner.fail(`Failed to condense Beat ${targetNum} plan: ${err.message}`);
     }
 
-    console.log(chalk.green(`\nBeat ${targetNum} saved into project/chapter-${padded}/plan.md`));
+    activeUi.notify('success', `\nBeat ${targetNum} saved into ${relPlanPath}`);
+    activeUi.emitMeta('files_changed', { paths: [relPlanPath, relCondensedPath] });
 
-    const syncSpinner = createSpinner('Indexing updated plan into LanceDB...').start();
+    const syncSpinner = activeUi.spinner('Indexing updated plan into LanceDB...').start();
     try {
-      await syncAllFiles({ cwd, vectorStore, embedder, config });
+      await syncPlanIndex({ cwd, planFile, chapterNum, vectorStore, embedder, config });
       syncSpinner.succeed('Updated plan indexed into LanceDB.');
     } catch (err) {
       syncSpinner.fail(`Indexing failed: ${err.message}`);
@@ -799,8 +832,10 @@ export async function runPlanChapterWorkflow({
   embedder,
   reranker,
   conversationMgr,
-  config
+  config,
+  ui = null
 }) {
+  const activeUi = resolveUiAdapter(ui);
   let chapterNum = NaN;
   let targetBeatNum = null;
   let userGuidance = '';
@@ -837,13 +872,12 @@ export async function runPlanChapterWorkflow({
   }
 
   if (isNaN(chapterNum) || chapterNum < 1) {
-    ensureStdinRaw();
-    if (process.stdin.isTTY) {
+    if (activeUi.isInteractive) {
       try {
         const state = await loadState(cwd);
-        const chInput = await navInput({
+        const chInput = await activeUi.promptText({
           message: 'Enter chapter number to plan:',
-          default: String(state.activeChapter || 1),
+          defaultValue: String(state.activeChapter || 1),
           prefill: 'editable'
         });
         if (isEscapeBack(chInput)) {
@@ -855,13 +889,15 @@ export async function runPlanChapterWorkflow({
   }
 
   if (isNaN(chapterNum) || chapterNum < 1) {
-    console.log(chalk.yellow('Please specify a valid chapter number to plan.'));
+    activeUi.notify('warn', 'Please specify a valid chapter number to plan.');
     return;
   }
 
   const padded = padChapter(chapterNum);
   const chapterDir = path.join(cwd, 'project', `chapter-${padded}`);
   const planFile = path.join(chapterDir, 'plan.md');
+  const relPlanPath = `project/chapter-${padded}/plan.md`;
+  const relCondensedPath = `.condensed/chapters/chapter-${padded}/chapter-so-far.md`;
 
   let existingPlan = '';
   let hasExistingPlan = false;
@@ -890,22 +926,22 @@ export async function runPlanChapterWorkflow({
       conversationMgr,
       config,
       userGuidance,
-      explicitCreativity
+      explicitCreativity,
+      ui: activeUi
     });
     return;
   }
 
   let isEditingFullPlan = false;
   if (hasExistingPlan) {
-    console.log(chalk.bold.cyan(`\n  Chapter ${chapterNum} already has a plan (${existingBeats.length} beats present).`));
-    console.log(chalk.bold.yellow(`  Entering Chapter Plan Edit Mode...`));
+    activeUi.notify('cyan', `\n  Chapter ${chapterNum} already has a plan (${existingBeats.length} beats present).`);
+    activeUi.notify('warn', '  Entering Chapter Plan Edit Mode...');
 
     while (true) {
       let planAction = 'edit_full_plan';
-      ensureStdinRaw();
-      if (process.stdin.isTTY) {
+      if (activeUi.isInteractive) {
         try {
-          planAction = await navSelect({
+          planAction = await activeUi.select({
             message: `Chapter ${chapterNum} plan already exists. Choose an action:`,
             choices: [
               { name: `1. Edit an already planned beat (Choose from Beats 1–${existingBeats.length})`, value: 'edit_beat' },
@@ -925,10 +961,9 @@ export async function runPlanChapterWorkflow({
       }
       if (planAction === 'edit_beat') {
         let chosenBeat = 1;
-        ensureStdinRaw();
-        if (process.stdin.isTTY) {
+        if (activeUi.isInteractive) {
           try {
-            chosenBeat = await navSelect({
+            chosenBeat = await activeUi.select({
               message: `Select beat in Chapter ${chapterNum} plan to edit:`,
               choices: existingBeats.map((b) => ({
                 name: `Beat ${b.num}: ${b.title}`,
@@ -957,7 +992,8 @@ export async function runPlanChapterWorkflow({
           conversationMgr,
           config,
           userGuidance,
-          explicitCreativity
+          explicitCreativity,
+          ui: activeUi
         });
         if (res === '__back__') {
           continue;
@@ -980,7 +1016,8 @@ export async function runPlanChapterWorkflow({
           conversationMgr,
           config,
           userGuidance,
-          explicitCreativity
+          explicitCreativity,
+          ui: activeUi
         });
         if (res === '__back__') {
           continue;
@@ -998,21 +1035,21 @@ export async function runPlanChapterWorkflow({
     }
   }
 
-  console.log(
+  activeUi.notify(
+    'cyan',
     isEditingFullPlan
-      ? chalk.bold.cyan(`\n  Editing Chapter ${chapterNum} Plan (project/chapter-${padded}/plan.md)`)
-      : chalk.bold.cyan(`\n  Planning Chapter ${chapterNum} (project/chapter-${padded}/plan.md)`)
+      ? `\n  Editing Chapter ${chapterNum} Plan (${relPlanPath})`
+      : `\n  Planning Chapter ${chapterNum} (${relPlanPath})`
   );
 
   let fullPlanEditMode = 'generate_prompt';
-  ensureStdinRaw();
-  if (isEditingFullPlan && !userGuidance && process.stdin.isTTY) {
+  if (isEditingFullPlan && !userGuidance && activeUi.isInteractive) {
     try {
-      fullPlanEditMode = await navSelect({
+      fullPlanEditMode = await activeUi.select({
         message: `Chapter ${chapterNum} plan already exists. How would you like to edit it?`,
         choices: [
           { name: '1. Generate with additional prompt (AI re-planning with instructions)', value: 'generate_prompt' },
-          { name: '2. Open in editor (manual edits to plan.md)', value: 'editor' },
+          { name: activeUi.isCli ? '2. Open in editor (manual edits to plan.md)' : '2. Edit directly in Center Pane', value: 'editor' },
           { name: '← Cancel / Return', value: 'cancel' }
         ]
       });
@@ -1026,13 +1063,21 @@ export async function runPlanChapterWorkflow({
   }
 
   if (fullPlanEditMode === 'editor') {
-    const editedPlan = await openInEditor(existingPlan, config.editor);
+    const editedRes = await activeUi.editDocument({
+      kind: 'plan',
+      title: `Edit Chapter ${chapterNum} Plan`,
+      content: existingPlan,
+      preferredEditor: config.editor,
+      targetPath: relPlanPath
+    });
+    const editedPlan = editedRes.content;
 
-    console.log('\n' + chalk.bold.magenta(`--- Chapter ${chapterNum} Plan Preview ---`));
-    printMarkdown(editedPlan);
+    activeUi.printPreview(`--- Chapter ${chapterNum} Plan Preview ---`, editedPlan);
 
-    const review = await promptReviewWorkflow({
+    const review = await activeUi.reviewDraft({
       draftContent: editedPlan,
+      previousContent: existingPlan,
+      targetPath: relPlanPath,
       itemLabel: `Chapter ${chapterNum} Plan`,
       allowPause: false,
       preferredEditor: config.editor,
@@ -1042,7 +1087,7 @@ export async function runPlanChapterWorkflow({
     });
 
     if (review.action !== 'accept') {
-      console.log(chalk.yellow(`\nChapter ${chapterNum} plan edits discarded.`));
+      activeUi.notify('warn', `\nChapter ${chapterNum} plan edits discarded.`);
       return;
     }
 
@@ -1052,7 +1097,7 @@ export async function runPlanChapterWorkflow({
 
     const parsedBeats = parseBeatsFromPlan(review.content);
     if (parsedBeats.length > 0) {
-      const condenseSpinner = createSpinner(`Condensing ${parsedBeats.length} beats into .condensed with 20B model...`).start();
+      const condenseSpinner = activeUi.spinner(`Condensing ${parsedBeats.length} beats into .condensed with 20B model...`).start();
       try {
         for (const beat of parsedBeats) {
           await saveCondensedBeatPlan({
@@ -1065,20 +1110,18 @@ export async function runPlanChapterWorkflow({
             config
           });
         }
-        condenseSpinner.succeed(`All ${parsedBeats.length} beats condensed into .condensed/chapters/chapter-${padded}/chapter-so-far.md`);
+        condenseSpinner.succeed(`All ${parsedBeats.length} beats condensed into ${relCondensedPath}`);
       } catch (err) {
         condenseSpinner.fail(`Failed to condense beat plans: ${err.message}`);
       }
     }
 
-    console.log(chalk.green(`\nChapter ${chapterNum} plan saved to project/chapter-${padded}/plan.md`));
+    activeUi.notify('success', `\nChapter ${chapterNum} plan saved to ${relPlanPath}`);
+    activeUi.emitMeta('files_changed', { paths: [relPlanPath, relCondensedPath] });
 
-    const syncSpinner = createSpinner('Syncing updated plan to LanceDB...').start();
+    const syncSpinner = activeUi.spinner('Syncing updated plan to LanceDB...').start();
     try {
-      await vectorStore.syncFile(planFile, 'project-plan', {
-        chapter_number: chapterNum,
-        authority_tier: 2
-      });
+      await syncPlanIndex({ cwd, planFile, chapterNum, vectorStore, embedder, config });
       syncSpinner.succeed('Updated plan indexed into LanceDB.');
     } catch (err) {
       syncSpinner.warn(`LanceDB indexing warning: ${err.message}`);
@@ -1090,17 +1133,17 @@ export async function runPlanChapterWorkflow({
   let guidance = userGuidance;
   let chEvents = '';
   let chNotes = '';
-  ensureStdinRaw();
-  if (!guidance && process.stdin.isTTY) {
+  if (!guidance && activeUi.isInteractive) {
     let inputStep = 0;
     while (inputStep >= 0 && inputStep <= 1) {
       if (inputStep === 0) {
-        const ans = await navInput({
+        const ans = await activeUi.promptText({
           message: isEditingFullPlan
             ? `What changes or improvements would you like to make to Chapter ${chapterNum} plan? (Press Enter for structural polish):`
             : `What happens in Chapter ${chapterNum}? (Brief ideas, plot action, or press Enter for AI direction):`,
-          default: chEvents,
-          prefill: chEvents ? 'editable' : 'tab'
+          defaultValue: chEvents,
+          prefill: chEvents ? 'editable' : 'tab',
+          multiline: true
         });
         if (isEscapeBack(ans)) {
           return;
@@ -1108,10 +1151,11 @@ export async function runPlanChapterWorkflow({
         chEvents = ans || '';
         inputStep = 1;
       } else if (inputStep === 1) {
-        const ans = await navInput({
+        const ans = await activeUi.promptText({
           message: `Paste any author notes, constraints, or chapter instructions for Chapter ${chapterNum} (or press Enter to skip):`,
-          default: chNotes,
-          prefill: chNotes ? 'editable' : 'tab'
+          defaultValue: chNotes,
+          prefill: chNotes ? 'editable' : 'tab',
+          multiline: true
         });
         if (isEscapeBack(ans)) {
           inputStep = 0;
@@ -1127,7 +1171,7 @@ export async function runPlanChapterWorkflow({
     ].filter(Boolean).join('\n\n');
   }
 
-  const spinner = createSpinner('Gathering story continuity & canonical sources...').start();
+  const spinner = activeUi.spinner('Gathering story continuity & canonical sources...').start();
 
   const instructions = await loadInstructions(cwd);
   const { storySoFar: macroStorySoFar, previousChapterSummary: macroPrevSummary } = await loadStoryContextForChapter({
@@ -1165,14 +1209,19 @@ export async function runPlanChapterWorkflow({
   const defaultChapterCreativity = explicitCreativity || (isEditingFullPlan ? existingHeader.planningCreativity : '') || configDefaultCreativity;
   let selectedPlanningCreativity = explicitCreativity || await promptPlanningCreativity(config, {
     defaultLevel: defaultChapterCreativity,
-    message: `Select Chapter ${chapterNum} Planning Creativity [default: ${defaultChapterCreativity}]:`
+    message: `Select Chapter ${chapterNum} Planning Creativity [default: ${defaultChapterCreativity}]:`,
+    ui: activeUi
   });
+  if (isEscapeBack(selectedPlanningCreativity)) {
+    return;
+  }
 
   let finalPlan = '';
   const condensedBeatNums = new Set();
+  const largeModel = config.models?.large || 'openai/gpt-oss-120b';
 
   if (!isEditingFullPlan) {
-    console.log(chalk.bold.cyan(`\n  Step 1: Planning Chapter ${chapterNum} Foundation (Summary & Instructions)...`));
+    activeUi.notify('cyan', `\n  Step 1: Planning Chapter ${chapterNum} Foundation (Summary & Instructions)...`);
 
     const chapterAuthorOutline = guidance.trim();
 
@@ -1188,7 +1237,7 @@ export async function runPlanChapterWorkflow({
       const headerReasoning = headerProfile.reasoningEffort;
       const headerMaxTokens = headerProfile.maxTokens;
 
-      const headerSpinner = createSpinner(`Drafting Chapter ${chapterNum} Summary & Chapter Instructions (${selectedPlanningCreativity}, temp ${headerTemp})...`).start();
+      const headerSpinner = activeUi.spinner(`Drafting Chapter ${chapterNum} Summary & Chapter Instructions (${selectedPlanningCreativity}, temp ${headerTemp})...`).start();
       try {
         const headerPrompt = `${hierarchyXml}
 
@@ -1202,10 +1251,12 @@ ${headerFeedback ? `\nRevision Feedback:\n${headerFeedback}` : ''}
 Draft the Chapter Title, Chapter Summary (1-2 paragraphs), and Chapter Instructions (under 50 words) adhering strictly to the schema.`;
 
         if (groqClient?.quotaManager) {
-          const cd = config?.cooldownSeconds !== undefined ? config.cooldownSeconds : (process.stdin?.isTTY ? 45 : 0);
+          const cd = config?.cooldownSeconds !== undefined ? config.cooldownSeconds : (activeUi.isInteractive ? 45 : 0);
           await groqClient.quotaManager.enforceGenerationCooldown({
             cooldownSeconds: cd,
-            isPaid: config?.apiTier === 'paid' || config?.apiTier === 'developer'
+            isPaid,
+            onWait: activeUi.createCooldownHandler?.({ isPaid, model: largeModel, reason: 'cooldown' }),
+            signal: activeUi.signal
           });
         }
 
@@ -1231,22 +1282,23 @@ Draft the Chapter Title, Chapter Summary (1-2 paragraphs), and Chapter Instructi
         return;
       }
 
-      console.log('\n' + chalk.bold.magenta(`--- Chapter ${chapterNum} Foundation Preview ---`));
-      printMarkdown(chapterHeaderContent);
+      activeUi.printPreview(`--- Chapter ${chapterNum} Foundation Preview ---`, chapterHeaderContent);
 
       const { review, nextCreativity } = await reviewWithCreativitySupport({
         reviewArgs: {
           draftContent: chapterHeaderContent,
+          targetPath: relPlanPath,
           itemLabel: `Chapter ${chapterNum} Foundation`,
           allowPause: false,
           preferredEditor: config.editor,
           quotaManager: groqClient?.quotaManager,
           config,
-          model: config.models?.large || 'openai/gpt-oss-120b'
+          model: largeModel
         },
         currentCreativity: selectedPlanningCreativity,
         config,
-        creativityMessage: `Select new Chapter ${chapterNum} Planning Creativity:`
+        creativityMessage: `Select new Chapter ${chapterNum} Planning Creativity:`,
+        ui: activeUi
       });
 
       if (review.action === 'accept') {
@@ -1257,7 +1309,7 @@ Draft the Chapter Title, Chapter Summary (1-2 paragraphs), and Chapter Instructi
       } else if (review.action === 'retry') {
         headerFeedback = review.feedback || 'Please refine the chapter summary and tone instructions.';
       } else if (review.action === 'back') {
-        console.log(chalk.yellow(`\nChapter ${chapterNum} foundation draft discarded.`));
+        activeUi.notify('warn', `\nChapter ${chapterNum} foundation draft discarded.`);
         return;
       }
     }
@@ -1265,6 +1317,7 @@ Draft the Chapter Title, Chapter Summary (1-2 paragraphs), and Chapter Instructi
     await fs.mkdir(chapterDir, { recursive: true });
     let currentPlanMarkdown = `${chapterHeaderContent}\n\n## Beats\n`;
     await fs.writeFile(planFile, currentPlanMarkdown, 'utf8');
+    activeUi.emitMeta('files_changed', { paths: [relPlanPath] });
 
     const { title: chTitle, chapterSummary: chSummary, chapterInstructions: chInstructions } = parseChapterPlanHeader(currentPlanMarkdown);
 
@@ -1273,14 +1326,15 @@ Draft the Chapter Title, Chapter Summary (1-2 paragraphs), and Chapter Instructi
     let continuePlanningBeats = true;
 
     while (continuePlanningBeats) {
-      console.log(chalk.bold.cyan(`\n  Step 2.${currentBeatNum}: Planning Beat ${currentBeatNum} for Chapter ${chapterNum}`));
+      activeUi.notify('cyan', `\n  Step 2.${currentBeatNum}: Planning Beat ${currentBeatNum} for Chapter ${chapterNum}`);
 
       const inputRes = await promptBeatInputsWithCreativity({
         beatNum: currentBeatNum,
         isEditingExisting: false,
         defaultCreativity: selectedPlanningCreativity,
         explicitCreativity,
-        config
+        config,
+        ui: activeUi
       });
 
       if (inputRes.cancelled) {
@@ -1342,7 +1396,7 @@ Draft the Chapter Title, Chapter Summary (1-2 paragraphs), and Chapter Instructi
         const beatReasoning = beatProfile.reasoningEffort;
         const beatMaxTokens = beatProfile.maxTokens;
 
-        const beatSpinner = createSpinner(`Drafting Beat ${currentBeatNum} Plan (${beatCreativity}, temp ${beatTemp})...`).start();
+        const beatSpinner = activeUi.spinner(`Drafting Beat ${currentBeatNum} Plan (${beatCreativity}, temp ${beatTemp})...`).start();
         try {
           const storyBibleXml = beatTier1.length > 0 ? buildStoryBibleContext(beatTier1) : '';
           const sysInstrXml = instructions && instructions.trim()
@@ -1388,10 +1442,12 @@ Generate the streamlined planning blueprint for Beat ${currentBeatNum} matching:
 - **Beat Instructions:** [Concise beat-level prose directives: pacing, tone, and emotional distance. NO camera/screenplay jargon.]`;
 
           if (groqClient?.quotaManager) {
-            const cd = config?.cooldownSeconds !== undefined ? config.cooldownSeconds : (process.stdin?.isTTY ? 45 : 0);
+            const cd = config?.cooldownSeconds !== undefined ? config.cooldownSeconds : (activeUi.isInteractive ? 45 : 0);
             await groqClient.quotaManager.enforceGenerationCooldown({
               cooldownSeconds: cd,
-              isPaid: config?.apiTier === 'paid' || config?.apiTier === 'developer'
+              isPaid,
+              onWait: activeUi.createCooldownHandler?.({ isPaid, model: largeModel, reason: 'cooldown' }),
+              signal: activeUi.signal
             });
           }
 
@@ -1417,22 +1473,23 @@ Generate the streamlined planning blueprint for Beat ${currentBeatNum} matching:
           return;
         }
 
-        console.log('\n' + chalk.bold.magenta(`--- Beat ${currentBeatNum} Plan Preview ---`));
-        printMarkdown(beatPlanDraft);
+        activeUi.printPreview(`--- Beat ${currentBeatNum} Plan Preview ---`, beatPlanDraft);
 
         const { review: beatReview, nextCreativity } = await reviewWithCreativitySupport({
           reviewArgs: {
             draftContent: beatPlanDraft,
+            targetPath: relPlanPath,
             itemLabel: `Chapter ${chapterNum} Beat ${currentBeatNum} Plan`,
             allowPause: true,
             preferredEditor: config.editor,
             quotaManager: groqClient?.quotaManager,
             config,
-            model: config.models?.large || 'openai/gpt-oss-120b'
+            model: largeModel
           },
           currentCreativity: beatCreativity,
           config,
-          creativityMessage: `Select new Planning Creativity for Beat ${currentBeatNum}:`
+          creativityMessage: `Select new Planning Creativity for Beat ${currentBeatNum}:`,
+          ui: activeUi
         });
 
         if (beatReview.action === 'accept') {
@@ -1444,7 +1501,7 @@ Generate the streamlined planning blueprint for Beat ${currentBeatNum} matching:
 
           const allBeats = parseBeatsFromPlan(currentPlanMarkdown);
           const currentBeatObj = allBeats.find((b) => b.num === currentBeatNum) || { num: currentBeatNum, title: `Beat ${currentBeatNum}`, rawBlock: beatPlanDraft };
-          const condenseSpinner = createSpinner(`Condensing Beat ${currentBeatNum} plan with 20B model...`).start();
+          const condenseSpinner = activeUi.spinner(`Condensing Beat ${currentBeatNum} plan with 20B model...`).start();
           try {
             await saveCondensedBeatPlan({
               chapterNum,
@@ -1456,17 +1513,17 @@ Generate the streamlined planning blueprint for Beat ${currentBeatNum} matching:
               config
             });
             condensedBeatNums.add(currentBeatNum);
-            condenseSpinner.succeed(`Beat ${currentBeatNum} condensed into .condensed/chapters/chapter-${padded}/chapter-so-far.md`);
+            condenseSpinner.succeed(`Beat ${currentBeatNum} condensed into ${relCondensedPath}`);
           } catch (err) {
             condenseSpinner.fail(`Failed to condense Beat ${currentBeatNum} plan: ${err.message}`);
           }
 
-          console.log(chalk.green(`\nBeat ${currentBeatNum} saved into project/chapter-${padded}/plan.md`));
+          activeUi.notify('success', `\nBeat ${currentBeatNum} saved into ${relPlanPath}`);
+          activeUi.emitMeta('files_changed', { paths: [relPlanPath, relCondensedPath] });
 
-          if (currentBeatNum >= 1 && process.stdin.isTTY) {
-            ensureStdinRaw();
+          const handlePostBeatMenu = async () => {
             try {
-              const nextChoice = await navSelect({
+              const nextChoice = await activeUi.select({
                 message: `Beat ${currentBeatNum} planned. What would you like to do next?`,
                 choices: [
                   { name: `Plan Beat ${currentBeatNum + 1}`, value: 'next' },
@@ -1485,8 +1542,8 @@ Generate the streamlined planning blueprint for Beat ${currentBeatNum} matching:
                 try {
                   await syncAllFiles({ cwd, vectorStore, embedder, config });
                 } catch {}
-                console.log(chalk.yellow(`\nPlanning paused at Beat ${currentBeatNum}. Progress saved in project/chapter-${padded}/plan.md. Resume with /plan ${chapterNum}`));
-                return;
+                activeUi.notify('warn', `\nPlanning paused at Beat ${currentBeatNum}. Progress saved in ${relPlanPath}. Resume with /plan ${chapterNum}`);
+                return 'paused';
               } else {
                 currentBeatNum++;
               }
@@ -1497,8 +1554,17 @@ Generate the streamlined planning blueprint for Beat ${currentBeatNum} matching:
                 currentBeatNum++;
               }
             }
+            return 'ok';
+          };
+
+          if (currentBeatNum >= 1 && process.stdin.isTTY) {
+            const menuStatus = await handlePostBeatMenu();
+            if (menuStatus === 'paused') return;
+          } else if (currentBeatNum >= 1 && !activeUi.isCli && activeUi.isInteractive) {
+            const menuStatus = await handlePostBeatMenu();
+            if (menuStatus === 'paused') return;
           } else {
-            if (currentBeatNum >= 3 && !process.stdin.isTTY) {
+            if (currentBeatNum >= 3 && !activeUi.isInteractive) {
               continuePlanningBeats = false;
             } else {
               currentBeatNum++;
@@ -1509,13 +1575,13 @@ Generate the streamlined planning blueprint for Beat ${currentBeatNum} matching:
         } else if (beatReview.action === 'retry') {
           beatFeedback = beatReview.feedback || 'Please refine the action, character motivation, and scene instructions.';
         } else if (beatReview.action === 'back') {
-          console.log(chalk.yellow(`\nBeat ${currentBeatNum} plan draft discarded.`));
+          activeUi.notify('warn', `\nBeat ${currentBeatNum} plan draft discarded.`);
           break;
         } else if (beatReview.action === 'pause') {
           try {
             await syncAllFiles({ cwd, vectorStore, embedder, config });
           } catch {}
-          console.log(chalk.yellow(`\nPlanning paused at Beat ${currentBeatNum}. Progress saved in project/chapter-${padded}/plan.md. Resume with /plan ${chapterNum}`));
+          activeUi.notify('warn', `\nPlanning paused at Beat ${currentBeatNum}. Progress saved in ${relPlanPath}. Resume with /plan ${chapterNum}`);
           return;
         }
       }
@@ -1533,7 +1599,7 @@ Generate the streamlined planning blueprint for Beat ${currentBeatNum} matching:
       const reasoningEffort = profile.reasoningEffort;
       const maxTokens = profile.maxTokens;
 
-      const planSpinner = createSpinner(`Revising Beat Plan for Chapter ${chapterNum} (${selectedPlanningCreativity}, temp ${planTemp})...`).start();
+      const planSpinner = activeUi.spinner(`Revising Beat Plan for Chapter ${chapterNum} (${selectedPlanningCreativity}, temp ${planTemp})...`).start();
 
       try {
         const activeStyle = assemblePlanningStyle(config);
@@ -1565,10 +1631,12 @@ You are editing and improving the existing Chapter ${chapterNum} plan above acco
 - Output the complete, revised Chapter ${chapterNum} plan matching the streamlined Beat blueprint schema (Characters, Setting, Beat Outline, Author's Notes, Beat Instructions).`;
 
         if (groqClient?.quotaManager) {
-          const cd = config?.cooldownSeconds !== undefined ? config.cooldownSeconds : (process.stdin?.isTTY ? 45 : 0);
+          const cd = config?.cooldownSeconds !== undefined ? config.cooldownSeconds : (activeUi.isInteractive ? 45 : 0);
           await groqClient.quotaManager.enforceGenerationCooldown({
             cooldownSeconds: cd,
-            isPaid: config?.apiTier === 'paid' || config?.apiTier === 'developer'
+            isPaid,
+            onWait: activeUi.createCooldownHandler?.({ isPaid, model: largeModel, reason: 'cooldown' }),
+            signal: activeUi.signal
           });
         }
 
@@ -1594,29 +1662,31 @@ You are editing and improving the existing Chapter ${chapterNum} plan above acco
         return;
       }
 
-      console.log('\n' + chalk.bold.magenta(`--- Chapter ${chapterNum} Plan Preview ---`));
-      printMarkdown(finalPlan);
+      activeUi.printPreview(`--- Chapter ${chapterNum} Plan Preview ---`, finalPlan);
 
       const validation = validatePlanFormat(finalPlan);
       if (!validation.valid) {
-        console.log(chalk.yellow(`\nWarning: Could not detect standard "### Beat N:" headings. Please review or edit.`));
+        activeUi.notify('warn', `\nWarning: Could not detect standard "### Beat N:" headings. Please review or edit.`);
       } else {
-        console.log(chalk.dim(`Detected ${validation.beatCount} structured beats.\n`));
+        activeUi.notify('dim', `Detected ${validation.beatCount} structured beats.\n`);
       }
 
       const { review, nextCreativity } = await reviewWithCreativitySupport({
         reviewArgs: {
           draftContent: finalPlan,
+          previousContent: existingPlan,
+          targetPath: relPlanPath,
           itemLabel: `Chapter ${chapterNum} Plan`,
           allowPause: false,
           preferredEditor: config.editor,
           quotaManager: groqClient?.quotaManager,
           config,
-          model: config.models?.large || 'openai/gpt-oss-120b'
+          model: largeModel
         },
         currentCreativity: selectedPlanningCreativity,
         config,
-        creativityMessage: `Select new Chapter ${chapterNum} Planning Creativity:`
+        creativityMessage: `Select new Chapter ${chapterNum} Planning Creativity:`,
+        ui: activeUi
       });
 
       if (review.action === 'accept') {
@@ -1627,7 +1697,7 @@ You are editing and improving the existing Chapter ${chapterNum} plan above acco
       } else if (review.action === 'retry') {
         currentFeedback = review.feedback || 'Please refine beat pacing and dramatic turns.';
       } else if (review.action === 'back') {
-        console.log(chalk.yellow(`\nChapter ${chapterNum} plan draft discarded.`));
+        activeUi.notify('warn', `\nChapter ${chapterNum} plan draft discarded.`);
         return;
       }
     }
@@ -1638,9 +1708,9 @@ You are editing and improving the existing Chapter ${chapterNum} plan above acco
 
   // Requirement: 120B Open Questions at high reasoning upon finishing chapter plan
   if (config.groqApiKey && !finalPlan.includes('## Author Clarifications & Beat Directives')) {
-    console.log(chalk.bold.cyan('\n  Formulating beat clarifying questions (120B model)...'));
+    activeUi.notify('cyan', '\n  Formulating beat clarifying questions (120B model)...');
     const questionsProfile = getExecutionProfile('PLAN_BEAT_QUESTIONS', config);
-    const qSpinner = createSpinner('Generating open clarifying questions per beat...').start();
+    const qSpinner = activeUi.spinner('Generating open clarifying questions per beat...').start();
     let beatQuestionsDraft = '';
     try {
       const qPrompt = `Project Title: ${config.projectTitle || 'Novel'}
@@ -1666,17 +1736,25 @@ ${stripCreativityComments(finalPlan)}`;
     }
 
     if (beatQuestionsDraft && beatQuestionsDraft.trim()) {
-      console.log(chalk.cyan('Opening questions in your editor. Add your beat-specific directives/answers, then save and close.'));
+      activeUi.notify('cyan', activeUi.isCli
+        ? 'Opening questions in your editor. Add your beat-specific directives/answers, then save and close.'
+        : 'Beat clarifying questions opened in the Center Editor. Add your directives and click Submit (or Skip).');
       try {
-        const answeredQuestions = await openInEditor(beatQuestionsDraft, config.editor);
-        if (answeredQuestions && answeredQuestions.trim() && answeredQuestions.trim() !== beatQuestionsDraft.trim()) {
-          finalPlan = `${finalPlan.trim()}\n\n## Author Clarifications & Beat Directives\n\n${answeredQuestions.trim()}\n`;
-          console.log(chalk.green('✓ Author beat clarifications appended to chapter plan.'));
+        const editRes = await activeUi.editDocument({
+          kind: 'clarifications',
+          title: `Chapter ${chapterNum} Beat Clarifications`,
+          content: beatQuestionsDraft,
+          preferredEditor: config.editor,
+          helpText: 'Answer below **Answer:** for any beat, then click Submit & Continue (or Skip).'
+        });
+        if (editRes.submitted && editRes.content && editRes.content.trim() && editRes.content.trim() !== beatQuestionsDraft.trim()) {
+          finalPlan = `${finalPlan.trim()}\n\n## Author Clarifications & Beat Directives\n\n${editRes.content.trim()}\n`;
+          activeUi.notify('success', '✓ Author beat clarifications appended to chapter plan.');
         } else {
-          console.log(chalk.dim('No additional beat clarifications entered.'));
+          activeUi.notify('dim', 'No additional beat clarifications entered.');
         }
       } catch (err) {
-        console.log(chalk.yellow(`Could not open editor (${err.message}). Continuing without beat clarifications.`));
+        activeUi.notify('warn', `Could not open editor (${err.message}). Continuing without beat clarifications.`);
       }
     }
   }
@@ -1692,7 +1770,7 @@ ${stripCreativityComments(finalPlan)}`;
   const finalBeats = parseBeatsFromPlan(finalPlan);
   const beatsToCondense = finalBeats.filter((b) => !condensedBeatNums.has(b.num));
   if (beatsToCondense.length > 0) {
-    const condenseSpinner = createSpinner(`Syncing ${beatsToCondense.length} beat(s) into .condensed/chapters/chapter-${padded}/chapter-so-far.md...`).start();
+    const condenseSpinner = activeUi.spinner(`Syncing ${beatsToCondense.length} beat(s) into ${relCondensedPath}...`).start();
     try {
       for (const b of beatsToCondense) {
         await saveCondensedBeatPlan({
@@ -1705,16 +1783,17 @@ ${stripCreativityComments(finalPlan)}`;
           config
         });
       }
-      condenseSpinner.succeed(`Synced ${beatsToCondense.length} beat(s) into .condensed/chapters/chapter-${padded}/chapter-so-far.md`);
+      condenseSpinner.succeed(`Synced ${beatsToCondense.length} beat(s) into ${relCondensedPath}`);
     } catch (err) {
       condenseSpinner.fail(`Failed to sync condensed beats: ${err.message}`);
     }
   }
 
-  console.log(chalk.green(`\nSaved plan to project/chapter-${padded}/plan.md`));
-  console.log(chalk.cyan(`Active chapter set to ${chapterNum}, beat 1. Ready to write with: /write ${chapterNum}`));
+  activeUi.notify('success', `\nSaved plan to ${relPlanPath}`);
+  activeUi.notify('cyan', `Active chapter set to ${chapterNum}, beat 1. Ready to write with: /write ${chapterNum}`);
+  activeUi.emitMeta('files_changed', { paths: [relPlanPath, relCondensedPath] });
 
-  const syncSpinner = createSpinner('Indexing plan into LanceDB...').start();
+  const syncSpinner = activeUi.spinner('Indexing plan into LanceDB...').start();
   try {
     await syncAllFiles({ cwd, vectorStore, embedder, config });
     syncSpinner.succeed('Chapter plan indexed.');
@@ -1723,7 +1802,7 @@ ${stripCreativityComments(finalPlan)}`;
   }
 
   if (startWritingAfterPlan) {
-    console.log(chalk.bold.green(`\nTransitioning to write Chapter ${chapterNum} Beat 1...`));
+    activeUi.notify('success', `\nTransitioning to write Chapter ${chapterNum} Beat 1...`);
     const { runWriteChapterWorkflow } = await import('./writeChapter.js');
     await runWriteChapterWorkflow({
       chapterArg: String(chapterNum),
@@ -1733,7 +1812,8 @@ ${stripCreativityComments(finalPlan)}`;
       embedder,
       reranker,
       conversationMgr,
-      config
+      config,
+      ui: activeUi
     });
   }
 }

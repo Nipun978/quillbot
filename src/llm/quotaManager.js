@@ -158,7 +158,7 @@ export class QuotaManager {
     return Math.max(0, cooldownSeconds - elapsedSec);
   }
 
-  async enforceGenerationCooldown({ cooldownSeconds = 45, isPaid = false, onWait = null }) {
+  async enforceGenerationCooldown({ cooldownSeconds = 45, isPaid = false, onWait = null, signal = null } = {}) {
     if (isPaid || this.isPaidTier() || cooldownSeconds <= 0) {
       return 0;
     }
@@ -170,7 +170,7 @@ export class QuotaManager {
 
     const waitHandler = onWait || this.onCooldownWait;
     if (typeof waitHandler === 'function') {
-      await waitHandler(remaining, cooldownSeconds);
+      await waitHandler(remaining, cooldownSeconds, signal);
     } else {
       let spinner = null;
       try {
@@ -179,6 +179,12 @@ export class QuotaManager {
       } catch {}
 
       for (let s = remaining; s > 0; s--) {
+        if (signal?.aborted) {
+          if (spinner) spinner.stop();
+          const abortErr = new Error('Cooldown aborted');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
         if (spinner) {
           spinner.text = `Rate limit buffer: enforcing ${cooldownSeconds}s cooldown between consecutive generations. Ready in ${s}s...`;
         }

@@ -53,7 +53,9 @@ export class GroqClient {
       ...(this.baseURL ? { baseURL: this.baseURL } : {})
     });
     this.quotaManager = quotaManager || new QuotaManager(config, cwd);
-    this.onRetryWait = null; // optional hook for testing
+    this.onRetryWait = null; // optional hook for testing or Web UI
+    this.onQuotaUpdate = null; // optional hook for live quota events
+    this.activeSignal = null; // optional AbortSignal for active session cancellation
   }
 
   updateConfig(config) {
@@ -82,7 +84,7 @@ export class GroqClient {
     return modelKeyOrId;
   }
 
-  async _countdownWait(seconds, model, requestedWait) {
+  async _countdownWait(seconds, model, requestedWait, signal = this.activeSignal) {
     let spinner = null;
     try {
       const { createSpinner } = await import('../ui/renderer.js');
@@ -90,6 +92,12 @@ export class GroqClient {
     } catch {}
 
     for (let s = seconds; s > 0; s--) {
+      if (signal?.aborted) {
+        if (spinner) spinner.stop();
+        const abortErr = new Error('Request aborted');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       if (spinner) {
         spinner.text = `Rate limit reached (429) on ${model}. Groq requested wait: ${requestedWait}s. Retrying in ${s}s...`;
       }
@@ -109,12 +117,20 @@ export class GroqClient {
     return undefined;
   }
 
-  async _executeWithRetry(fn, { model, workflow, maxRetries = 3 }) {
+  async _executeWithRetry(fn, { model, workflow, maxRetries = 3, signal = this.activeSignal }) {
     let attempt = 0;
     while (true) {
+      if (signal?.aborted) {
+        const abortErr = new Error('Request aborted');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       try {
         return await fn();
       } catch (err) {
+        if (err?.name === 'AbortError' || signal?.aborted) {
+          throw err;
+        }
         const is429 = err?.status === 429 ||
                       err?.message?.includes('429') ||
                       err?.message?.toLowerCase().includes('rate limit') ||
@@ -129,9 +145,9 @@ export class GroqClient {
           const targetWait = waitSeconds + 1;
 
           if (typeof this.onRetryWait === 'function') {
-            await this.onRetryWait(targetWait, model, waitSeconds, attempt);
+            await this.onRetryWait(targetWait, model, waitSeconds, attempt, signal);
           } else {
-            await this._countdownWait(targetWait, model, waitSeconds);
+            await this._countdownWait(targetWait, model, waitSeconds, signal);
           }
           continue;
         }
@@ -191,6 +207,9 @@ export class GroqClient {
           const usage = response?.usage;
           if (this.quotaManager) {
             await this.quotaManager.recordHeaders(resolvedModel, headers, usage, this.cwd);
+            if (typeof this.onQuotaUpdate === 'function') {
+              this.onQuotaUpdate(resolvedModel, this.quotaManager.getModelSnapshot(resolvedModel));
+            }
           }
 
           const choice = response?.choices?.[0];
@@ -281,6 +300,9 @@ export class GroqClient {
           const usage = response?.usage;
           if (this.quotaManager) {
             await this.quotaManager.recordHeaders(resolvedModel, headers, usage, this.cwd);
+            if (typeof this.onQuotaUpdate === 'function') {
+              this.onQuotaUpdate(resolvedModel, this.quotaManager.getModelSnapshot(resolvedModel));
+            }
           }
 
           const choice = response?.choices?.[0];
@@ -400,6 +422,9 @@ export class GroqClient {
 
         if (this.quotaManager) {
           await this.quotaManager.recordHeaders(resolvedModel, headers, usage, this.cwd);
+          if (typeof this.onQuotaUpdate === 'function') {
+            this.onQuotaUpdate(resolvedModel, this.quotaManager.getModelSnapshot(resolvedModel));
+          }
         }
 
         await logLlmPayload({

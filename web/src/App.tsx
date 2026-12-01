@@ -1,0 +1,1059 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels';
+import {
+  normalizeThemeMode,
+  type BootstrapState,
+  type ChatTimelineEntry,
+  type ConversationTurn,
+  type CooldownState,
+  type DocumentEditRequestData,
+  type EditorContextSelection,
+  type EditorViewMode,
+  type OpenTab,
+  type PromptRequestData,
+  type ReviewRequestData,
+  type ThemeMode,
+  type WorkspaceTree
+} from './types/ide';
+import { useIdeClient, type ServerWsMessage } from './hooks/useIdeClient';
+import { TopBar } from './components/layout/TopBar';
+import { StatusBar } from './components/layout/StatusBar';
+import { FileExplorer } from './components/sidebar/FileExplorer';
+import { EditorPane } from './components/editor/EditorPane';
+import { ChatSidebar } from './components/chat/ChatSidebar';
+import { OnboardingModal } from './components/modals/OnboardingModal';
+import { SettingsModal } from './components/modals/SettingsModal';
+import { ExportModal } from './components/modals/ExportModal';
+import { QuickOpenModal } from './components/modals/QuickOpenModal';
+
+function makeId(prefix = 'id'): string {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function countWords(text = ''): number {
+  return String(text || '').trim().split(/\s+/).filter(Boolean).length;
+}
+
+function turnsToTimeline(turns: ConversationTurn[] = []): ChatTimelineEntry[] {
+  return turns
+    .filter((t) => t.role === 'user' || t.role === 'assistant')
+    .map((t, idx) => ({
+      id: `hist-${idx}-${t.timestamp || ''}`,
+      kind: t.role === 'user' ? 'user' : 'assistant',
+      content: t.content,
+      timestamp: t.timestamp || new Date().toISOString()
+    }));
+}
+
+export default function App() {
+  const [bootstrap, setBootstrap] = useState<BootstrapState | null>(null);
+  const [tree, setTree] = useState<WorkspaceTree | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const [theme, setTheme] = useState<ThemeMode>(() =>
+    normalizeThemeMode(localStorage.getItem('quillbot.theme'))
+  );
+
+  const [leftOpen, setLeftOpen] = useState(true);
+  const [rightOpen, setRightOpen] = useState(true);
+
+  const [tabs, setTabs] = useState<OpenTab[]>([]);
+  const [activeTabId, setActiveTabId] = useState<string | null>(null);
+  const [selection, setSelection] = useState<EditorContextSelection | null>(null);
+  const [pendingJumpBeat, setPendingJumpBeat] = useState<{ path: string; beatNum: number } | null>(null);
+
+  const [timeline, setTimeline] = useState<ChatTimelineEntry[]>([]);
+  const [isRunning, setIsRunning] = useState(false);
+  const [runningCommand, setRunningCommand] = useState<string | null>(null);
+  const [spinnerText, setSpinnerText] = useState<string | null>(null);
+  const [pendingPrompt, setPendingPrompt] = useState<PromptRequestData | null>(null);
+  const [pendingReview, setPendingReview] = useState<ReviewRequestData | null>(null);
+  const [editedDraftOverride, setEditedDraftOverride] = useState<string | undefined>(undefined);
+  const [cooldown, setCooldown] = useState<CooldownState | null>(null);
+  const [waitingDocTitle, setWaitingDocTitle] = useState<string | null>(null);
+
+  const [showOnboarding, setShowOnboarding] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [showExport, setShowExport] = useState(false);
+  const [exportInitialChapter, setExportInitialChapter] = useState<number | null>(null);
+  const [showQuickOpen, setShowQuickOpen] = useState(false);
+
+  const tabsRef = useRef<OpenTab[]>(tabs);
+  tabsRef.current = tabs;
+  const activeTabIdRef = useRef<string | null>(activeTabId);
+  activeTabIdRef.current = activeTabId;
+  const streamEntryMapRef = useRef<Map<string, string>>(new Map());
+  const lastAssistantEntryIdRef = useRef<string | null>(null);
+  const pendingCitationsRef = useRef<{ citedFiles: string[]; improvisedQuery?: string } | null>(null);
+  const onboardingCheckedRef = useRef(false);
+  const syncRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const wsHandlerRef = useRef<(msg: ServerWsMessage) => void>(() => {});
+  const client = useIdeClient(
+    useCallback((msg: ServerWsMessage) => {
+      wsHandlerRef.current(msg);
+    }, [])
+  );
+
+  // Sync theme persistence
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    localStorage.setItem('quillbot.theme', theme);
+  }, [theme]);
+
+  const appendTimeline = useCallback((entry: Omit<ChatTimelineEntry, 'id' | 'timestamp'> & { id?: string }) => {
+    const id = entry.id || makeId(entry.kind);
+    const full: ChatTimelineEntry = {
+      ...entry,
+      id,
+      timestamp: new Date().toISOString()
+    };
+    if (entry.kind === 'assistant' || entry.kind === 'stream') {
+      lastAssistantEntryIdRef.current = id;
+    }
+    setTimeline((prev) => [...prev, full]);
+    return id;
+  }, []);
+
+  const refreshTreeAndStatus = useCallback(async () => {
+    try {
+      const [nextTree, nextStatus] = await Promise.all([
+        client.fetchTree(),
+        client.fetchStatus()
+      ]);
+      setTree(nextTree);
+      setBootstrap((prev) => (prev ? { ...prev, ...nextStatus } : prev));
+    } catch {}
+  }, [client]);
+
+  const syncOpenTabsWithDisk = useCallback(
+    async (changedPaths: string[] = []) => {
+      const openRegularTabs = tabsRef.current.filter((t) => !t.specialKind);
+      const targets =
+        changedPaths.length > 0
+          ? openRegularTabs.filter((t) => changedPaths.includes(t.path))
+          : openRegularTabs;
+
+      if (targets.length === 0) return;
+
+      for (const tab of targets) {
+        try {
+          const fresh = await client.readFile(tab.path);
+          setTabs((prev) =>
+            prev.map((curr) => {
+              if (curr.id !== tab.id) return curr;
+              if (fresh.content === curr.savedContent) return curr;
+              const isDirty = curr.content !== curr.savedContent;
+              if (!isDirty) {
+                return {
+                  ...curr,
+                  content: fresh.content,
+                  savedContent: fresh.content,
+                  mtimeMs: fresh.mtimeMs,
+                  wordCount: fresh.wordCount,
+                  fileKind: fresh.fileKind,
+                  beats: fresh.beats,
+                  planHeader: fresh.planHeader,
+                  externalConflict: null
+                };
+              }
+              return {
+                ...curr,
+                externalConflict: {
+                  diskContent: fresh.content,
+                  mtimeMs: fresh.mtimeMs
+                }
+              };
+            })
+          );
+        } catch {
+          // File may have been deleted on disk; leave user's buffer intact
+        }
+      }
+    },
+    [client]
+  );
+
+  // WebSocket event dispatcher
+  wsHandlerRef.current = (msg: ServerWsMessage) => {
+    const { event, data = {} } = msg;
+
+    if (event === 'workflow:started') {
+      setIsRunning(true);
+      setRunningCommand(data.command || 'workflow');
+      setPendingPrompt(null);
+      setPendingReview(null);
+      setEditedDraftOverride(undefined);
+      setCooldown(null);
+      setWaitingDocTitle(null);
+      pendingCitationsRef.current = null;
+      return;
+    }
+
+    if (event === 'workflow:ended') {
+      setIsRunning(false);
+      setRunningCommand(null);
+      setSpinnerText(null);
+      setPendingPrompt(null);
+      setPendingReview(null);
+      setEditedDraftOverride(undefined);
+      setCooldown(null);
+      setWaitingDocTitle(null);
+      if (data.status) {
+        setBootstrap((prev) => (prev ? { ...prev, ...data.status, conversation: data.conversation || prev.conversation } : prev));
+      }
+      refreshTreeAndStatus();
+      return;
+    }
+
+    if (event === 'workflow:cancelled') {
+      appendTimeline({ kind: 'log', level: 'warn', content: 'Workflow cancelled.' });
+      setTabs((prev) => prev.filter((t) => !t.specialKind));
+      return;
+    }
+
+    if (event === 'workflow:error') {
+      appendTimeline({
+        kind: 'log',
+        level: 'error',
+        content: `Workflow error: ${data.error || 'Unknown error'}`
+      });
+      return;
+    }
+
+    if (event === 'workflow:log') {
+      appendTimeline({
+        kind: 'log',
+        level: data.level || 'info',
+        content: data.message || ''
+      });
+      return;
+    }
+
+    if (event === 'spinner:state') {
+      if (data.status === 'running') {
+        setSpinnerText(data.text || 'Working...');
+      } else {
+        setSpinnerText(null);
+        if (data.text && (data.status === 'fail' || data.status === 'warn')) {
+          appendTimeline({
+            kind: 'log',
+            level: data.status === 'fail' ? 'error' : 'warn',
+            content: data.text
+          });
+        }
+      }
+      return;
+    }
+
+    if (event === 'stream:start') {
+      const mode = data.mode || 'raw';
+      const label =
+        data.label ||
+        (mode === 'chat'
+          ? 'Quillbot Response'
+          : mode === 'plan'
+            ? 'Generating Chapter Plan'
+            : mode === 'prose'
+              ? 'Writing Chapter Prose'
+              : 'Generating...');
+      const id = makeId('stream');
+      streamEntryMapRef.current.set(data.streamId, id);
+      const pendingCit = pendingCitationsRef.current;
+      pendingCitationsRef.current = null;
+      appendTimeline({
+        id,
+        kind: mode === 'chat' ? 'assistant' : 'stream',
+        content: '',
+        streamLabel: mode === 'chat' ? undefined : label,
+        isStreaming: true,
+        citations: pendingCit?.citedFiles,
+        improvisedQuery: pendingCit?.improvisedQuery
+      });
+      return;
+    }
+
+    if (event === 'stream:delta') {
+      const entryId = streamEntryMapRef.current.get(data.streamId);
+      if (!entryId) return;
+      setTimeline((prev) =>
+        prev.map((item) =>
+          item.id === entryId ? { ...item, content: `${item.content}${data.delta || ''}` } : item
+        )
+      );
+      return;
+    }
+
+    if (event === 'stream:end') {
+      const entryId = streamEntryMapRef.current.get(data.streamId);
+      if (!entryId) return;
+      streamEntryMapRef.current.delete(data.streamId);
+      setTimeline((prev) =>
+        prev.map((item) =>
+          item.id === entryId
+            ? {
+                ...item,
+                content: data.fullText || item.content,
+                isStreaming: false
+              }
+            : item
+        )
+      );
+      return;
+    }
+
+    if (event === 'prompt:request') {
+      setPendingReview(null);
+      setPendingPrompt(data as PromptRequestData);
+      return;
+    }
+
+    if (event === 'review:request') {
+      setPendingPrompt(null);
+      setEditedDraftOverride(undefined);
+      setPendingReview(data as ReviewRequestData);
+      return;
+    }
+
+    if (event === 'document:editRequest') {
+      const req = data as DocumentEditRequestData;
+      const tabId = `special:${req.requestId}`;
+      setWaitingDocTitle(req.title);
+      const docTab: OpenTab = {
+        id: tabId,
+        path: req.targetPath || req.title,
+        name: req.kind === 'clarifications' ? 'Clarifications' : req.title,
+        content: req.content || '',
+        savedContent: req.content || '',
+        wordCount: countWords(req.content),
+        viewMode: 'source',
+        specialKind: 'clarifications',
+        specialRequestId: req.requestId,
+        specialTitle: req.title,
+        specialHelpText: req.helpText
+      };
+      setTabs((prev) => [...prev.filter((t) => t.id !== tabId), docTab]);
+      setActiveTabId(tabId);
+      return;
+    }
+
+    if (event === 'cooldown:tick') {
+      setCooldown(data as CooldownState);
+      return;
+    }
+
+    if (event === 'cooldown:done') {
+      setCooldown(null);
+      return;
+    }
+
+    if (event === 'meta:event') {
+      const { type, payload = {} } = data;
+      if (type === 'citations') {
+        const citedFiles: string[] = Array.isArray(payload.citedFiles) ? payload.citedFiles : [];
+        const improvisedQuery: string | undefined = payload.improvisedQuery;
+        const lastId = lastAssistantEntryIdRef.current;
+        if (lastId) {
+          setTimeline((prev) =>
+            prev.map((item, idx) =>
+              idx === prev.length - 1 && (item.id === lastId || item.kind === 'assistant' || item.kind === 'stream')
+                ? {
+                    ...item,
+                    citations: citedFiles,
+                    improvisedQuery: improvisedQuery || item.improvisedQuery
+                  }
+                : item
+            )
+          );
+        } else {
+          pendingCitationsRef.current = { citedFiles, improvisedQuery };
+        }
+      } else if (type === 'critic_report') {
+        const statusWord = payload.skipped
+          ? `Critic skipped (${payload.skipReason || 'unavailable'})`
+          : payload.passed
+            ? 'PASSED'
+            : `${String(payload.severity || 'issues').toUpperCase()} (${payload.issues?.length || 0} issue(s))`;
+        appendTimeline({
+          kind: 'log',
+          level: payload.passed || payload.skipped ? 'info' : 'warn',
+          content: `Continuity Critic [Ch ${payload.chapterNum} Beat ${payload.beatNum}]: **${statusWord}**`
+        });
+      } else if (type === 'export_result' && payload.relativePath) {
+        appendTimeline({
+          kind: 'log',
+          level: 'success',
+          content: `Exported ${payload.chaptersExported} chapter(s) (${payload.totalWords?.toLocaleString() || 0} words) -> \`${payload.relativePath}\``
+        });
+      } else if (type === 'open_modal' && payload.modal === 'settings') {
+        setShowSettings(true);
+      } else if (type === 'status_snapshot') {
+        setBootstrap((prev) => (prev ? { ...prev, ...payload } : prev));
+      }
+      return;
+    }
+
+    if (event === 'workspace:filesChanged') {
+      if (syncRefreshTimerRef.current) clearTimeout(syncRefreshTimerRef.current);
+      const changedPaths: string[] = Array.isArray(data.paths) ? data.paths : [];
+      syncRefreshTimerRef.current = setTimeout(() => {
+        refreshTreeAndStatus();
+        syncOpenTabsWithDisk(changedPaths);
+      }, 150);
+      return;
+    }
+
+    if (event === 'rag:syncState') {
+      setBootstrap((prev) =>
+        prev
+          ? {
+              ...prev,
+              isSyncing: Boolean(data.isSyncing),
+              lanceDbChunks:
+                typeof data.lanceDbChunks === 'number' ? data.lanceDbChunks : prev.lanceDbChunks
+            }
+          : prev
+      );
+      return;
+    }
+
+    if (event === 'config:updated' && data.config) {
+      setBootstrap((prev) =>
+        prev
+          ? {
+              ...prev,
+              projectTitle: data.config.projectTitle || prev.projectTitle,
+              writingStyle: data.config.writingStyle || prev.writingStyle,
+              enhancedWritingStyle: data.config.enhancedWritingStyle ?? prev.enhancedWritingStyle,
+              reasoningEffort: data.config.generation?.defaultReasoningEffort || prev.reasoningEffort,
+              planningCreativity: data.config.generation?.planningCreativity || prev.planningCreativity,
+              models: data.config.models || prev.models,
+              config: data.config
+            }
+          : prev
+      );
+      return;
+    }
+
+    if (event === 'session:updated') {
+      setIsRunning(false);
+      setRunningCommand(null);
+      setSpinnerText(null);
+      setPendingPrompt(null);
+      setPendingReview(null);
+      setEditedDraftOverride(undefined);
+      setCooldown(null);
+      setWaitingDocTitle(null);
+      setTabs((prev) => prev.filter((t) => !t.specialKind));
+      setBootstrap((prev) =>
+        prev
+          ? {
+              ...prev,
+              activeSessionId: data.current?.id || prev.activeSessionId,
+              conversation: data.current || prev.conversation,
+              archivedSessions: data.archived || prev.archivedSessions
+            }
+          : prev
+      );
+      if (data.current?.turns) {
+        setTimeline(turnsToTimeline(data.current.turns));
+      } else {
+        setTimeline([]);
+      }
+      return;
+    }
+
+    if (event === 'quota:updated') {
+      if (data.quota) {
+        setBootstrap((prev) => (prev ? { ...prev, quota: data.quota } : prev));
+      } else if (data.model && data.snapshot) {
+        setBootstrap((prev) => {
+          if (!prev?.quota) return prev;
+          const models = prev.quota.models.map((m) =>
+            m.model === data.model
+              ? {
+                  ...m,
+                  remainingTpm: data.snapshot.remainingTpm ?? m.remainingTpm,
+                  limitTpm: data.snapshot.limitTpm ?? m.limitTpm,
+                  usedTpm: data.snapshot.usedTpm ?? m.usedTpm,
+                  remainingRpd: data.snapshot.remainingRpd ?? m.remainingRpd,
+                  limitRpd: data.snapshot.limitRpd ?? m.limitRpd,
+                  usedRpd: data.snapshot.usedRpd ?? m.usedRpd
+                }
+              : m
+          );
+          return { ...prev, quota: { ...prev.quota, models } };
+        });
+      }
+      return;
+    }
+
+    if (event === 'ollama:status') {
+      setBootstrap((prev) =>
+        prev
+          ? {
+              ...prev,
+              ollama: {
+                ...prev.ollama,
+                status: data as { ok: boolean; error?: string; dimensions?: number }
+              }
+            }
+          : prev
+      );
+    }
+  };
+
+  const openFile = useCallback(
+    async (relPath: string, jumpBeatNum?: number) => {
+      const normalized = relPath.replace(/\\/g, '/');
+      const existing = tabsRef.current.find((t) => !t.specialKind && t.path === normalized);
+      if (existing) {
+        setActiveTabId(existing.id);
+        if (jumpBeatNum !== undefined) {
+          setPendingJumpBeat({ path: normalized, beatNum: jumpBeatNum });
+        }
+        return;
+      }
+
+      try {
+        const fileData = await client.readFile(normalized);
+        const newTab: OpenTab = {
+          id: `file:${fileData.path}`,
+          path: fileData.path,
+          name: fileData.name,
+          content: fileData.content,
+          savedContent: fileData.content,
+          mtimeMs: fileData.mtimeMs,
+          wordCount: fileData.wordCount,
+          fileKind: fileData.fileKind,
+          beats: fileData.beats,
+          planHeader: fileData.planHeader,
+          viewMode: 'source',
+          externalConflict: null
+        };
+        setTabs((prev) => [...prev, newTab]);
+        setActiveTabId(newTab.id);
+        if (jumpBeatNum !== undefined) {
+          setPendingJumpBeat({ path: fileData.path, beatNum: jumpBeatNum });
+        }
+      } catch (err: any) {
+        appendTimeline({
+          kind: 'log',
+          level: 'error',
+          content: `Could not open \`${normalized}\`: ${err?.message || 'Read error'}`
+        });
+      }
+    },
+    [client, appendTimeline]
+  );
+
+  // Initial bootstrap load
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const [boot, initialTree] = await Promise.all([
+          client.fetchBootstrap(),
+          client.fetchTree()
+        ]);
+        if (cancelled) return;
+        setBootstrap(boot);
+        setTree(initialTree);
+        if (boot.conversation?.turns?.length) {
+          setTimeline(turnsToTimeline(boot.conversation.turns));
+        }
+        if (!onboardingCheckedRef.current) {
+          onboardingCheckedRef.current = true;
+          if (!boot.initialized || !boot.hasStoryBible) {
+            setShowOnboarding(true);
+          }
+        }
+        // Auto-open active chapter plan or first Story Bible file if nothing open
+        if (tabsRef.current.length === 0) {
+          const chEntry = initialTree.chapters.find((c) => c.num === initialTree.activeChapter);
+          const chapterFile = chEntry?.files.find((f) => f.name === 'chapter.md' || f.name === 'plan.md');
+          const defaultPath =
+            chapterFile?.path ||
+            initialTree.storyBible[0]?.path ||
+            initialTree.instructionsFile?.path ||
+            null;
+          if (defaultPath) {
+            openFile(defaultPath);
+          }
+        }
+      } catch (err: any) {
+        if (!cancelled) {
+          setLoadError(err?.message || 'Failed to connect to Quillbot server.');
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [client, openFile]);
+
+  const handleSaveTab = useCallback(
+    async (tabId: string) => {
+      const tab = tabsRef.current.find((t) => t.id === tabId);
+      if (!tab || tab.specialKind) return;
+      const saved = await client.saveFile(tab.path, tab.content, true);
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === tabId
+            ? {
+                ...t,
+                savedContent: tab.content,
+                mtimeMs: saved.mtimeMs,
+                wordCount: saved.wordCount,
+                externalConflict: null
+              }
+            : t
+        )
+      );
+      refreshTreeAndStatus();
+    },
+    [client, refreshTreeAndStatus]
+  );
+
+  // Global IDE keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        setShowQuickOpen((v) => !v);
+        return;
+      }
+      if (mod && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        setLeftOpen((v) => !v);
+        return;
+      }
+      if (mod && e.key.toLowerCase() === 'j') {
+        e.preventDefault();
+        setRightOpen((v) => !v);
+        return;
+      }
+      if (mod && e.key.toLowerCase() === 's') {
+        if (activeTabIdRef.current) {
+          e.preventDefault();
+          handleSaveTab(activeTabIdRef.current).catch(() => {});
+        }
+        return;
+      }
+      if (e.code === 'Space' && cooldown?.isPaid) {
+        const target = e.target as HTMLElement | null;
+        const isEditable =
+          target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable ||
+            target.closest('.cm-editor'));
+        if (!isEditable) {
+          e.preventDefault();
+          client.sendWs('cooldown:skip', { requestId: cooldown.requestId });
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [cooldown, client, handleSaveTab]);
+
+  const handleCloseTab = (tabId: string) => {
+    const target = tabs.find((t) => t.id === tabId);
+    if (target?.specialKind === 'clarifications' && target.specialRequestId) {
+      client.sendWs('prompt:respond', {
+        requestId: target.specialRequestId,
+        payload: { submitted: false, content: target.content }
+      });
+      setWaitingDocTitle(null);
+    }
+    const nextTabs = tabs.filter((t) => t.id !== tabId);
+    setTabs(nextTabs);
+    if (activeTabId === tabId) {
+      setActiveTabId(nextTabs[nextTabs.length - 1]?.id || null);
+    }
+  };
+
+  const handleChangeTabContent = (tabId: string, content: string) => {
+    setTabs((prev) =>
+      prev.map((t) => (t.id === tabId ? { ...t, content, wordCount: countWords(content) } : t))
+    );
+  };
+
+  const handleChangeTabViewMode = (tabId: string, viewMode: EditorViewMode) => {
+    setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, viewMode } : t)));
+  };
+
+  const handleResolveExternalConflict = (tabId: string, action: 'reload' | 'keep') => {
+    setTabs((prev) =>
+      prev.map((t) => {
+        if (t.id !== tabId || !t.externalConflict) return t;
+        if (action === 'reload') {
+          const disk = t.externalConflict.diskContent;
+          return {
+            ...t,
+            content: disk,
+            savedContent: disk,
+            wordCount: countWords(disk),
+            mtimeMs: t.externalConflict.mtimeMs ?? t.mtimeMs,
+            externalConflict: null,
+            viewMode: t.viewMode === 'diff' ? 'source' : t.viewMode
+          };
+        }
+        return {
+          ...t,
+          savedContent: t.externalConflict.diskContent,
+          mtimeMs: t.externalConflict.mtimeMs ?? t.mtimeMs,
+          externalConflict: null,
+          viewMode: t.viewMode === 'diff' ? 'source' : t.viewMode
+        };
+      })
+    );
+  };
+
+  const handleSubmitSpecialTab = (tab: OpenTab, submitted: boolean) => {
+    if (tab.specialKind === 'clarifications' && tab.specialRequestId) {
+      client.sendWs('prompt:respond', {
+        requestId: tab.specialRequestId,
+        payload: { submitted, content: tab.content }
+      });
+      setWaitingDocTitle(null);
+    } else if (tab.specialKind === 'review-edit') {
+      if (submitted) {
+        setEditedDraftOverride(tab.content);
+      }
+    }
+    const remaining = tabs.filter((t) => t.id !== tab.id);
+    setTabs(remaining);
+    if (activeTabId === tab.id) {
+      setActiveTabId(remaining[remaining.length - 1]?.id || null);
+    }
+  };
+
+  const handleOpenCenterEdit = (review: ReviewRequestData) => {
+    const tabId = `review-edit:${review.requestId}`;
+    const existing = tabs.find((t) => t.id === tabId);
+    if (existing) {
+      setActiveTabId(existing.id);
+      return;
+    }
+    const currentText = editedDraftOverride ?? review.draftContent;
+    const editTab: OpenTab = {
+      id: tabId,
+      path: review.targetPath || review.itemLabel,
+      name: `Edit: ${review.itemLabel}`,
+      content: currentText,
+      savedContent: review.draftContent,
+      previousContent: review.previousContent,
+      wordCount: countWords(currentText),
+      viewMode: 'source',
+      specialKind: 'review-edit',
+      specialRequestId: review.requestId,
+      specialTitle: `Editing Draft: ${review.itemLabel}`,
+      specialHelpText: 'Edit prose/plan directly or toggle Compare Diff, then click Save & Return to Review.'
+    };
+    setTabs((prev) => [...prev, editTab]);
+    setActiveTabId(tabId);
+  };
+
+  const triggerCommand = (rawCmd: string) => {
+    const cmd = rawCmd.trim();
+    if (!cmd) return;
+    if (cmd.toLowerCase() === '/config') {
+      setShowSettings(true);
+      return;
+    }
+    if (!rightOpen) setRightOpen(true);
+    appendTimeline({ kind: 'user', content: cmd });
+    client.sendWs('workflow:start', { command: cmd, editorContext: null });
+  };
+
+  const handleSendMessage = (
+    text: string,
+    editorContext: {
+      includeActiveFile: boolean;
+      activeFile?: { path: string; content: string } | null;
+      selection?: EditorContextSelection | null;
+      mentionedFiles: string[];
+    } | null
+  ) => {
+    if (text.trim().toLowerCase() === '/config') {
+      setShowSettings(true);
+      return;
+    }
+    const badges: string[] = [];
+    if (editorContext?.activeFile) badges.push(`File: ${editorContext.activeFile.path}`);
+    if (editorContext?.selection) {
+      badges.push(`Sel: ${editorContext.selection.filePath} L${editorContext.selection.startLine}-${editorContext.selection.endLine}`);
+    }
+    for (const m of editorContext?.mentionedFiles || []) {
+      badges.push(`@${m}`);
+    }
+    appendTimeline({
+      kind: 'user',
+      content: text,
+      contextBadges: badges.length > 0 ? badges : undefined
+    });
+    client.sendWs('chat:send', { text, editorContext });
+  };
+
+  const handleRespondPrompt = (requestId: string, payload: Record<string, unknown>) => {
+    client.sendWs('prompt:respond', { requestId, payload });
+    if (pendingPrompt?.requestId === requestId) setPendingPrompt(null);
+    if (pendingReview?.requestId === requestId) {
+      setPendingReview(null);
+      setEditedDraftOverride(undefined);
+      setTabs((prev) => prev.filter((t) => t.specialKind !== 'review-edit'));
+    }
+  };
+
+  const handleCreateFile = async (relPath: string) => {
+    await client.createEntry(relPath, 'file', '');
+    await refreshTreeAndStatus();
+    await openFile(relPath);
+  };
+
+  const handleCreateChapter = async (chapterNum: number) => {
+    const res = await client.createChapter(chapterNum);
+    await refreshTreeAndStatus();
+    await openFile(res.path);
+  };
+
+  const handleRenameEntry = async (oldPath: string, newPath: string) => {
+    await client.renameEntry(oldPath, newPath);
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.path === oldPath
+          ? { ...t, id: `file:${newPath}`, path: newPath, name: newPath.split('/').pop() || newPath }
+          : t
+      )
+    );
+    await refreshTreeAndStatus();
+  };
+
+  const handleDeleteEntry = async (relPath: string) => {
+    await client.deleteEntry(relPath);
+    const remaining = tabs.filter((t) => t.path !== relPath && !t.path.startsWith(`${relPath}/`));
+    setTabs(remaining);
+    if (activeTabId && !remaining.some((t) => t.id === activeTabId)) {
+      setActiveTabId(remaining[remaining.length - 1]?.id || null);
+    }
+    await refreshTreeAndStatus();
+  };
+
+  const handleUploadReference = async (filename: string, content: string) => {
+    const res = await client.uploadReference(filename, content);
+    appendTimeline({
+      kind: 'log',
+      level: 'success',
+      content: `Uploaded & indexed Tier 1 reference \`${res.path}\``
+    });
+    await refreshTreeAndStatus();
+    await openFile(res.path);
+  };
+
+  const handleSaveConfig = async (payload: Record<string, unknown>) => {
+    const updated = await client.saveConfig(payload);
+    setBootstrap(updated);
+    await refreshTreeAndStatus();
+    return updated;
+  };
+
+  const activeTab = tabs.find((t) => t.id === activeTabId) || null;
+  const isPaid = Boolean(
+    bootstrap?.quota?.isPaid ||
+      bootstrap?.config?.apiTier === 'paid' ||
+      bootstrap?.config?.apiTier === 'developer'
+  );
+
+  if (loadError && !bootstrap) {
+    return (
+      <div className="h-screen w-screen flex items-center justify-center p-6 text-sm" style={{ background: 'var(--bg-app)', color: 'var(--text-primary)' }}>
+        <div className="max-w-md rounded-xl border p-6 space-y-3" style={{ background: 'var(--bg-panel)', borderColor: 'var(--danger)' }}>
+          <h1 className="font-semibold text-base">Unable to reach Quillbot Backend</h1>
+          <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>{loadError}</p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="px-4 py-2 rounded-md text-xs font-medium"
+            style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
+          >
+            Retry Connection
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="h-screen w-screen flex flex-col overflow-hidden"
+      style={{ background: 'var(--bg-app)', color: 'var(--text-primary)' }}
+    >
+      <TopBar
+        projectTitle={bootstrap?.projectTitle || 'Quillbot Studio'}
+        theme={theme}
+        onChangeTheme={setTheme}
+        leftOpen={leftOpen}
+        rightOpen={rightOpen}
+        onToggleLeft={() => setLeftOpen((v) => !v)}
+        onToggleRight={() => setRightOpen((v) => !v)}
+        onOpenQuickOpen={() => setShowQuickOpen(true)}
+        onOpenExport={() => {
+          setExportInitialChapter(null);
+          setShowExport(true);
+        }}
+        onOpenSettings={() => setShowSettings(true)}
+      />
+
+      <main className="flex-1 min-h-0 overflow-hidden">
+        <PanelGroup direction="horizontal" autoSaveId="quillbot-ide-layout-v1">
+          {leftOpen && (
+            <>
+              <Panel id="left-explorer" order={1} defaultSize={22} minSize={15} maxSize={38}>
+                <FileExplorer
+                  tree={tree}
+                  activeFilePath={activeTab && !activeTab.specialKind ? activeTab.path : null}
+                  isPaid={isPaid}
+                  onOpenFile={openFile}
+                  onCreateFile={handleCreateFile}
+                  onCreateChapter={handleCreateChapter}
+                  onRenameEntry={handleRenameEntry}
+                  onDeleteEntry={handleDeleteEntry}
+                  onUploadReference={handleUploadReference}
+                  onExportChapter={(chNum) => {
+                    setExportInitialChapter(chNum);
+                    setShowExport(true);
+                  }}
+                  onTriggerCommand={triggerCommand}
+                />
+              </Panel>
+              <PanelResizeHandle
+                className="w-1 transition-colors hover:bg-[var(--accent)]"
+                style={{ background: 'var(--border)' }}
+              />
+            </>
+          )}
+
+          <Panel id="center-editor" order={2} defaultSize={leftOpen && rightOpen ? 48 : 70} minSize={30}>
+            <EditorPane
+              tabs={tabs}
+              activeTabId={activeTabId}
+              activeBeat={bootstrap?.activeBeat ?? 1}
+              theme={theme}
+              focusMode={!leftOpen && !rightOpen}
+              onToggleFocusMode={() => {
+                if (!leftOpen && !rightOpen) {
+                  setLeftOpen(true);
+                  setRightOpen(true);
+                } else {
+                  setLeftOpen(false);
+                  setRightOpen(false);
+                }
+              }}
+              onSelectTab={setActiveTabId}
+              onCloseTab={handleCloseTab}
+              onChangeTabContent={handleChangeTabContent}
+              onChangeTabViewMode={handleChangeTabViewMode}
+              onSaveTab={handleSaveTab}
+              onResolveExternalConflict={handleResolveExternalConflict}
+              onSubmitSpecialTab={handleSubmitSpecialTab}
+              onSelectionChange={setSelection}
+              onTriggerCommand={triggerCommand}
+              pendingJumpBeat={pendingJumpBeat}
+              onHandledJump={() => setPendingJumpBeat(null)}
+            />
+          </Panel>
+
+          {rightOpen && (
+            <>
+              <PanelResizeHandle
+                className="w-1 transition-colors hover:bg-[var(--accent)]"
+                style={{ background: 'var(--border)' }}
+              />
+              <Panel id="right-chat" order={3} defaultSize={30} minSize={20} maxSize={45}>
+                <ChatSidebar
+                  timeline={timeline}
+                  isRunning={isRunning}
+                  runningCommand={runningCommand}
+                  spinnerText={spinnerText}
+                  pendingPrompt={pendingPrompt}
+                  pendingReview={pendingReview}
+                  editedDraftOverride={editedDraftOverride}
+                  cooldown={cooldown}
+                  waitingDocTitle={waitingDocTitle}
+                  activeTab={activeTab}
+                  selection={selection}
+                  tree={tree}
+                  activeSessionId={bootstrap?.activeSessionId || 'current'}
+                  archivedSessions={bootstrap?.archivedSessions || []}
+                  quota={bootstrap?.quota || null}
+                  onSendMessage={handleSendMessage}
+                  onRespondPrompt={handleRespondPrompt}
+                  onSkipCooldown={(reqId) => client.sendWs('cooldown:skip', { requestId: reqId })}
+                  onCancelWorkflow={() => client.sendWs('workflow:cancel', {})}
+                  onOpenCenterEdit={handleOpenCenterEdit}
+                  onOpenFileCitation={(relPath) => openFile(relPath)}
+                  onNewSession={() => client.startNewSession()}
+                  onArchiveSession={() => client.archiveSession()}
+                  onLoadSession={(filename) => client.loadSession(filename)}
+                />
+              </Panel>
+            </>
+          )}
+        </PanelGroup>
+      </main>
+
+      <StatusBar
+        status={bootstrap}
+        wsConnected={client.wsConnected}
+        onSync={() => client.triggerSync()}
+        onRefreshStatus={refreshTreeAndStatus}
+      />
+
+      {showOnboarding && bootstrap && (
+        <OnboardingModal
+          bootstrap={bootstrap}
+          onClose={() => setShowOnboarding(false)}
+          onFetchApiKey={client.fetchApiKey}
+          onProbeKey={client.probeGroqKey}
+          onSaveConfig={handleSaveConfig}
+          onLaunchInit={() => triggerCommand('/init')}
+        />
+      )}
+
+      {showSettings && bootstrap && (
+        <SettingsModal
+          bootstrap={bootstrap}
+          onClose={() => setShowSettings(false)}
+          onFetchApiKey={client.fetchApiKey}
+          onProbeKey={client.probeGroqKey}
+          onSaveConfig={handleSaveConfig}
+        />
+      )}
+
+      {showExport && (
+        <ExportModal
+          chapters={tree?.chapters || []}
+          initialChapter={exportInitialChapter}
+          onClose={() => {
+            setShowExport(false);
+            setExportInitialChapter(null);
+          }}
+          onExport={client.exportManuscript}
+          onOpenFile={(relPath) => openFile(relPath)}
+        />
+      )}
+
+      {showQuickOpen && (
+        <QuickOpenModal
+          tree={tree}
+          onSelectFile={(relPath) => openFile(relPath)}
+          onClose={() => setShowQuickOpen(false)}
+        />
+      )}
+    </div>
+  );
+}

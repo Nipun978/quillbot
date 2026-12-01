@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import chalk from 'chalk';
 import { ensureStdinRaw } from '../ui/ttyManager.js';
+import { resolveUiAdapter, isEscapeBack } from '../ui/uiAdapter.js';
 
 /**
  * Extracts chapter title from plan.md content or falls back to 'Chapter N'
@@ -140,23 +141,32 @@ export function parseChapterSelection(arg = '') {
 export async function runExportWorkflow({
   arg,
   cwd = process.cwd(),
-  config = {}
+  config = {},
+  ui = null
 }) {
+  const activeUi = resolveUiAdapter(ui);
   let currentArg = arg;
 
-  // If no arguments provided at all and running in interactive terminal, prompt for chapter or range
-  ensureStdinRaw();
-  if (currentArg === undefined && process.stdin.isTTY) {
+  // If no arguments provided at all and running interactively, prompt for chapter or range
+  if (activeUi.isCli) {
+    ensureStdinRaw();
+  }
+  if (currentArg === undefined && activeUi.isInteractive) {
     try {
-      const { input } = await import('@inquirer/prompts');
-      const selectedScope = await input({
-        message: 'Chapter number or range to export (e.g. 1, 1-3, or press Enter for all):',
-        default: ''
-      });
-      if (selectedScope && selectedScope.trim()) {
-        currentArg = selectedScope.trim();
+      if (activeUi.isCli) {
+        const { input } = await import('@inquirer/prompts');
+        const selectedScope = await input({
+          message: 'Chapter number or range to export (e.g. 1, 1-3, or press Enter for all):',
+          default: ''
+        });
+        currentArg = selectedScope && selectedScope.trim() ? selectedScope.trim() : '';
       } else {
-        currentArg = '';
+        const selectedScope = await activeUi.promptText({
+          message: 'Chapter number or range to export (e.g. 1, 1-3, or leave empty for all):',
+          defaultValue: ''
+        });
+        if (isEscapeBack(selectedScope)) return null;
+        currentArg = selectedScope && selectedScope.trim() ? selectedScope.trim() : '';
       }
     } catch {}
   }
@@ -277,21 +287,30 @@ export async function runExportWorkflow({
     ? `Chapter ${compiledChapters[0].num}`
     : `Chapters ${compiledChapters[0].num}–${compiledChapters[compiledChapters.length - 1].num}`;
 
-  console.log(chalk.bold.green(`\n✔ Clean manuscript successfully exported!`));
-  console.log(chalk.cyan(`  File:      ${path.relative(cwd, outputPath)}`));
-  console.log(chalk.white(`  Scope:     ${chapterRange} (${compiledChapters.length} chapter${compiledChapters.length === 1 ? '' : 's'})`));
-  console.log(chalk.white(`  Total:     ${totalWords.toLocaleString()} words\n`));
-  console.log(chalk.bold('  Per-Chapter Word Counts:'));
+  const relOutputPath = path.relative(cwd, outputPath).replace(/\\/g, '/');
+  activeUi.emitMeta('files_changed', { paths: [relOutputPath] });
+  activeUi.notify('success', `\n✔ Clean manuscript successfully exported to ${relOutputPath} (${totalWords.toLocaleString()} words across ${compiledChapters.length} chapter${compiledChapters.length === 1 ? '' : 's'})!`);
 
-  for (const c of compiledChapters) {
-    console.log(`    • Chapter ${c.num}: ${c.title.padEnd(25)} — ${c.wordCount.toLocaleString()} words`);
+  if (activeUi.isCli) {
+    console.log(chalk.cyan(`  File:      ${path.relative(cwd, outputPath)}`));
+    console.log(chalk.white(`  Scope:     ${chapterRange} (${compiledChapters.length} chapter${compiledChapters.length === 1 ? '' : 's'})`));
+    console.log(chalk.white(`  Total:     ${totalWords.toLocaleString()} words\n`));
+    console.log(chalk.bold('  Per-Chapter Word Counts:'));
+
+    for (const c of compiledChapters) {
+      console.log(`    • Chapter ${c.num}: ${c.title.padEnd(25)} — ${c.wordCount.toLocaleString()} words`);
+    }
+    console.log('');
   }
-  console.log('');
 
   return {
     outputPath,
+    relativePath: relOutputPath,
+    fileName,
+    content: fullText,
     totalWords,
     chaptersExported: compiledChapters.length,
-    chapterRange
+    chapterRange,
+    chapters: compiledChapters.map((c) => ({ num: c.num, title: c.title, wordCount: c.wordCount }))
   };
 }

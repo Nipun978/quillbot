@@ -1,8 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { input, select } from '@inquirer/prompts';
 import chalk from 'chalk';
-import { navInput, navSelect, isEscapeBack, ESCAPE_BACK } from '../ui/navPrompt.js';
 import {
   BIBLE_QUERY_IMPROVISE_SYSTEM_PROMPT,
   GENERAL_QUERY_IMPROVISE_SYSTEM_PROMPT,
@@ -12,19 +10,69 @@ import {
   buildStoryBibleContext,
   buildHierarchyContext
 } from '../llm/prompts.js';
-import { loadInstructions } from '../config/configManager.js';
 import { loadState } from '../config/stateManager.js';
 import { createBackup } from '../config/backupManager.js';
-import { createSpinner, printMarkdown, createReadableStreamPrinter } from '../ui/renderer.js';
-import { promptReviewWorkflow, openInEditor } from '../ui/reviewPrompt.js';
 import { syncAllFiles } from '../rag/fileSync.js';
-import { ensureStdinRaw } from '../ui/ttyManager.js';
+import { resolveUiAdapter, isEscapeBack } from '../ui/uiAdapter.js';
 
 const READABLE_RESPONSE_RULES = `
 Formatting & Readability Rules:
 - Write in a helpful, clear, easy-to-read conversational style.
 - Do NOT use raw markdown syntax: no # headings, no ** or __ bold/italic markers, no backticks, and no markdown tables.
 - Use short paragraphs, plain section labels (for example, "Key Details:" or "Next Steps:"), and simple "- " bullet points with blank lines between sections.`;
+
+const WEB_MARKDOWN_RESPONSE_RULES = `
+Formatting & Readability Rules:
+- Write in a helpful, clear, well-structured conversational style using clean GitHub-flavored Markdown (headings, bullet lists, and bold labels where helpful, avoiding messy ASCII tables).
+- Cite exact workspace relative paths (for example \`story-bible/characters.md\` or \`project/chapter-01/chapter.md\`) when referencing facts.`;
+
+async function buildEditorContextXml(cwd, editorContext = null) {
+  if (!editorContext || typeof editorContext !== 'object') return '';
+  const blocks = [];
+  const root = path.resolve(cwd);
+
+  const safeReadExcerpt = async (relPath) => {
+    if (!relPath || typeof relPath !== 'string') return '';
+    const cleaned = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const resolved = path.resolve(root, cleaned);
+    if (!resolved.startsWith(`${root}${path.sep}`)) return '';
+    try {
+      const content = await fs.readFile(resolved, 'utf8');
+      return content.slice(0, 3500);
+    } catch {
+      return '';
+    }
+  };
+
+  if (editorContext.selection?.text?.trim()) {
+    const src = editorContext.selection.filePath || editorContext.activeFile?.path || 'Active Editor';
+    const range = editorContext.selection.startLine
+      ? ` (lines ${editorContext.selection.startLine}-${editorContext.selection.endLine || editorContext.selection.startLine})`
+      : '';
+    blocks.push(`### Selected Excerpt from ${src}${range}:\n${editorContext.selection.text.slice(0, 3000)}`);
+  }
+
+  if (editorContext.activeFile?.path && editorContext.includeActiveFile !== false) {
+    const fileText = typeof editorContext.activeFile.content === 'string'
+      ? editorContext.activeFile.content.slice(0, 3500)
+      : await safeReadExcerpt(editorContext.activeFile.path);
+    if (fileText) {
+      blocks.push(`### Active Open File (${editorContext.activeFile.path}):\n${fileText}`);
+    }
+  }
+
+  if (Array.isArray(editorContext.mentionedFiles)) {
+    for (const rel of editorContext.mentionedFiles.slice(0, 3)) {
+      const excerpt = await safeReadExcerpt(rel);
+      if (excerpt) {
+        blocks.push(`### Mentioned File (${rel}):\n${excerpt}`);
+      }
+    }
+  }
+
+  if (blocks.length === 0) return '';
+  return `<active_editor_context>\n${blocks.join('\n\n')}\n</active_editor_context>`;
+}
 
 /**
  * Returns true when user input is a short conversational greeting or acknowledgement
@@ -154,18 +202,25 @@ async function runRagConsultation({
   embedder,
   reranker,
   conversationMgr,
-  config
+  config,
+  ui = null,
+  editorContext = null
 }) {
+  const activeUi = resolveUiAdapter(ui);
+  const responseRules = activeUi.isCli ? READABLE_RESPONSE_RULES : WEB_MARKDOWN_RESPONSE_RULES;
   const cleanQuery = (query || '').trim();
-  if (!cleanQuery) return;
+  if (!cleanQuery) return null;
 
   const isBibleScope = scope === 'bible';
   const recentTurns = conversationMgr?.getRecentTurns ? conversationMgr.getRecentTurns(4) : [];
   const rollingSummary = conversationMgr?.getRollingSummary ? conversationMgr.getRollingSummary() : '';
+  const editorContextXml = await buildEditorContextXml(cwd, editorContext);
 
-  if (!isBibleScope && isTrivialGreeting(cleanQuery)) {
-    process.stdout.write(chalk.bold.magenta('\nQuillbot:\n'));
-    const printer = createReadableStreamPrinter();
+  if (!isBibleScope && isTrivialGreeting(cleanQuery) && !editorContextXml) {
+    const sink = activeUi.createStreamSink({
+      mode: activeUi.isCli ? 'readable' : 'raw',
+      header: activeUi.isCli ? chalk.bold.magenta('\nQuillbot:\n') : ''
+    });
     let fullAnswer = '';
     try {
       fullAnswer = await groqClient.streamChatCompletion({
@@ -173,7 +228,7 @@ async function runRagConsultation({
         messages: [
           {
             role: 'system',
-            content: `You are Quillbot, a friendly novel writing assistant. Reply warmly and concisely to the author's greeting or acknowledgement without dumping story spoilers or unsolicited project recaps. Offer brief slash-command next steps like /bible, /plan, or /write if appropriate.\n${READABLE_RESPONSE_RULES}`
+            content: `You are Quillbot, a friendly novel writing assistant. Reply warmly and concisely to the author's greeting or acknowledgement without dumping story spoilers or unsolicited project recaps. Offer brief slash-command next steps like /bible, /plan, or /write if appropriate.\n${responseRules}`
           },
           ...recentTurns.map((t) => ({ role: t.role, content: t.content })),
           { role: 'user', content: cleanQuery }
@@ -182,24 +237,24 @@ async function runRagConsultation({
         maxTokens: 256,
         sessionId: conversationMgr?.current?.id || 'current',
         workflow: 'GENERAL_GREETING',
-        onChunk: (delta) => printer.push(delta)
+        onChunk: (delta) => sink.push(delta)
       });
-      printer.flush();
-      console.log('\n');
+      sink.end(fullAnswer);
       if (conversationMgr?.addTurn) {
         await conversationMgr.addTurn('user', cleanQuery);
         await conversationMgr.addTurn('assistant', stripMarkdownForStorage(fullAnswer));
       }
+      return { answer: fullAnswer, citedFiles: [], improvisedQuery: '' };
     } catch (err) {
-      printer.flush();
-      console.error(chalk.red(`\nGeneration error: ${err.message}`));
+      sink.end(fullAnswer);
+      activeUi.notify('error', `\nGeneration error: ${err.message}`);
+      return null;
     }
-    return;
   }
 
   // 1. Always improvise the query first using the 20B (small) model
   let improvisedQuery = cleanQuery;
-  const improviseSpinner = createSpinner('Improvising search query with 20B model...').start();
+  const improviseSpinner = activeUi.spinner('Improvising search query with 20B model...').start();
   try {
     const turnsText = recentTurns.length > 0
       ? recentTurns.map((t) => `${t.role}: ${t.content}`).join('\n')
@@ -235,7 +290,7 @@ async function runRagConsultation({
   const searchLabel = isBibleScope
     ? 'Searching Story Bible files with Hybrid RAG...'
     : 'Searching all project sources (Story Bible, chapters, condensed files, notes) with Hybrid RAG...';
-  const searchSpinner = createSpinner(searchLabel).start();
+  const searchSpinner = activeUi.spinner(searchLabel).start();
 
   const writtenProgress = !isBibleScope
     ? await loadWrittenProgressSummary(cwd)
@@ -320,14 +375,13 @@ async function runRagConsultation({
       ? buildStoryBibleContext(rerankedChunks)
       : '<story_bible_lore>\n(No matching Story Bible entries found)\n</story_bible_lore>';
 
-    systemMessage = `${bibleContext}${rollingSummary ? `\n\n<recent_discussion_summary>\n${rollingSummary}\n</recent_discussion_summary>` : ''}
+    systemMessage = `${bibleContext}${rollingSummary ? `\n\n<recent_discussion_summary>\n${rollingSummary}\n</recent_discussion_summary>` : ''}${editorContextXml ? `\n\n${editorContextXml}` : ''}
 
 You are Quillbot, a helpful Story Bible canon assistant.
 Answer the author's question based strictly on the Story Bible files retrieved above.
-Mention the relevant Story Bible filenames naturally in plain text. If a detail is not recorded in the Story Bible yet, state that clearly and offer helpful creative suggestions consistent with existing canon.
-${READABLE_RESPONSE_RULES}`;
+Mention the relevant Story Bible filenames naturally. If a detail is not recorded in the Story Bible yet, state that clearly and offer helpful creative suggestions consistent with existing canon.
+${responseRules}`;
   } else {
-    // 1. Deduplicate tier1 chunks by source_path + section_title and allow up to 6 chunks
     const seenTier1 = new Set();
     const uniqueTier1 = [];
     for (const c of rerankedChunks.filter((c) => Number(c.authority_tier) === 1)) {
@@ -339,8 +393,6 @@ ${READABLE_RESPONSE_RULES}`;
     }
     const tier1 = uniqueTier1.slice(0, 6);
 
-    // 2. Filter out Tier 2 chunks that are already injected via loadWrittenProgressSummary
-    // (e.g. .condensed/story-so-far.md and chapter-XX/summary.md)
     const tier2Candidates = rerankedChunks.filter((c) => Number(c.authority_tier) === 2);
     const uniqueTier2 = [];
     const seenTier2 = new Set();
@@ -366,24 +418,27 @@ ${READABLE_RESPONSE_RULES}`;
       rollingSummary
     });
 
-    systemMessage = `${hierarchyXml}
+    systemMessage = `${hierarchyXml}${editorContextXml ? `\n\n${editorContextXml}` : ''}
 
 You are Quillbot, a helpful novel writing assistant consulting across all project sources: Story Bible canon, chapter plans, chapter manuscripts, condensed progress files (.condensed), and archived discussion notes.
-Synthesize the most relevant facts while honoring the Hierarchy of Truth (Story Bible > Chapters & Condensed Progress > Archived Notes), and cite the exact files or chapters you draw from in plain text.
+Synthesize the most relevant facts while honoring the Hierarchy of Truth (Story Bible > Chapters & Condensed Progress > Archived Notes), and cite the exact files or chapters you draw from.
 
 CRITICAL GROUNDING & MANUSCRIPT INTEGRITY RULES:
 1. Distinguish strictly between events ALREADY WRITTEN in the manuscript (<past_chapters> / project/) versus high-level planned outline arcs in <story_bible_canon> (story-bible/plot-overview.md).
 2. MANUSCRIPT GROUNDING RULE: You may ONLY state that a character, event, or object "appears in the written manuscript" or "has already happened in the story" if that character or event is explicitly named in <past_chapters> (Previous Chapter Summaries or Manuscript Excerpts). If they are only mentioned in <story_bible_canon>, state explicitly that they exist in the planned Story Bible outline but have NOT YET appeared in the written manuscript.
 3. If something hasn't been written or decided yet, say so clearly and offer practical next-step suggestions.
-${READABLE_RESPONSE_RULES}`;
+${responseRules}`;
   }
 
-  // Display citations banner
-  if (rerankedChunks.length > 0) {
-    const citedFiles = [...new Set(rerankedChunks.map((c) => c.source_path))];
-    const bannerLabel = isBibleScope ? 'Referencing Story Bible files' : 'Referencing sources';
-    console.log(chalk.dim(`\n  ${bannerLabel}: [${citedFiles.join(', ')}]`));
-  }
+  const citedFiles = rerankedChunks.length > 0
+    ? [...new Set(rerankedChunks.map((c) => c.source_path))]
+    : [];
+
+  activeUi.emitMeta('citations', {
+    scope,
+    improvisedQuery,
+    sources: citedFiles
+  });
 
   const messages = [
     { role: 'system', content: systemMessage },
@@ -393,8 +448,10 @@ ${READABLE_RESPONSE_RULES}`;
 
   // 4. Stream Easy-to-Read Output
   const headerLabel = isBibleScope ? '\nQuillbot (Story Bible):\n' : '\nQuillbot:\n';
-  process.stdout.write(chalk.bold.magenta(headerLabel));
-  const printer = createReadableStreamPrinter();
+  const sink = activeUi.createStreamSink({
+    mode: activeUi.isCli ? 'readable' : 'raw',
+    header: activeUi.isCli ? chalk.bold.magenta(headerLabel) : ''
+  });
   let fullAnswer = '';
 
   try {
@@ -405,21 +462,22 @@ ${READABLE_RESPONSE_RULES}`;
       sessionId: conversationMgr?.current?.id || 'current',
       workflow: isBibleScope ? 'BIBLE_QUERY' : 'PROJECT_QUERY',
       onChunk: (delta) => {
-        printer.push(delta);
+        sink.push(delta);
       }
     });
-    printer.flush();
-    console.log('\n');
+    sink.end(fullAnswer);
   } catch (err) {
-    printer.flush();
-    console.error(chalk.red(`\nGeneration error: ${err.message}`));
-    return;
+    sink.end(fullAnswer);
+    activeUi.notify('error', `\nGeneration error: ${err.message}`);
+    return null;
   }
 
   if (conversationMgr?.addTurn) {
     await conversationMgr.addTurn('user', isBibleScope ? `/bible query ${cleanQuery}` : cleanQuery);
     await conversationMgr.addTurn('assistant', stripMarkdownForStorage(fullAnswer));
   }
+
+  return { answer: fullAnswer, citedFiles, improvisedQuery };
 }
 
 export async function runGeneralQuery({
@@ -430,10 +488,12 @@ export async function runGeneralQuery({
   embedder,
   reranker,
   conversationMgr,
-  config
+  config,
+  ui = null,
+  editorContext = null
 }) {
   const clean = (query || '').trim();
-  if (!clean) return;
+  if (!clean) return null;
   return runRagConsultation({
     query: clean,
     scope: 'all',
@@ -443,7 +503,9 @@ export async function runGeneralQuery({
     embedder,
     reranker,
     conversationMgr,
-    config
+    config,
+    ui,
+    editorContext
   });
 }
 
@@ -455,16 +517,17 @@ export async function runBibleQuery({
   embedder,
   reranker,
   conversationMgr,
-  config
+  config,
+  ui = null,
+  editorContext = null
 }) {
+  const activeUi = resolveUiAdapter(ui);
   const trimmed = (query || '').trim();
 
   // If /bible is called without arguments, show an interactive submenu
   if (!trimmed) {
     while (true) {
-      ensureStdinRaw();
-
-      const action = await navSelect({
+      const action = await activeUi.select({
         message: 'Story Bible Actions:',
         choices: [
           { name: `🔍 ${chalk.bold.cyan('Query Story Bible')} — Search & ask questions from Story Bible files`, value: 'query' },
@@ -478,25 +541,24 @@ export async function runBibleQuery({
 
       if (isEscapeBack(action) || action === 'cancel') return;
       if (action === 'create') {
-        const res = await handleBibleCreate({ cwd, groqClient, vectorStore, embedder, config });
+        const res = await handleBibleCreate({ cwd, groqClient, vectorStore, embedder, config, ui: activeUi });
         if (res === '__back__') continue;
         return;
       }
       if (action === 'edit') {
-        const res = await handleBibleEdit({ cwd, groqClient, vectorStore, embedder, config });
+        const res = await handleBibleEdit({ cwd, groqClient, vectorStore, embedder, config, ui: activeUi });
         if (res === '__back__') continue;
         return;
       }
       if (action === 'list') {
-        return handleBibleList({ cwd });
+        return handleBibleList({ cwd, ui: activeUi });
       }
       if (action === 'save') {
-        return handleBibleSave({ cwd, groqClient, vectorStore, embedder, conversationMgr, config });
+        return handleBibleSave({ cwd, groqClient, vectorStore, embedder, conversationMgr, config, ui: activeUi });
       }
 
       // Otherwise query Story Bible
-      ensureStdinRaw();
-      const q = await navInput({
+      const q = await activeUi.promptText({
         message: 'Enter your Story Bible question:'
       });
       if (isEscapeBack(q)) continue;
@@ -511,8 +573,7 @@ export async function runBibleQuery({
 
   // Handle "/bible query" (prompt interactively) or "/bible query <question>"
   if (lower === 'query') {
-    ensureStdinRaw();
-    const q = await navInput({
+    const q = await activeUi.promptText({
       message: 'Enter your Story Bible question:'
     });
     if (isEscapeBack(q) || !q || !q.trim()) return;
@@ -532,7 +593,8 @@ export async function runBibleQuery({
       vectorStore,
       embedder,
       conversationMgr,
-      config
+      config,
+      ui: activeUi
     });
   }
 
@@ -545,7 +607,8 @@ export async function runBibleQuery({
       groqClient,
       vectorStore,
       embedder,
-      config
+      config,
+      ui: activeUi
     });
   }
 
@@ -558,13 +621,14 @@ export async function runBibleQuery({
       groqClient,
       vectorStore,
       embedder,
-      config
+      config,
+      ui: activeUi
     });
   }
 
   // Check for "/bible list"
   if (effectiveLower === 'list') {
-    return handleBibleList({ cwd });
+    return handleBibleList({ cwd, ui: activeUi });
   }
 
   return runRagConsultation({
@@ -576,7 +640,9 @@ export async function runBibleQuery({
     embedder,
     reranker,
     conversationMgr,
-    config
+    config,
+    ui: activeUi,
+    editorContext
   });
 }
 
@@ -589,8 +655,10 @@ export async function handleBibleCreate({
   groqClient,
   vectorStore,
   embedder,
-  config
+  config,
+  ui = null
 }) {
+  const activeUi = resolveUiAdapter(ui);
   const bibleDir = path.join(cwd, 'story-bible');
   await fs.mkdir(bibleDir, { recursive: true });
 
@@ -600,15 +668,15 @@ export async function handleBibleCreate({
 
   while (step >= 0 && step <= 2) {
     if (step === 0) {
-      const ans = await navInput({
+      const ans = await activeUi.promptText({
         message: 'Enter new Story Bible filename (e.g. factions.md or magic-system.md):',
-        default: filename,
+        defaultValue: filename,
         prefill: filename ? 'editable' : 'tab'
       });
       if (isEscapeBack(ans)) return '__back__';
       filename = (ans || '').trim();
       if (!filename) {
-        console.log(chalk.yellow('File creation aborted: No filename provided.'));
+        activeUi.notify('warn', 'File creation aborted: No filename provided.');
         return '__back__';
       }
       step = 1;
@@ -621,17 +689,17 @@ export async function handleBibleCreate({
 
       try {
         await fs.access(filePath);
-        console.log(chalk.yellow(`\nFile story-bible/${filename} already exists!`));
-        console.log(chalk.dim(`To safely edit this file without ruining existing content, use: /bible edit ${filename}`));
+        activeUi.notify('warn', `\nFile story-bible/${filename} already exists! Use /bible edit ${filename} to safely update it.`);
         if (arg) return '__back__';
         step = 0;
         continue;
       } catch {}
 
-      const ans = await navInput({
-        message: `What should story-bible/${filename} document? (Describe topics, factions, or press Enter for empty template):`,
-        default: description,
-        prefill: description ? 'editable' : 'tab'
+      const ans = await activeUi.promptText({
+        message: `What should story-bible/${filename} document? (Describe topics, factions, or leave empty for template):`,
+        defaultValue: description,
+        prefill: description ? 'editable' : 'tab',
+        multiline: true
       });
       if (isEscapeBack(ans)) {
         if (arg) return '__back__';
@@ -645,7 +713,7 @@ export async function handleBibleCreate({
       const filePath = path.join(bibleDir, filename);
 
       if (description && description.trim()) {
-        const spinner = createSpinner(`Drafting story-bible/${filename} in paragraph format...`).start();
+        const spinner = activeUi.spinner(`Drafting story-bible/${filename} in paragraph format...`).start();
         try {
           fileContent = await groqClient.chatCompletion({
             model: 'large',
@@ -670,11 +738,11 @@ export async function handleBibleCreate({
         fileContent = `# ${title}\n\nWrite your canon details here in paragraphs...\n`;
       }
 
-      console.log('\n' + chalk.bold.magenta(`--- Preview: story-bible/${filename} ---`));
-      printMarkdown(fileContent);
+      activeUi.printPreview(`--- Preview: story-bible/${filename} ---`, fileContent);
 
-      const review = await promptReviewWorkflow({
+      const review = await activeUi.reviewDraft({
         draftContent: fileContent,
+        targetPath: `story-bible/${filename}`,
         itemLabel: `new Story Bible file story-bible/${filename}`,
         allowPause: false,
         preferredEditor: config.editor,
@@ -688,11 +756,17 @@ export async function handleBibleCreate({
         continue;
       }
 
+      if (review.action === 'retry') {
+        description = review.feedback ? `${description}\n\nRevision: ${review.feedback}`.trim() : description;
+        continue;
+      }
+
       if (review.action === 'accept') {
         await fs.writeFile(filePath, review.content.trim() + '\n', 'utf8');
-        console.log(chalk.green(`\nSuccessfully created story-bible/${filename}!`));
+        activeUi.notify('success', `\nSuccessfully created story-bible/${filename}!`);
+        activeUi.emitMeta('files_changed', { paths: [`story-bible/${filename}`] });
 
-        const syncSpinner = createSpinner('Indexing new file into LanceDB...').start();
+        const syncSpinner = activeUi.spinner('Indexing new file into LanceDB...').start();
         try {
           await syncAllFiles({ cwd, vectorStore, embedder, config });
           syncSpinner.succeed(`story-bible/${filename} indexed as Tier 1 canon.`);
@@ -714,8 +788,10 @@ export async function handleBibleEdit({
   groqClient,
   vectorStore,
   embedder,
-  config
+  config,
+  ui = null
 }) {
+  const activeUi = resolveUiAdapter(ui);
   const bibleDir = path.join(cwd, 'story-bible');
   await fs.mkdir(bibleDir, { recursive: true });
 
@@ -730,14 +806,14 @@ export async function handleBibleEdit({
       const bibleFiles = files.filter((f) => f.endsWith('.md') || f.endsWith('.txt')).sort();
 
       if (bibleFiles.length === 0) {
-        console.log(chalk.yellow('\nNo Story Bible files found in story-bible/. Create one with /bible create.'));
+        activeUi.notify('warn', '\nNo Story Bible files found in story-bible/. Create one with /bible create.');
         return '__back__';
       }
 
       const choices = bibleFiles.map((f) => ({ name: f, value: f }));
       choices.push({ name: chalk.dim('← Cancel'), value: '__cancel__' });
 
-      const ans = await navSelect({
+      const ans = await activeUi.select({
         message: 'Select a Story Bible file to edit:',
         choices
       });
@@ -756,16 +832,16 @@ export async function handleBibleEdit({
       try {
         existingContent = await fs.readFile(filePath, 'utf8');
       } catch {
-        console.log(chalk.yellow(`\nFile story-bible/${filename} does not exist. Use /bible create to create it.`));
+        activeUi.notify('warn', `\nFile story-bible/${filename} does not exist. Use /bible create to create it.`);
         if (arg) return '__back__';
         step = 0;
         continue;
       }
 
-      const ans = await navSelect({
+      const ans = await activeUi.select({
         message: `How would you like to edit story-bible/${filename}?`,
         choices: [
-          { name: `Open and edit directly in text editor (${config.editor || 'editor'})`, value: 'editor' },
+          { name: activeUi.isCli ? `Open and edit directly in text editor (${config.editor || 'editor'})` : 'Edit directly in Center Pane editor', value: 'editor' },
           { name: `AI-assisted update (add or refine lore while strictly preserving existing text)`, value: 'ai' },
           { name: chalk.dim('← Cancel'), value: 'cancel' }
         ]
@@ -782,12 +858,20 @@ export async function handleBibleEdit({
       if (editMode === 'editor') {
         const backupPath = await createBackup(filePath, cwd);
         if (backupPath) {
-          console.log(chalk.dim(`[Safety Backup] Saved backup to ${path.relative(cwd, backupPath)}`));
+          activeUi.emitMeta('backup', { relativePath: path.relative(cwd, backupPath) });
         }
 
-        const edited = await openInEditor(existingContent, config.editor);
-        const review = await promptReviewWorkflow({
-          draftContent: edited,
+        const editedRes = await activeUi.editDocument({
+          kind: 'file',
+          title: `Edit story-bible/${filename}`,
+          content: existingContent,
+          preferredEditor: config.editor,
+          targetPath: `story-bible/${filename}`
+        });
+        const review = await activeUi.reviewDraft({
+          draftContent: editedRes.content,
+          previousContent: existingContent,
+          targetPath: `story-bible/${filename}`,
           itemLabel: `edited story-bible/${filename}`,
           allowPause: false,
           preferredEditor: config.editor,
@@ -802,9 +886,10 @@ export async function handleBibleEdit({
 
         if (review.action === 'accept') {
           await fs.writeFile(filePath, review.content.trim() + '\n', 'utf8');
-          console.log(chalk.green(`\nSaved changes to story-bible/${filename}. Previous content preserved.`));
+          activeUi.notify('success', `\nSaved changes to story-bible/${filename}. Previous content preserved.`);
+          activeUi.emitMeta('files_changed', { paths: [`story-bible/${filename}`] });
 
-          const syncSpinner = createSpinner('Syncing updated Story Bible to LanceDB...').start();
+          const syncSpinner = activeUi.spinner('Syncing updated Story Bible to LanceDB...').start();
           try {
             await syncAllFiles({ cwd, vectorStore, embedder, config });
             syncSpinner.succeed('LanceDB hybrid RAG updated with edits.');
@@ -817,10 +902,11 @@ export async function handleBibleEdit({
 
       step = 2;
     } else if (step === 2) {
-      const ans = await navInput({
+      const ans = await activeUi.promptText({
         message: `What additions, lore updates, or adjustments would you like to make to ${filename}?`,
-        default: instructions,
-        prefill: instructions ? 'editable' : 'tab'
+        defaultValue: instructions,
+        prefill: instructions ? 'editable' : 'tab',
+        multiline: true
       });
 
       if (isEscapeBack(ans)) {
@@ -829,7 +915,7 @@ export async function handleBibleEdit({
       }
 
       if (!ans || !ans.trim()) {
-        console.log(chalk.yellow('No instructions provided. Keeping original file untouched.'));
+        activeUi.notify('warn', 'No instructions provided. Keeping original file untouched.');
         return;
       }
 
@@ -844,66 +930,76 @@ export async function handleBibleEdit({
 
       const backupPath = await createBackup(filePath, cwd);
       if (backupPath) {
-        console.log(chalk.dim(`[Safety Backup] Saved backup to ${path.relative(cwd, backupPath)}`));
+        activeUi.emitMeta('backup', { relativePath: path.relative(cwd, backupPath) });
       }
 
-      const spinner = createSpinner(`Updating story-bible/${filename} with AI (preserving existing canon)...`).start();
-      let updatedContent = '';
+      let currentFeedback = '';
+      while (true) {
+        const spinner = activeUi.spinner(`Updating story-bible/${filename} with AI (preserving existing canon)...`).start();
+        let updatedContent = '';
 
-      try {
-        const messages = [
-          { role: 'system', content: EDIT_BIBLE_FILE_SYSTEM_PROMPT },
-          {
-            role: 'user',
-            content: `Project Title: ${config.projectTitle || 'Novel'}\nFile: story-bible/${filename}\n\nEXISTING CANON CONTENT (PRESERVE ALL EXISTING FACTS & PARAGRAPHS):\n${existingContent}\n\nAUTHOR REQUESTED UPDATE (INTEGRATE SEAMLESSLY WITHOUT RUINING EXISTING CONTENT):\n${instructions}`
-          }
-        ];
+        try {
+          const messages = [
+            { role: 'system', content: EDIT_BIBLE_FILE_SYSTEM_PROMPT },
+            {
+              role: 'user',
+              content: `Project Title: ${config.projectTitle || 'Novel'}\nFile: story-bible/${filename}\n\nEXISTING CANON CONTENT (PRESERVE ALL EXISTING FACTS & PARAGRAPHS):\n${existingContent}\n\nAUTHOR REQUESTED UPDATE (INTEGRATE SEAMLESSLY WITHOUT RUINING EXISTING CONTENT):\n${instructions}${currentFeedback ? `\n\nREVISION FEEDBACK:\n${currentFeedback}` : ''}`
+            }
+          ];
 
-        updatedContent = await groqClient.chatCompletion({
-          model: 'large',
-          messages,
-          temperature: 0.5,
-          sessionId: 'bible_edit',
-          workflow: 'EDIT_BIBLE_FILE'
+          updatedContent = await groqClient.chatCompletion({
+            model: 'large',
+            messages,
+            temperature: 0.5,
+            sessionId: 'bible_edit',
+            workflow: 'EDIT_BIBLE_FILE'
+          });
+
+          spinner.succeed(`Generated updated draft for story-bible/${filename}`);
+        } catch (err) {
+          spinner.fail(`Failed to update: ${err.message}`);
+          return;
+        }
+
+        activeUi.printPreview(`--- Updated Preview: story-bible/${filename} ---`, updatedContent);
+
+        const review = await activeUi.reviewDraft({
+          draftContent: updatedContent,
+          previousContent: existingContent,
+          targetPath: `story-bible/${filename}`,
+          itemLabel: `updated story-bible/${filename}`,
+          allowPause: false,
+          preferredEditor: config.editor,
+          quotaManager: groqClient?.quotaManager,
+          config,
+          model: config.models?.small || 'openai/gpt-oss-20b'
         });
 
-        spinner.succeed(`Generated updated draft for story-bible/${filename}`);
-      } catch (err) {
-        spinner.fail(`Failed to update: ${err.message}`);
+        if (review.action === 'back') {
+          step = 2;
+          break;
+        }
+
+        if (review.action === 'retry') {
+          currentFeedback = review.feedback || 'Refine integration while preserving all existing canon.';
+          continue;
+        }
+
+        if (review.action === 'accept') {
+          await fs.writeFile(filePath, review.content.trim() + '\n', 'utf8');
+          activeUi.notify('success', `\nSuccessfully updated story-bible/${filename} without ruining previous lore!`);
+          activeUi.emitMeta('files_changed', { paths: [`story-bible/${filename}`] });
+
+          const syncSpinner = activeUi.spinner('Syncing updated file to LanceDB...').start();
+          try {
+            await syncAllFiles({ cwd, vectorStore, embedder, config });
+            syncSpinner.succeed('LanceDB hybrid RAG updated with new edits.');
+          } catch (err) {
+            syncSpinner.fail(`Sync error: ${err.message}`);
+          }
+        }
         return;
       }
-
-      console.log('\n' + chalk.bold.magenta(`--- Updated Preview: story-bible/${filename} ---`));
-      printMarkdown(updatedContent);
-
-      const review = await promptReviewWorkflow({
-        draftContent: updatedContent,
-        itemLabel: `updated story-bible/${filename}`,
-        allowPause: false,
-        preferredEditor: config.editor,
-        quotaManager: groqClient?.quotaManager,
-        config,
-        model: config.models?.small || 'openai/gpt-oss-20b'
-      });
-
-      if (review.action === 'back') {
-        step = 2;
-        continue;
-      }
-
-      if (review.action === 'accept') {
-        await fs.writeFile(filePath, review.content.trim() + '\n', 'utf8');
-        console.log(chalk.green(`\nSuccessfully updated story-bible/${filename} without ruining previous lore!`));
-
-        const syncSpinner = createSpinner('Syncing updated file to LanceDB...').start();
-        try {
-          await syncAllFiles({ cwd, vectorStore, embedder, config });
-          syncSpinner.succeed('LanceDB hybrid RAG updated with new edits.');
-        } catch (err) {
-          syncSpinner.fail(`Sync error: ${err.message}`);
-        }
-      }
-      return;
     }
   }
 }
@@ -911,33 +1007,50 @@ export async function handleBibleEdit({
 /**
  * Lists all Story Bible files with word counts and sections
  */
-export async function handleBibleList({ cwd = process.cwd() }) {
+export async function handleBibleList({ cwd = process.cwd(), ui = null }) {
+  const activeUi = resolveUiAdapter(ui);
   const bibleDir = path.join(cwd, 'story-bible');
   try {
     const files = await fs.readdir(bibleDir);
     const bibleFiles = files.filter((f) => f.endsWith('.md') || f.endsWith('.txt')).sort();
 
     if (bibleFiles.length === 0) {
-      console.log(chalk.yellow('\nNo Story Bible files found in story-bible/.'));
-      return;
+      activeUi.notify('warn', '\nNo Story Bible files found in story-bible/.');
+      return [];
     }
 
-    console.log(chalk.bold.cyan(`\n  Story Bible Files (${bibleFiles.length} Total):`));
+    const entries = [];
+    if (activeUi.isCli) {
+      console.log(chalk.bold.cyan(`\n  Story Bible Files (${bibleFiles.length} Total):`));
+    }
     for (const file of bibleFiles) {
       const content = await fs.readFile(path.join(bibleDir, file), 'utf8');
       const lines = content.split('\n').length;
       const words = content.trim().split(/\s+/).filter(Boolean).length;
       const headers = content.match(/^#{1,3}\s+(.+)$/gm) || [];
-      const headerPreview = headers.slice(0, 3).map((h) => h.replace(/^#{1,3}\s+/, '')).join(', ');
+      const headerNames = headers.map((h) => h.replace(/^#{1,3}\s+/, ''));
+      entries.push({ file, path: `story-bible/${file}`, words, lines, headers: headerNames });
 
-      console.log(`  ${chalk.green(file.padEnd(24))} ${chalk.dim(`${words} words, ${lines} lines`)}`);
-      if (headerPreview) {
-        console.log(`    ${chalk.dim('Sections:')} ${chalk.white(headerPreview)}${headers.length > 3 ? chalk.dim(', ...') : ''}`);
+      if (activeUi.isCli) {
+        const headerPreview = headerNames.slice(0, 3).join(', ');
+        console.log(`  ${chalk.green(file.padEnd(24))} ${chalk.dim(`${words} words, ${lines} lines`)}`);
+        if (headerPreview) {
+          console.log(`    ${chalk.dim('Sections:')} ${chalk.white(headerPreview)}${headers.length > 3 ? chalk.dim(', ...') : ''}`);
+        }
       }
     }
-    console.log('');
+    if (activeUi.isCli) {
+      console.log('');
+    } else {
+      const summaryMd = entries
+        .map((e) => `- \`${e.path}\` — **${e.words} words**, ${e.lines} lines${e.headers.length ? ` (${e.headers.slice(0, 3).join(', ')})` : ''}`)
+        .join('\n');
+      activeUi.notify('info', `**Story Bible Files (${entries.length}):**\n\n${summaryMd}`);
+    }
+    return entries;
   } catch (err) {
-    console.error(chalk.red(`Failed to list Story Bible files: ${err.message}`));
+    activeUi.notify('error', `Failed to list Story Bible files: ${err.message}`);
+    return [];
   }
 }
 
@@ -947,15 +1060,17 @@ export async function handleBibleSave({
   vectorStore,
   embedder,
   conversationMgr,
-  config
+  config,
+  ui = null
 }) {
+  const activeUi = resolveUiAdapter(ui);
   const recentTurns = conversationMgr.getRecentTurns(6);
   if (recentTurns.length === 0) {
-    console.log(chalk.yellow('No recent conversation turns to extract lore from.'));
+    activeUi.notify('warn', 'No recent conversation turns to extract lore from.');
     return;
   }
 
-  const spinner = createSpinner('Extracting new lore decisions from recent conversation...').start();
+  const spinner = activeUi.spinner('Extracting new lore decisions from recent conversation...').start();
   let extracted = null;
 
   try {
@@ -977,7 +1092,7 @@ export async function handleBibleSave({
   }
 
   if (!extracted?.markdownContent || !extracted.markdownContent.trim()) {
-    console.log(chalk.yellow(`\nNo new permanent lore identified to save: ${extracted?.rationale || 'None'}`));
+    activeUi.notify('warn', `\nNo new permanent lore identified to save: ${extracted?.rationale || 'None'}`);
     return;
   }
 
@@ -999,10 +1114,11 @@ export async function handleBibleSave({
 ${extracted.markdownContent}
 `;
 
-  printMarkdown(preview);
+  activeUi.printPreview('', preview);
 
-  const review = await promptReviewWorkflow({
+  const review = await activeUi.reviewDraft({
     draftContent: extracted.markdownContent,
+    targetPath: `story-bible/${safeRelativeFile}`,
     itemLabel: `addition to story-bible/${safeRelativeFile}`,
     allowPause: false,
     preferredEditor: config.editor,
@@ -1030,9 +1146,10 @@ ${extracted.markdownContent}
     const prefix = existing.trim() ? '\n\n' : '';
     const toAppend = `${prefix}### ${sectionTitle}\n${trimmedBodyWithoutDupHeader}\n`;
     await fs.appendFile(targetPath, toAppend, 'utf8');
-    console.log(chalk.green(`\nAppended new lore to story-bible/${safeRelativeFile} without affecting previous content.`));
+    activeUi.notify('success', `\nAppended new lore to story-bible/${safeRelativeFile} without affecting previous content.`);
+    activeUi.emitMeta('files_changed', { paths: [`story-bible/${safeRelativeFile}`] });
 
-    const syncSpinner = createSpinner('Re-indexing Story Bible...').start();
+    const syncSpinner = activeUi.spinner('Re-indexing Story Bible...').start();
     try {
       await syncAllFiles({ cwd, vectorStore, embedder, config });
       syncSpinner.succeed('Story Bible updated and re-indexed in LanceDB.');

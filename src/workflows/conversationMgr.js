@@ -235,4 +235,85 @@ export class ConversationManager {
       return false;
     }
   }
+
+  /**
+   * Lists archived sessions with metadata for UI session switchers.
+   */
+  async listArchivedSessions() {
+    try {
+      const files = await fs.readdir(this.archiveDir);
+      const jsonFiles = files.filter((f) => f.endsWith('.json')).sort().reverse();
+      const items = [];
+      for (const file of jsonFiles) {
+        try {
+          const raw = await fs.readFile(path.join(this.archiveDir, file), 'utf8');
+          const parsed = JSON.parse(raw);
+          const turns = Array.isArray(parsed.turns) ? parsed.turns : [];
+          const preview = turns[0]?.content?.slice(0, 100) || parsed.rollingSummary?.slice(0, 100) || 'Empty session';
+          items.push({
+            filename: file,
+            id: parsed.id || file.replace(/\.json$/, ''),
+            createdAt: parsed.createdAt || null,
+            updatedAt: parsed.updatedAt || null,
+            turnCount: turns.length,
+            hasSummary: Boolean(parsed.rollingSummary?.trim()),
+            preview
+          });
+        } catch {
+          items.push({
+            filename: file,
+            id: file.replace(/\.json$/, ''),
+            createdAt: null,
+            updatedAt: null,
+            turnCount: 0,
+            hasSummary: false,
+            preview: ''
+          });
+        }
+      }
+      return items;
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Safely loads a specific archived session file by basename into current.json.
+   */
+  async loadSessionByFilename(filename) {
+    if (!filename || typeof filename !== 'string') {
+      throw new Error('Archive filename is required.');
+    }
+    const base = path.basename(filename);
+    if (base !== filename || !base.endsWith('.json')) {
+      throw new Error('Invalid archive filename.');
+    }
+    const targetPath = path.resolve(this.archiveDir, base);
+    const archiveRoot = path.resolve(this.archiveDir);
+    if (!targetPath.startsWith(`${archiveRoot}${path.sep}`)) {
+      throw new Error('Invalid archive path.');
+    }
+
+    const raw = await fs.readFile(targetPath, 'utf8');
+    const loaded = JSON.parse(raw);
+
+    if (this.hasUnarchivedContent()) {
+      await this.archiveCurrent();
+    }
+
+    this.current = loaded;
+    await this.saveCurrent();
+    return this.getCurrentSessionState();
+  }
+
+  getCurrentSessionState() {
+    if (!this.current) return null;
+    return {
+      id: this.current.id,
+      createdAt: this.current.createdAt,
+      updatedAt: this.current.updatedAt,
+      rollingSummary: this.current.rollingSummary || '',
+      turns: Array.isArray(this.current.turns) ? this.current.turns : []
+    };
+  }
 }
