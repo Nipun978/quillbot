@@ -60,6 +60,7 @@ export function EditorPane({
   onHandledJump
 }: EditorPaneProps) {
   const cmRef = useRef<CodeMirrorEditorHandle | null>(null);
+  const queuedBeatRef = useRef<number | null>(null);
   const [savingId, setSavingId] = useState<string | null>(null);
   const [showReviewDiff, setShowReviewDiff] = useState(false);
 
@@ -68,6 +69,12 @@ export function EditorPane({
   useEffect(() => {
     if (!activeTab || !pendingJumpBeat) return;
     if (activeTab.path !== pendingJumpBeat.path) return;
+    if (activeTab.viewMode === 'preview') {
+      queuedBeatRef.current = pendingJumpBeat.beatNum;
+      onChangeTabViewMode(activeTab.id, 'split');
+      onHandledJump?.();
+      return;
+    }
     const regex = activeTab.fileKind === 'plan'
       ? new RegExp(`^###\\s+Beat\\s+${pendingJumpBeat.beatNum}\\b`, 'm')
       : new RegExp(`<!--\\s*BEAT\\s+${pendingJumpBeat.beatNum}\\s*-->`, 'm');
@@ -76,7 +83,20 @@ export function EditorPane({
       onHandledJump?.();
     }, 60);
     return () => clearTimeout(timer);
-  }, [activeTab?.id, activeTab?.path, activeTab?.fileKind, pendingJumpBeat, onHandledJump]);
+  }, [activeTab?.id, activeTab?.path, activeTab?.fileKind, activeTab?.viewMode, pendingJumpBeat, onHandledJump, onChangeTabViewMode]);
+
+  useEffect(() => {
+    if (!activeTab || activeTab.viewMode === 'preview' || queuedBeatRef.current === null) return;
+    const targetNum = queuedBeatRef.current;
+    queuedBeatRef.current = null;
+    const regex = activeTab.fileKind === 'plan'
+      ? new RegExp(`^###\\s+Beat\\s+${targetNum}\\b`, 'm')
+      : new RegExp(`<!--\\s*BEAT\\s+${targetNum}\\s*-->`, 'm');
+    const timer = setTimeout(() => {
+      cmRef.current?.scrollToPattern(regex);
+    }, 60);
+    return () => clearTimeout(timer);
+  }, [activeTab?.id, activeTab?.viewMode, activeTab?.fileKind]);
 
   const handleSave = async (tab: OpenTab) => {
     if (tab.specialKind) return;
@@ -90,6 +110,11 @@ export function EditorPane({
 
   const handleJumpBeat = (beatNum: number) => {
     if (!activeTab) return;
+    if (activeTab.viewMode === 'preview') {
+      queuedBeatRef.current = beatNum;
+      onChangeTabViewMode(activeTab.id, 'split');
+      return;
+    }
     const regex = activeTab.fileKind === 'plan'
       ? new RegExp(`^###\\s+Beat\\s+${beatNum}\\b`, 'm')
       : new RegExp(`<!--\\s*BEAT\\s+${beatNum}\\s*-->`, 'm');
@@ -230,7 +255,11 @@ export function EditorPane({
               className="px-2.5 py-1 rounded text-xs border hover:bg-[var(--bg-hover)]"
               style={{ borderColor: 'var(--border)', color: 'var(--text-secondary)' }}
             >
-              {activeTab.specialKind === 'clarifications' ? 'Skip' : 'Discard'}
+              {activeTab.specialKind === 'clarifications'
+                ? 'Skip'
+                : activeTab.specialKind === 'document-edit'
+                  ? 'Cancel Edit'
+                  : 'Discard'}
             </button>
             <button
               type="button"
@@ -239,7 +268,11 @@ export function EditorPane({
               style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
             >
               <Check className="w-3.5 h-3.5" />
-              {activeTab.specialKind === 'clarifications' ? 'Submit & Continue' : 'Save & Return to Review'}
+              {activeTab.specialKind === 'clarifications'
+                ? 'Submit & Continue'
+                : activeTab.specialKind === 'document-edit'
+                  ? 'Save & Submit Edit'
+                  : 'Save & Return to Review'}
             </button>
           </div>
         </div>
@@ -371,6 +404,7 @@ export function EditorPane({
       <div className="flex-1 min-h-0 overflow-hidden flex">
         {activeTab.specialKind && showReviewDiff && activeTab.previousContent !== undefined ? (
           <DiffMergeView
+            key={`review-diff:${activeTab.id}`}
             original={activeTab.previousContent}
             modified={activeTab.content}
             theme={theme}
@@ -379,6 +413,7 @@ export function EditorPane({
           />
         ) : activeTab.viewMode === 'diff' && activeTab.externalConflict ? (
           <DiffMergeView
+            key={`conflict-diff:${activeTab.id}`}
             original={activeTab.externalConflict.diskContent}
             modified={activeTab.content}
             theme={theme}
@@ -393,6 +428,7 @@ export function EditorPane({
           <div className="flex-1 grid grid-cols-2 min-h-0">
             <div className="h-full border-r overflow-hidden" style={{ borderColor: 'var(--border)' }}>
               <CodeMirrorEditor
+                key={activeTab.id}
                 ref={cmRef}
                 value={activeTab.content}
                 filePath={activeTab.path}
@@ -410,6 +446,7 @@ export function EditorPane({
         ) : (
           <div className="flex-1 h-full overflow-hidden">
             <CodeMirrorEditor
+              key={activeTab.id}
               ref={cmRef}
               value={activeTab.content}
               filePath={activeTab.path}

@@ -42,19 +42,28 @@ export class WebUiAdapter {
     }
 
     const requestId = crypto.randomUUID();
+    const packetPayload = {
+      sessionId: this.sessionId,
+      requestId,
+      ...payload
+    };
     return new Promise((resolve, reject) => {
       this.pending.set(requestId, {
         resolve,
         reject,
         eventType,
+        payload: packetPayload,
         ...extraHandles
       });
-      this.emit(eventType, {
-        sessionId: this.sessionId,
-        requestId,
-        ...payload
-      });
+      this.emit(eventType, packetPayload);
     });
+  }
+
+  getPendingSnapshot() {
+    return Array.from(this.pending.values()).map((entry) => ({
+      eventType: entry.eventType,
+      payload: entry.payload
+    }));
   }
 
   resolveRequest(requestId, responsePayload) {

@@ -12,7 +12,15 @@ import {
 import { loadInstructions, getCreativityTemperatures, getCreativityExecutionProfile, getExecutionProfile } from '../config/configManager.js';
 import { createBackup } from '../config/backupManager.js';
 import { setActiveBeat, loadState } from '../config/stateManager.js';
-import { padChapter } from './planChapter.js';
+import {
+  padChapter,
+  stripCreativityComments,
+  parseChapterPlanHeader,
+  parseBeatsFromPlan,
+  parseBeatClarifications,
+  parseChapterBeats,
+  serializeChapterBeats
+} from '../parsers/planParser.js';
 import { formatCriticFixFeedback } from '../ui/reviewPrompt.js';
 import { syncAllFiles } from '../rag/fileSync.js';
 import { resolveUiAdapter, isEscapeBack } from '../ui/uiAdapter.js';
@@ -22,136 +30,21 @@ import {
   loadWritingContinuityContext,
   saveCondensedBeatProse,
   saveCondensedBeatPlan,
+  pruneCondensedBeatsNotIn,
   condenseBeatPlan,
   condenseChapterProse,
   updateStorySoFar
 } from '../config/condensedManager.js';
 
-function stripCreativityComments(text = '') {
-  return String(text || '')
-    .replace(/<!--\s*(?:planning|beat)-creativity:[^>]*-->\s*\n?/gi, '')
-    .trim();
-}
-
-export function parseChapterPlanHeader(planContent = '') {
-  if (!planContent) return { title: '', chapterSummary: '', chapterInstructions: '', planningCreativity: '' };
-  const creatMatch = planContent.match(/<!--\s*planning-creativity:\s*([a-z\s-]+?)\s*-->/i);
-  const cleanContent = stripCreativityComments(planContent);
-  const titleMatch = cleanContent.match(/^#\s+(?:Chapter\s+\d+:\s*)?(.*?)$/m);
-  const summaryMatch = cleanContent.match(/##\s+Chapter Summary\s*\n([\s\S]*?)(?=\n##\s+|$)/i);
-  const instrMatch = cleanContent.match(/##\s+Chapter Instructions\s*\n([\s\S]*?)(?=\n##\s+|$)/i);
-  return {
-    title: titleMatch ? titleMatch[1].trim() : '',
-    chapterSummary: summaryMatch ? summaryMatch[1].trim() : '',
-    chapterInstructions: instrMatch ? instrMatch[1].trim() : '',
-    planningCreativity: creatMatch ? creatMatch[1].toLowerCase().trim() : ''
-  };
-}
-
-export function parseBeatsFromPlan(planContent) {
-  if (!planContent) return [];
-  const clarifyIdx = planContent.search(/\n##\s+(?:Author\s+Clarifications|Clarifications)/i);
-  const beatsSection = clarifyIdx !== -1 ? planContent.slice(0, clarifyIdx) : planContent;
-
-  const beatRegex = /^### Beat (\d+): (.*?)$/gm;
-  const indices = [];
-  let match;
-
-  while ((match = beatRegex.exec(beatsSection)) !== null) {
-    indices.push({
-      index: match.index,
-      beatNum: parseInt(match[1], 10),
-      title: match[2].trim()
-    });
-  }
-
-  if (indices.length === 0) return [];
-
-  const lastBeatStartIndex = indices[indices.length - 1].index;
-  const afterLastBeat = beatsSection.slice(lastBeatStartIndex);
-  let lastBeatEndIndex = beatsSection.length;
-  const postSectionMatch = afterLastBeat.match(/\n(##\s+[^\n]+[\s\S]*)$/);
-  if (postSectionMatch) {
-    lastBeatEndIndex = lastBeatStartIndex + postSectionMatch.index;
-  }
-
-  const beats = [];
-  for (let i = 0; i < indices.length; i++) {
-    const start = indices[i].index;
-    const end = i < indices.length - 1 ? indices[i + 1].index : lastBeatEndIndex;
-    const fullBlock = beatsSection.slice(start, end).trim();
-    const beatCreatMatch = fullBlock.match(/<!--\s*beat-creativity:\s*([a-z\s-]+?)\s*-->/i);
-    const cleanBlock = stripCreativityComments(fullBlock);
-
-    const charsMatch = cleanBlock.match(/(?:-\s*)?\*\*Characters:\*\*\s*([^\n\r]+)/i);
-    const settingMatch = cleanBlock.match(/(?:-\s*)?\*\*(?:Setting|Location):\*\*\s*([^\n\r]+)/i);
-    const outlineMatch = cleanBlock.match(/(?:-\s*)?\*\*(?:Beat Outline|Action):\*\*\s*([\s\S]*?)(?=(?:(?:-\s*)?\*\*(?:Author's Notes|Author Notes|Goal\/Hook|Beat Instructions|Instructions):\*\*)|$)/i);
-    const notesMatch = cleanBlock.match(/(?:-\s*)?\*\*(?:Author's Notes|Author Notes|Goal\/Hook):\*\*\s*([\s\S]*?)(?=(?:(?:-\s*)?\*\*(?:Beat Instructions|Instructions):\*\*)|$)/i);
-    const instrMatch = cleanBlock.match(/(?:-\s*)?\*\*(?:Beat Instructions|Instructions):\*\*\s*([\s\S]*?)$/i);
-
-    const setting = settingMatch ? settingMatch[1].trim() : '';
-    const outline = outlineMatch ? outlineMatch[1].trim() : '';
-    const authorNotes = notesMatch ? notesMatch[1].trim() : '';
-    const instructions = instrMatch ? instrMatch[1].trim() : '';
-
-    // Extract inline dialogue tags: Speaker to Listener (how): "Line" or [Speaker to Listener (delivery)]: "Line"
-    const dialogueRegex = /(?:\[)?([A-Za-z0-9_\s'-]+?)\s+to\s+([A-Za-z0-9_\s'-]+?)(?:\s*\(([^)]+)\))?(?:\])?:\s*["“']([^"”']+)["”']/gi;
-    const dialogueTags = [];
-    let dMatch;
-    while ((dMatch = dialogueRegex.exec(outline)) !== null) {
-      dialogueTags.push({
-        speaker: dMatch[1].trim(),
-        listener: dMatch[2].trim(),
-        delivery: (dMatch[3] || '').trim(),
-        line: dMatch[4].trim(),
-        fullTag: dMatch[0]
-      });
-    }
-
-    // Extract numbered outline steps if present
-    const stepsRegex = /^\s*(\d+)\.\s+(.+)$/gm;
-    const outlineSteps = [];
-    let sMatch;
-    while ((sMatch = stepsRegex.exec(outline)) !== null) {
-      outlineSteps.push({
-        stepNum: parseInt(sMatch[1], 10),
-        text: sMatch[2].trim()
-      });
-    }
-
-    beats.push({
-      num: indices[i].beatNum,
-      title: indices[i].title,
-      planningCreativity: beatCreatMatch ? beatCreatMatch[1].toLowerCase().trim() : '',
-      characters: charsMatch ? charsMatch[1].trim() : '',
-      location: setting,
-      setting,
-      action: outline,
-      beatOutline: outline,
-      outlineSteps: outlineSteps.length > 0 ? outlineSteps : null,
-      goalHook: authorNotes,
-      authorNotes,
-      instructions,
-      dialogueTags,
-      rawBlock: fullBlock
-    });
-  }
-
-  return beats;
-}
-
-export function parseBeatClarifications(planContent = '', beatNum) {
-  if (!planContent) return '';
-  const clarifySectionMatch = planContent.match(/##\s+(?:Author\s+Clarifications[^\n]*|Clarifications[^\n]*)([\s\S]*)/i);
-  if (!clarifySectionMatch) return '';
-  const sectionBody = clarifySectionMatch[1];
-
-  // Match either ### Beat N: or ## Beat N: or Beat N
-  const beatRegex = new RegExp(`###?\\s*Beat\\s*${beatNum}[:\\s][^\\n]*([\\s\\S]*?)(?=(?:###?\\s*Beat\\s*\\d+)|$)`, 'i');
-  const beatMatch = sectionBody.match(beatRegex);
-  if (!beatMatch) return '';
-  return beatMatch[1].trim();
-}
+export {
+  padChapter,
+  stripCreativityComments,
+  parseChapterPlanHeader,
+  parseBeatsFromPlan,
+  parseBeatClarifications,
+  parseChapterBeats,
+  serializeChapterBeats
+};
 
 export function getLastNWords(text = '', count = 350) {
   if (!text) return '';
@@ -165,55 +58,6 @@ export function getFirstNWords(text = '', count = 150) {
   const words = text.trim().split(/\s+/);
   if (words.length <= count) return text.trim();
   return words.slice(0, count).join(' ');
-}
-
-/**
- * Parses chapter.md content into an optional header and a Map of beat numbers to prose.
- */
-export function parseChapterBeats(rawContent = '') {
-  if (!rawContent || !rawContent.trim()) {
-    return { header: '# Chapter Manuscript', beatsMap: new Map() };
-  }
-
-  const beatMarkerRegex = /<!-- BEAT (\d+) -->/g;
-  const matches = [...rawContent.matchAll(beatMarkerRegex)];
-
-  if (matches.length === 0) {
-    return { header: rawContent.trim(), beatsMap: new Map() };
-  }
-
-  const header = rawContent.slice(0, matches[0].index).trim();
-  const beatsMap = new Map();
-
-  for (let i = 0; i < matches.length; i++) {
-    const num = parseInt(matches[i][1], 10);
-    const startIdx = matches[i].index + matches[i][0].length;
-    const endIdx = (i < matches.length - 1) ? matches[i + 1].index : rawContent.length;
-    const prose = rawContent.slice(startIdx, endIdx).trim();
-    beatsMap.set(num, prose);
-  }
-
-  return { header, beatsMap };
-}
-
-/**
- * Serializes the header and beatsMap into chapter.md markdown,
- * ensuring all beats are written strictly in ascending numerical order.
- */
-export function serializeChapterBeats(header = '# Chapter Manuscript', beatsMap = new Map()) {
-  const sortedNums = Array.from(beatsMap.keys()).sort((a, b) => a - b);
-  const beatBlocks = sortedNums.map((num) => {
-    return `<!-- BEAT ${num} -->\n${beatsMap.get(num).trim()}`;
-  });
-
-  const cleanHeader = (header || '# Chapter Manuscript').trim();
-  if (beatBlocks.length === 0) {
-    return cleanHeader ? `${cleanHeader}\n` : '';
-  }
-
-  return cleanHeader
-    ? `${cleanHeader}\n\n${beatBlocks.join('\n\n')}\n`
-    : `${beatBlocks.join('\n\n')}\n`;
 }
 
 export async function getCompletedBeatsInChapter(chapterFilePath) {
@@ -438,7 +282,7 @@ Return your evaluation strictly as the JSON schema requested in your instruction
     };
 
     // Deterministic check: detect raw planning bracket tags or planning dialogue tags that leaked into narrative prose
-    const leakedDialogueRegex = /(?:\[([^\]]+?)\s+to\s+([^\]]+?)(?:\s*\([^)]+\))?\]:\s*["“']|\[Non-verbal[^\]]*\]|^(?:[A-Za-z0-9_\s'-]+?)\s+to\s+(?:[A-Za-z0-9_\s'-]+?)(?:\s*\([^)]+\))?:\s*["“']|^Non-verbal\s*\/\s*silent interaction:)/im;
+    const leakedDialogueRegex = /(?:\[([^\]]+?)\s+to\s+([^\]]+?)(?:\s*\([^)]+\))?\]:\s*["“']|\[Non-verbal[^\]]*\]|^(?:[\p{L}\p{N}_\s'.-]+?)\s+to\s+(?:[\p{L}\p{N}_\s'.-]+?)(?:\s*\([^)]+\))?:\s*["“']|^Non-verbal\s*\/\s*silent interaction:)/imu;
     const leakedMatch = beatProse.match(leakedDialogueRegex);
     if (leakedMatch) {
       checklist.planFollowed = false;
@@ -517,6 +361,8 @@ async function finalizeAcceptedBeat({
   groqClient,
   vectorStore,
   embedder,
+  reranker = null,
+  conversationMgr = null,
   config,
   ui = null
 }) {
@@ -574,23 +420,28 @@ async function finalizeAcceptedBeat({
   }
 
   // Standard sequential flow
-  await setActiveBeat(chapterNum, beat.num + 1, cwd);
-  activeUi.notify('success', `\nBeat ${beat.num} accepted and committed to ${relChapterPath} (earlier beats preserved)`);
+  const sortedBeats = [...beats].sort((a, b) => a.num - b.num);
+  const currentBeatIdx = sortedBeats.findIndex((b) => b.num === beat.num);
+  const nextBeatInPlan = currentBeatIdx !== -1 && currentBeatIdx + 1 < sortedBeats.length
+    ? sortedBeats[currentBeatIdx + 1]
+    : null;
+  const nextActiveBeatNum = nextBeatInPlan ? nextBeatInPlan.num : beat.num + 1;
+  const maxPlannedBeatNum = sortedBeats.length > 0 ? Math.max(...sortedBeats.map((b) => b.num)) : beat.num;
 
-  const nextBeatInPlan = beats.find((b) => b.num === beat.num + 1);
-  const totalPlannedBeats = beats.length;
+  await setActiveBeat(chapterNum, nextActiveBeatNum, cwd);
+  activeUi.notify('success', `\nBeat ${beat.num} accepted and committed to ${relChapterPath} (earlier beats preserved)`);
 
   // Interactive post-beat menu:
   if (activeUi.isInteractive) {
     const writeChoices = [];
     if (nextBeatInPlan) {
       writeChoices.push({
-        name: `Write Next Beat (Beat ${beat.num + 1}${nextBeatInPlan.title ? `: ${nextBeatInPlan.title}` : ''})`,
+        name: `Write Next Beat (Beat ${nextBeatInPlan.num}${nextBeatInPlan.title ? `: ${nextBeatInPlan.title}` : ''})`,
         value: 'write_next'
       });
     }
     writeChoices.push(
-      { name: `Plan Next Beat (Beat ${totalPlannedBeats + 1})`, value: 'plan_next' },
+      { name: `Plan Next Beat (Beat ${maxPlannedBeatNum + 1})`, value: 'plan_next' },
       { name: `End Chapter (finish Chapter ${chapterNum} with ${beat.num} beat(s))`, value: 'end_chapter' },
       { name: `Pause and return to prompt`, value: 'pause' }
     );
@@ -606,7 +457,7 @@ async function finalizeAcceptedBeat({
     }
 
     if (isEscapeBack(postBeatAction) || postBeatAction === 'pause') {
-      activeUi.notify('warn', `\nPaused after Beat ${beat.num}. Next beat is Beat ${beat.num + 1}. Resume anytime with /write ${chapterNum}`);
+      activeUi.notify('warn', `\nPaused after Beat ${beat.num}. Next beat is Beat ${nextActiveBeatNum}. Resume anytime with /write ${chapterNum}`);
       return { done: true };
     }
     if (postBeatAction === 'end_chapter') {
@@ -615,7 +466,7 @@ async function finalizeAcceptedBeat({
       return { done: true };
     }
     if (postBeatAction === 'plan_next') {
-      activeUi.notify('cyan', `\nTransitioning to plan Beat ${totalPlannedBeats + 1} for Chapter ${chapterNum}...`);
+      activeUi.notify('cyan', `\nTransitioning to plan Beat ${maxPlannedBeatNum + 1} for Chapter ${chapterNum}...`);
       const { runPlanChapterWorkflow } = await import('./planChapter.js');
       await runPlanChapterWorkflow({
         chapterArg: `${chapterNum} add`,
@@ -623,6 +474,8 @@ async function finalizeAcceptedBeat({
         groqClient,
         vectorStore,
         embedder,
+        reranker,
+        conversationMgr,
         config,
         ui: activeUi
       });
@@ -874,10 +727,10 @@ export async function runWriteChapterWorkflow({
     }
 
     if (isEscapeBack(beatEditMode)) {
-      if (isTargetedBeat) {
+      if (isTargetedBeat || b === 0) {
         return;
       }
-      b = Math.max(-1, b - 2);
+      b -= 2;
       continue;
     }
 
@@ -894,6 +747,11 @@ export async function runWriteChapterWorkflow({
         preferredEditor: config.editor,
         targetPath: relChapterPath
       });
+      if (editedRes?.cancelled || editedRes?.submitted === false || isEscapeBack(editedRes?.content)) {
+        activeUi.notify('info', `\nBeat ${beat.num} editor cancelled.`);
+        b--;
+        continue;
+      }
       const editedProse = editedRes.content;
 
       activeUi.printPreview(`Edited Beat ${beat.num} Prose Preview:`, editedProse, { markdown: false });
@@ -940,6 +798,8 @@ export async function runWriteChapterWorkflow({
         groqClient,
         vectorStore,
         embedder,
+        reranker,
+        conversationMgr,
         config,
         ui: activeUi
       });
@@ -1044,7 +904,7 @@ export async function runWriteChapterWorkflow({
       activeBeatNum: beat.num,
       beatsList: beats,
       cwd,
-      chapterFile,
+      chapterFile: null,
       tailWordLimit
     });
 
@@ -1073,7 +933,7 @@ You write ONE BEAT at a time with uncompromising psychological depth, sensory im
 
 <instruction_precedence>
 Hierarchy of Authority:
-1. Beat-Specific Instructions (Highest Precedence — exact tone, pacing, and camera directives for this active beat)
+1. Beat-Specific Instructions (Highest Precedence — exact tone, pacing, and scene blocking directives for this active beat)
 2. Chapter-Level Instructions (Middle Precedence — chapter-wide tension and pacing rules)
 3. Global Writing Style (Global Baseline Style)
 
@@ -1314,6 +1174,8 @@ ${isRevision ? `Write the revised and improved narrative prose for Beat ${beat.n
           groqClient,
           vectorStore,
           embedder,
+          reranker,
+          conversationMgr,
           config,
           ui: activeUi
         });
@@ -1482,6 +1344,10 @@ export async function runFullChapterEditWorkflow({
       preferredEditor: config.editor,
       targetPath: relChapterPath
     });
+    if (editedRes?.cancelled || editedRes?.submitted === false || isEscapeBack(editedRes?.content)) {
+      activeUi.notify('warn', `\nChapter ${chapterNum} manuscript editing cancelled. Original manuscript kept intact.`);
+      return;
+    }
     const editedChapter = editedRes.content;
 
     activeUi.printPreview(
@@ -1529,12 +1395,14 @@ export async function runFullChapterEditWorkflow({
             config
           });
         }
+        await pruneCondensedBeatsNotIn(chapterNum, Array.from(beatsMap.keys()), cwd);
         condenseSpinner.succeed(`Revised beats condensed into ${relCondensedPath}`);
       } catch (err) {
         condenseSpinner.fail(`Failed to re-condense revised beats: ${err.message}`);
       }
     } else {
       await fs.writeFile(chapterFile, review.content.trim() + '\n', 'utf8');
+      await pruneCondensedBeatsNotIn(chapterNum, [], cwd);
     }
     activeUi.notify('success', `\nChapter ${chapterNum} updated in ${relChapterPath}`);
     activeUi.emitMeta('files_changed', { paths: [relChapterPath, relCondensedPath] });
@@ -1715,12 +1583,14 @@ Revise and polish Chapter ${chapterNum} according to the editorial direction. El
               config
             });
           }
+          await pruneCondensedBeatsNotIn(chapterNum, Array.from(beatsMap.keys()), cwd);
           condenseSpinner.succeed(`Revised beats condensed into ${relCondensedPath}`);
         } catch (err) {
           condenseSpinner.fail(`Failed to re-condense revised beats: ${err.message}`);
         }
       } else {
         await fs.writeFile(chapterFile, review.content.trim() + '\n', 'utf8');
+        await pruneCondensedBeatsNotIn(chapterNum, [], cwd);
       }
       activeUi.notify('success', `\nChapter ${chapterNum} updated in ${relChapterPath}`);
       activeUi.emitMeta('files_changed', { paths: [relChapterPath, relCondensedPath] });

@@ -6,6 +6,7 @@ import {
   UPDATE_STORY_SO_FAR_SYSTEM_PROMPT
 } from '../llm/prompts.js';
 import { getCreativityTemperatures } from './configManager.js';
+import { parseBeatsFromPlan } from '../parsers/planParser.js';
 
 export const CONDENSED_DIR = '.condensed';
 export const CHAPTER_SO_FAR_FILE = 'chapter-so-far.md';
@@ -270,7 +271,6 @@ export async function saveCondensedBeatProse({
       const chPadded = padChapter(chapterNum);
       const fullPlanPath = path.join(cwd, 'project', `chapter-${chPadded}`, 'plan.md');
       const fullPlan = await fs.readFile(fullPlanPath, 'utf8');
-      const { parseBeatsFromPlan } = await import('../workflows/writeChapter.js');
       const allBeats = parseBeatsFromPlan(fullPlan);
       const target = allBeats.find((b) => b.num === beatNum);
       if (target) {
@@ -366,6 +366,31 @@ export async function getCondensedChapterEntries(chapterNum, cwd = process.cwd()
     for (const b of legacyPlanBeats) merged.set(b.num, b);
     for (const b of legacyProseBeats) merged.set(b.num, b);
     return Array.from(merged.values()).sort((a, b) => a.num - b.num);
+  }
+}
+
+/**
+ * Removes stale condensed beat entries from chapter-so-far.md when beats
+ * are removed or reduced in a chapter plan/manuscript.
+ */
+export async function pruneCondensedBeatsNotIn(chapterNum, validBeatNums = [], cwd = process.cwd()) {
+  if (!chapterNum) return;
+  const chapterSoFarPath = getChapterSoFarPath(chapterNum, cwd);
+  let currentFile = '';
+  try {
+    currentFile = await fs.readFile(chapterSoFarPath, 'utf8');
+  } catch {
+    return;
+  }
+  const existingBeats = parseCondensedBeats(currentFile);
+  const validSet = new Set(validBeatNums.map((n) => Number(n)));
+  const filtered = existingBeats.filter((b) => validSet.has(b.num));
+  if (filtered.length === existingBeats.length) return;
+  if (filtered.length === 0) {
+    await fs.writeFile(chapterSoFarPath, `# Chapter ${chapterNum} Condensed Continuity\n`, 'utf8');
+  } else {
+    const updated = formatCondensedBeatsFile(`Chapter ${chapterNum} Condensed Continuity`, filtered);
+    await fs.writeFile(chapterSoFarPath, updated, 'utf8');
   }
 }
 
@@ -615,7 +640,8 @@ export async function loadWritingContinuityContext({
 
   // Next Beat (K + 1) Facts-only foresight (omits Dialogue & Sensory to avoid beat bleed and save tokens)
   let nextBeatCondensedPlan = null;
-  const isFinaleBeat = activeBeatNum >= beatsList.length;
+  const maxBeatNum = beatsList.length > 0 ? Math.max(...beatsList.map((b) => Number(b.num) || 0)) : 0;
+  const isFinaleBeat = maxBeatNum > 0 && activeBeatNum >= maxBeatNum;
 
   if (!isFinaleBeat) {
     const nextCondensed = allCondensedEntries.find((b) => b.num === activeBeatNum + 1);

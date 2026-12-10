@@ -101,8 +101,17 @@ export async function startWebServer({
   // Check/auto-start Ollama in the background so the IDE UI opens immediately
   embedder.checkConnection({
     autoStart: true,
-    onStatus: (msg) => {
-      ideServer.broadcast('ollama:status', { ok: false, checking: true, error: String(msg || 'Checking Ollama...') });
+    onStatus: (info) => {
+      const msgText = typeof info === 'string'
+        ? info
+        : (info?.message || info?.error || 'Checking Ollama...');
+      const ok = typeof info === 'object' && info !== null && typeof info.ok === 'boolean' ? info.ok : false;
+      ideServer.broadcast('ollama:status', {
+        ok,
+        checking: !ok,
+        error: ok ? '' : String(msgText),
+        message: String(msgText)
+      });
     }
   })
     .then(async (nextStatus) => {
@@ -130,10 +139,9 @@ export async function startWebServer({
     cwd: resolvedCwd,
     vectorStore,
     embedder,
-    config,
+    config: () => ideServer.getConfig(),
     onSync: (res) => {
       ideServer.broadcast('rag:syncState', { isSyncing: false, source: 'watcher', result: res });
-      ideServer.broadcast('workspace:filesChanged', { paths: [], source: 'watcher' });
     }
   });
 

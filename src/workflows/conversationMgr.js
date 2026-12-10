@@ -1,9 +1,11 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { select } from '@inquirer/prompts';
 import chalk from 'chalk';
 import { CONVERSATION_SUMMARY_SYSTEM_PROMPT } from '../llm/prompts.js';
 import { logConversationEvent } from '../config/logger.js';
+import { navSelect } from '../ui/navPrompt.js';
+import { ensureStdinRaw } from '../ui/ttyManager.js';
+import { isEscapeBack } from '../ui/uiAdapter.js';
 
 export class ConversationManager {
   constructor({ cwd = process.cwd(), groqClient, config }) {
@@ -29,11 +31,14 @@ export class ConversationManager {
   }
 
   _createNewSession() {
-    const timestamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+    const now = new Date();
+    const timestamp = now.toISOString().replace(/[-:T]/g, '').slice(0, 14);
+    const ms = String(now.getMilliseconds()).padStart(3, '0');
+    const rand = Math.random().toString(36).slice(2, 5);
     return {
-      id: `conv_${timestamp}`,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      id: `conv_${timestamp}_${ms}${rand}`,
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
       rollingSummary: '',
       turns: []
     };
@@ -167,9 +172,22 @@ export class ConversationManager {
 
   async archiveCurrent() {
     if (!this.current) return;
-    const timestamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
-    const jsonPath = path.join(this.archiveDir, `session-${timestamp}.json`);
-    const mdPath = path.join(this.archiveDir, `session-${timestamp}.md`);
+    await fs.mkdir(this.archiveDir, { recursive: true });
+    const baseTimestamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+    let stem = `session-${baseTimestamp}`;
+    let seq = 1;
+    while (true) {
+      const candidateJson = path.join(this.archiveDir, `${stem}.json`);
+      try {
+        await fs.access(candidateJson);
+        seq += 1;
+        stem = `session-${baseTimestamp}-${seq}`;
+      } catch {
+        break;
+      }
+    }
+    const jsonPath = path.join(this.archiveDir, `${stem}.json`);
+    const mdPath = path.join(this.archiveDir, `${stem}.md`);
 
     await fs.writeFile(jsonPath, JSON.stringify(this.current, null, 2), 'utf8');
 
@@ -192,7 +210,7 @@ export class ConversationManager {
       details: { jsonPath, mdPath, turnCount: this.current.turns?.length || 0 }
     });
 
-    console.log(chalk.dim(`Archived session saved to conversations/archive/session-${timestamp}.json`));
+    console.log(chalk.dim(`Archived session saved to conversations/archive/${stem}.json`));
   }
 
   async loadSessionPrompt() {
@@ -211,18 +229,19 @@ export class ConversationManager {
       }));
       choices.push({ name: '[Cancel]', value: '__cancel__' });
 
-      const chosen = await select({
+      ensureStdinRaw();
+      const chosen = await navSelect({
         message: 'Select an archived conversation to load:',
         choices
       });
 
-      if (chosen === '__cancel__') return false;
+      if (isEscapeBack(chosen) || chosen === '__cancel__') return false;
 
       const raw = await fs.readFile(path.join(this.archiveDir, chosen), 'utf8');
       const loaded = JSON.parse(raw);
 
-      // Archive current if it has content
-      if (this.current && this.current.turns.length > 0) {
+      // Archive current if it has unarchived turns or rolling summary
+      if (this.hasUnarchivedContent()) {
         await this.archiveCurrent();
       }
 

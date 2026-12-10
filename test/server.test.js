@@ -99,53 +99,44 @@ function createMockClients(cwd, config) {
     async checkConnection() {
       return { ok: true, dimensions: 4 };
     },
-    async embed() {
-      return [0.1, 0.2, 0.3, 0.4];
-    },
     async embedQuery() {
       return [0.1, 0.2, 0.3, 0.4];
     },
-    async embedBatch(texts) {
+    async embedTexts(texts) {
       return texts.map(() => [0.1, 0.2, 0.3, 0.4]);
     }
   };
+
+  const mockChunks = [
+    {
+      id: 'chunk-1',
+      source_path: 'story-bible/characters.md',
+      source_type: 'story-bible',
+      authority_tier: 1,
+      chunk_type: 'lore',
+      text: 'Elena Vance is the lead detective assigned to Pier Nine.'
+    }
+  ];
 
   const vectorStore = {
     db: { mock: true },
     table: {
       countRows: async () => 3
     },
+    updateConfig: () => {},
     async init() {},
     async deleteBySourcePath() {},
-    async upsertChunks() {},
-    async search() {
-      return [
-        {
-          id: 'chunk-1',
-          sourcePath: 'story-bible/characters.md',
-          authorityTier: 1,
-          chunkType: 'lore',
-          text: 'Elena Vance is the lead detective assigned to Pier Nine.',
-          _distance: 0.1
-        }
-      ];
-    },
-    async keywordSearch() {
-      return [
-        {
-          id: 'chunk-1',
-          sourcePath: 'story-bible/characters.md',
-          authorityTier: 1,
-          chunkType: 'lore',
-          text: 'Elena Vance is the lead detective assigned to Pier Nine.',
-          bm25Score: 1.5
-        }
-      ];
+    async deleteBySourcePrefix() {},
+    async addChunks() {},
+    async rebuildFtsIndex() {},
+    async hybridSearch() {
+      return mockChunks;
     }
   };
 
   const reranker = {
-    async rerank(_query, candidates) {
+    updateConfig: () => {},
+    async rerank({ candidates = [] } = {}) {
       return candidates;
     }
   };

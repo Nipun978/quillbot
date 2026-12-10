@@ -23,9 +23,9 @@ export function extractChapterTitle(planContent = '', chapterNum = 1) {
 export function cleanChapterProse(rawContent = '', { useSceneBreaks = false } = {}) {
   if (!rawContent || !rawContent.trim()) return '';
 
-  // 1. Strip generic placeholder header e.g. "# Chapter Manuscript"
+  // 1. Strip generic placeholder or redundant chapter title headers at the top of chapter.md
   let cleaned = rawContent
-    .replace(/^#\s+Chapter\s+Manuscript\s*/im, '')
+    .replace(/^#\s+Chapter\s+(?:Manuscript|\d+(?:\s*:[^\n]*)?)\s*/im, '')
     .trim();
 
   // 2. Separate beats and clean spacing
@@ -183,7 +183,7 @@ export async function runExportWorkflow({
   try {
     entries = await fs.readdir(projectDir, { withFileTypes: true });
   } catch {
-    console.log(chalk.yellow('\nNo "project/" directory found. Write some chapters first with /write.'));
+    activeUi.notify('warn', '\nNo "project/" directory found. Write some chapters first with /write.');
     return null;
   }
 
@@ -201,7 +201,7 @@ export async function runExportWorkflow({
     .sort((a, b) => a.num - b.num);
 
   if (chapterDirs.length === 0) {
-    console.log(chalk.yellow('\nNo chapter directories found in project/. Plan and write chapters first with /plan and /write.'));
+    activeUi.notify('warn', '\nNo chapter directories found in project/. Plan and write chapters first with /plan and /write.');
     return null;
   }
 
@@ -210,8 +210,10 @@ export async function runExportWorkflow({
   if (targetChapterNums && targetChapterNums.length > 0) {
     activeChapterDirs = chapterDirs.filter((ch) => targetChapterNums.includes(ch.num));
     if (activeChapterDirs.length === 0) {
-      console.log(chalk.yellow(`\nNo matching chapters found in project/ for selection '${currentArg}'.`));
-      console.log(chalk.dim(`Available chapters: ${chapterDirs.map((ch) => ch.num).join(', ')}`));
+      activeUi.notify(
+        'warn',
+        `\nNo matching chapters found in project/ for selection '${currentArg}'. Available chapters: ${chapterDirs.map((ch) => ch.num).join(', ')}`
+      );
       return null;
     }
   }
@@ -253,7 +255,7 @@ export async function runExportWorkflow({
   }
 
   if (compiledChapters.length === 0) {
-    console.log(chalk.yellow('\nNo written prose found in any chapter.md. Write beats using /write first.'));
+    activeUi.notify('warn', '\nNo written prose found in any chapter.md. Write beats using /write first.');
     return null;
   }
 

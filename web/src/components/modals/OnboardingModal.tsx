@@ -57,9 +57,9 @@ export function OnboardingModal({
   const [planningCreativity, setPlanningCreativity] = useState(
     cfg.generation?.planningCreativity || cfg.defaultPlanningCreativity || 'balanced'
   );
-  const [ollamaUrl, setOllamaUrl] = useState(cfg.ollama?.baseUrl || 'http://localhost:11434');
+  const [ollamaUrl, setOllamaUrl] = useState(cfg.ollama?.baseUrl || 'http://127.0.0.1:11434');
   const [embeddingModel, setEmbeddingModel] = useState(
-    cfg.ollama?.embeddingModel || 'qwen3-embedding:0.6b'
+    cfg.ollama?.embeddingModel || 'embeddinggemma'
   );
   const [launchInitAfterSave, setLaunchInitAfterSave] = useState(!bootstrap.hasStoryBible);
 
@@ -72,6 +72,14 @@ export function OnboardingModal({
   const [error, setError] = useState<string | null>(null);
 
   const isPaid = detectedTier === 'paid' || detectedTier === 'developer';
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   useEffect(() => {
     let active = true;
@@ -131,9 +139,9 @@ export function OnboardingModal({
         autoEnhanceStyle,
         models: cfg.models,
         ollama: {
-          baseUrl: ollamaUrl.trim() || 'http://localhost:11434',
-          embeddingModel: embeddingModel.trim() || 'qwen3-embedding:0.6b',
-          embeddingDimensions: cfg.ollama?.embeddingDimensions || 1024
+          baseUrl: ollamaUrl.trim() || 'http://127.0.0.1:11434',
+          embeddingModel: embeddingModel.trim() || 'embeddinggemma',
+          embeddingDimensions: cfg.ollama?.embeddingDimensions || 768
         },
         generation: {
           defaultReasoningEffort: isPaid ? reasoningEffort : reasoningEffort === 'high' ? 'medium' : reasoningEffort,

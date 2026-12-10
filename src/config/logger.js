@@ -9,10 +9,19 @@ export function getConversationLogPath(cwd = process.cwd()) {
   return path.join(getLogDir(cwd), 'conversations.log');
 }
 
+const MAX_LOG_BYTES = 5 * 1024 * 1024;
+
 export async function ensureLogDir(cwd = process.cwd()) {
   const dir = getLogDir(cwd);
   try {
     await fs.mkdir(dir, { recursive: true });
+    const logPath = getConversationLogPath(cwd);
+    const stat = await fs.stat(logPath).catch(() => null);
+    if (stat && stat.size > MAX_LOG_BYTES) {
+      const backupPath = `${logPath}.1`;
+      await fs.rm(backupPath, { force: true }).catch(() => {});
+      await fs.rename(logPath, backupPath).catch(() => {});
+    }
   } catch {}
   return dir;
 }

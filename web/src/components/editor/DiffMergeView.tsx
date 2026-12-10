@@ -76,5 +76,16 @@ export function DiffMergeView({
     };
   }, [original, theme, editableModified]);
 
+  useEffect(() => {
+    const bView = mergeRef.current?.b;
+    if (!bView) return;
+    const current = bView.state.doc.toString();
+    if (current !== modified) {
+      bView.dispatch({
+        changes: { from: 0, to: current.length, insert: modified }
+      });
+    }
+  }, [modified]);
+
   return <div ref={containerRef} className="h-full w-full overflow-auto" />;
 }

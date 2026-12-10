@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import * as lancedb from '@lancedb/lancedb';
-import { loadState, saveState } from '../config/stateManager.js';
+import { loadState, saveState, withStateLock } from '../config/stateManager.js';
 
 const TABLE_NAME = 'quillbot_chunks';
 
@@ -12,6 +12,14 @@ export class VectorStore {
     this.dbPath = path.join(cwd, '.quillbot', 'index');
     this.db = null;
     this.table = null;
+    this.vectorDim = config.ollama?.embeddingDimensions || 768;
+  }
+
+  updateConfig(config = {}) {
+    this.config = config;
+    if (config.ollama?.embeddingDimensions) {
+      this.vectorDim = config.ollama.embeddingDimensions;
+    }
   }
 
   _isCorruptError(err) {
@@ -22,7 +30,9 @@ export class VectorStore {
       msg.includes('invalid format') ||
       msg.includes('corrupted') ||
       msg.includes('manifest.rs') ||
-      msg.includes('lanceerror(io)')
+      msg.includes('lanceerror(io)') ||
+      (msg.includes('dimension') && (msg.includes('mismatch') || msg.includes('expected'))) ||
+      (msg.includes('schema') && msg.includes('mismatch'))
     );
   }
 
@@ -71,9 +81,11 @@ export class VectorStore {
 
       // 5. Clear state hashes so all novel workspace files will be re-indexed cleanly
       try {
-        const state = await loadState(this.cwd);
-        state.fileHashes = {};
-        await saveState(state, this.cwd);
+        await withStateLock(this.cwd, async () => {
+          const state = await loadState(this.cwd);
+          state.fileHashes = {};
+          await saveState(state, this.cwd);
+        });
       } catch {}
 
       // 6. Connect to fresh database
@@ -127,12 +139,16 @@ export class VectorStore {
     }
   }
 
-  async _ensureTable(initialRows = []) {
+  async _ensureTable(initialRows = [], { rebuildFts = true } = {}) {
+    if (this.table) return this.table;
+    if (!this.db) {
+      await this.init();
+    }
     if (this.table) return this.table;
 
     if (!initialRows || initialRows.length === 0) {
       // Create empty/dummy schema row to initialize table
-      const dummyDim = this.config.ollama?.embeddingDimensions || 768;
+      const dummyDim = this.vectorDim || this.config.ollama?.embeddingDimensions || 768;
       const dummyRow = {
         id: '__schema_init__',
         source_path: '__init__',
@@ -147,10 +163,14 @@ export class VectorStore {
       this.table = await this.db.createTable(TABLE_NAME, [dummyRow], { mode: 'overwrite' });
       await this.table.delete("id = '__schema_init__'");
     } else {
+      const detectedDim = initialRows[0]?.vector?.length;
+      if (detectedDim) this.vectorDim = detectedDim;
       this.table = await this.db.createTable(TABLE_NAME, initialRows, { mode: 'overwrite' });
     }
 
-    await this.rebuildFtsIndex();
+    if (rebuildFts) {
+      await this.rebuildFtsIndex();
+    }
     return this.table;
   }
 
@@ -168,13 +188,17 @@ export class VectorStore {
       if (this._isCorruptError(err)) {
         await this.repairCorruptedIndex();
       }
-      // If index already exists or FTS not available, log warning
-      // but do not crash
+      // If index already exists or FTS not available, do not crash
     }
   }
 
-  async addChunks(chunksWithVectors = []) {
+  async addChunks(chunksWithVectors = [], { rebuildFts = true } = {}) {
     if (!chunksWithVectors || chunksWithVectors.length === 0) return;
+
+    const incomingDim = chunksWithVectors[0]?.vector?.length;
+    if (incomingDim) {
+      this.vectorDim = incomingDim;
+    }
 
     const rows = chunksWithVectors.map((c) => ({
       id: c.id,
@@ -190,15 +214,17 @@ export class VectorStore {
 
     try {
       if (!this.table) {
-        await this._ensureTable(rows);
+        await this._ensureTable(rows, { rebuildFts });
       } else {
         await this.table.add(rows);
-        await this.rebuildFtsIndex();
+        if (rebuildFts) {
+          await this.rebuildFtsIndex();
+        }
       }
     } catch (err) {
       if (this._isCorruptError(err)) {
         await this.repairCorruptedIndex();
-        await this._ensureTable(rows);
+        await this._ensureTable(rows, { rebuildFts });
       } else {
         throw err;
       }
@@ -209,14 +235,25 @@ export class VectorStore {
     if (!this.table) return;
     const normalized = relativePath.replace(/\\/g, '/');
     try {
-      // Escape single quotes for SQL filter
       const escaped = normalized.replace(/'/g, "''");
       await this.table.delete(`source_path = '${escaped}'`);
     } catch (err) {
       if (this._isCorruptError(err)) {
         await this.repairCorruptedIndex();
       }
-      // Table may be empty
+    }
+  }
+
+  async deleteBySourcePrefix(prefixPath) {
+    if (!this.table || !prefixPath) return;
+    const normalized = prefixPath.replace(/\\/g, '/').replace(/\/+$/, '') + '/';
+    try {
+      const escaped = normalized.replace(/'/g, "''");
+      await this.table.delete(`source_path LIKE '${escaped}%'`);
+    } catch (err) {
+      if (this._isCorruptError(err)) {
+        await this.repairCorruptedIndex();
+      }
     }
   }
 

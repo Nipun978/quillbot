@@ -115,7 +115,8 @@ export class OllamaEmbedder {
         body: JSON.stringify({
           model: this.model,
           input: batch
-        })
+        }),
+        signal: AbortSignal.timeout(30000)
       });
 
       if (!response.ok) {

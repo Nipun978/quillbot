@@ -77,6 +77,18 @@ export async function main() {
         embedder,
         config
       });
+    } else {
+      const syncSpinner = createSpinner('Syncing novel workspace with LanceDB...').start();
+      try {
+        const syncRes = await syncAllFiles({ cwd, vectorStore, embedder, config });
+        if (syncRes.hasChanges) {
+          syncSpinner.succeed(`Synced files. Indexed ${syncRes.indexedCount} chunks.`);
+        } else {
+          syncSpinner.succeed('Workspace up to date.');
+        }
+      } catch (err) {
+        syncSpinner.fail(`Sync error: ${err.message}`);
+      }
     }
   } else {
     // Initial sync
@@ -96,14 +108,17 @@ export async function main() {
     }
   }
 
-  // 7. Background file watcher for story-bible
+  // 7. Background file watcher for story-bible & workspace
   const watcher = startFileWatcher({
     cwd,
     vectorStore,
     embedder,
     config,
     onSync: (res) => {
-      console.log(chalk.dim(`\n[Background Sync] Re-indexed ${res.indexedCount} modified chunks.`));
+      // Avoid overwriting live raw-mode @inquirer prompts with asynchronous stdout lines
+      if (res?.hasChanges && !process.stdin.isRaw) {
+        console.log(chalk.dim(`\n[Background Sync] Re-indexed ${res.indexedCount} modified chunks.`));
+      }
     }
   });
 

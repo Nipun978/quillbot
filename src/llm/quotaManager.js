@@ -38,7 +38,7 @@ export function getHeaderValue(headers, key) {
   return undefined;
 }
 
-export async function probeApiKey({ apiKey, model = 'openai/gpt-oss-20b', clientFactory = null }) {
+export async function probeApiKey({ apiKey, model = 'openai/gpt-oss-20b', baseUrl = undefined, clientFactory = null }) {
   if (!apiKey || !apiKey.trim()) {
     return { valid: false, error: 'API key is empty' };
   }
@@ -49,7 +49,10 @@ export async function probeApiKey({ apiKey, model = 'openai/gpt-oss-20b', client
       client = clientFactory({ apiKey: apiKey.trim() });
     } else {
       const { Groq } = await import('groq-sdk');
-      client = new Groq({ apiKey: apiKey.trim() });
+      client = new Groq({
+        apiKey: apiKey.trim(),
+        ...(baseUrl ? { baseURL: baseUrl } : {})
+      });
     }
 
     const reqPromise = client.chat.completions.create({
@@ -137,9 +140,7 @@ export class QuotaManager {
 
   updateConfig(config) {
     this.config = config;
-    if (config.apiTier) {
-      this.tier = config.apiTier;
-    }
+    this.tier = config.apiTier || 'free';
   }
 
   isPaidTier() {
@@ -207,9 +208,11 @@ export class QuotaManager {
       this.modelStats.set(model, {
         limitTpm: tierQuota.tpm,
         remainingTpm: tierQuota.tpm,
+        lastRequestTokens: 0,
         resetTokens: '',
         limitRpd: tierQuota.rpd,
         remainingRpd: tierQuota.rpd,
+        hasHeaderRpd: false,
         resetRequests: '',
         limitRpm: tierQuota.rpm,
         limitTpd: tierQuota.tpd,
@@ -234,7 +237,10 @@ export class QuotaManager {
       if (remTokens !== undefined) stats.remainingTpm = parseInt(remTokens, 10);
       if (resetTokens !== undefined) stats.resetTokens = resetTokens;
       if (limitRequests !== undefined) stats.limitRpd = parseInt(limitRequests, 10);
-      if (remRequests !== undefined) stats.remainingRpd = parseInt(remRequests, 10);
+      if (remRequests !== undefined) {
+        stats.remainingRpd = parseInt(remRequests, 10);
+        stats.hasHeaderRpd = true;
+      }
       if (resetRequests !== undefined) stats.resetRequests = resetRequests;
     }
 
@@ -245,6 +251,7 @@ export class QuotaManager {
 
     // Record daily tokens in stateManager
     const tokens = usage?.total_tokens ?? ((usage?.prompt_tokens || 0) + (usage?.completion_tokens || 0));
+    stats.lastRequestTokens = Number(tokens) || 0;
     try {
       await recordDailyTokens(model, tokens, cwd);
     } catch {
@@ -265,7 +272,8 @@ export class QuotaManager {
     const stats = this._getModelStats(model);
     const now = Date.now();
     stats.requestTimestamps = stats.requestTimestamps.filter((t) => now - t < 60000);
-    return { ...stats, rollingRpm: stats.requestTimestamps.length };
+    const usedTpm = Math.max(0, stats.limitTpm - stats.remainingTpm);
+    return { ...stats, usedTpm, rollingRpm: stats.requestTimestamps.length };
   }
 
   async getDashboardData(cwd = this.cwd) {
@@ -293,7 +301,7 @@ export class QuotaManager {
       const remainingTpd = stats.limitTpd === Infinity ? Infinity : Math.max(0, stats.limitTpd - usedTpd);
 
       const usedRpd = daily.requests || 0;
-      const remainingRpd = stats.remainingRpd !== undefined
+      const remainingRpd = stats.hasHeaderRpd && stats.remainingRpd !== undefined
         ? stats.remainingRpd
         : (stats.limitRpd === Infinity ? Infinity : Math.max(0, stats.limitRpd - usedRpd));
 

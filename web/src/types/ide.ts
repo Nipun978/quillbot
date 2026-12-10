@@ -211,8 +211,8 @@ export interface OpenTab {
   };
   viewMode: EditorViewMode;
   externalConflict?: { diskContent: string; mtimeMs?: number } | null;
-  // Special ephemeral workflow tabs (Clarifications or Inline Review Edit)
-  specialKind?: 'review-edit' | 'clarifications';
+  // Special ephemeral workflow tabs (Clarifications, Direct Document Edit, or Inline Review Edit)
+  specialKind?: 'review-edit' | 'clarifications' | 'document-edit';
   specialRequestId?: string;
   specialTitle?: string;
   specialHelpText?: string;
@@ -320,5 +320,12 @@ export interface ChatTimelineEntry {
   };
   streamLabel?: string;
   isStreaming?: boolean;
+  tpmInfo?: {
+    model: string;
+    usedTpm: number;
+    limitTpm: number;
+    remainingTpm: number;
+    tokensUsed?: number;
+  };
   timestamp: string;
 }

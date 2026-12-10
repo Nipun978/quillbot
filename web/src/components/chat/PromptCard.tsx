@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Check, FileUp, Plus, SkipForward, Trash2, X } from 'lucide-react';
 import type { PromptRequestData } from '../../types/ide';
 
@@ -12,8 +12,16 @@ export function PromptCard({ prompt, onRespond }: PromptCardProps) {
   const [stagedRefs, setStagedRefs] = useState<Array<{ name: string; content: string }>>([]);
   const [pasteName, setPasteName] = useState('');
   const [pasteContent, setPasteContent] = useState('');
+  const submittedRef = useRef(false);
+
+  const submitOnce = (payload: Record<string, unknown>) => {
+    if (submittedRef.current) return;
+    submittedRef.current = true;
+    onRespond(prompt.requestId, payload);
+  };
 
   useEffect(() => {
+    submittedRef.current = false;
     setTextVal(prompt.defaultValue || '');
   }, [prompt.requestId, prompt.defaultValue]);
 
@@ -22,7 +30,7 @@ export function PromptCard({ prompt, onRespond }: PromptCardProps) {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
-        onRespond(prompt.requestId, { value: textVal });
+        submitOnce({ value: textVal });
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -218,7 +226,8 @@ export function PromptCard({ prompt, onRespond }: PromptCardProps) {
             if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
               e.preventDefault();
               e.stopPropagation();
-              onRespond(prompt.requestId, { value: textVal });
+              e.nativeEvent?.stopPropagation?.();
+              submitOnce({ value: textVal });
             }
           }}
           placeholder={prompt.placeholder || 'Type response (Ctrl+Enter to submit)…'}
@@ -239,7 +248,8 @@ export function PromptCard({ prompt, onRespond }: PromptCardProps) {
             if (e.key === 'Enter') {
               e.preventDefault();
               e.stopPropagation();
-              onRespond(prompt.requestId, { value: textVal });
+              e.nativeEvent?.stopPropagation?.();
+              submitOnce({ value: textVal });
             }
           }}
           placeholder={prompt.placeholder || 'Type response and press Enter or Ctrl+Enter…'}
@@ -255,7 +265,7 @@ export function PromptCard({ prompt, onRespond }: PromptCardProps) {
         {prompt.allowBack !== false && (
           <button
             type="button"
-            onClick={() => onRespond(prompt.requestId, { back: true })}
+            onClick={() => submitOnce({ back: true })}
             className="flex items-center gap-1 px-2 py-1 rounded border hover:bg-[var(--bg-hover)]"
             style={{ borderColor: 'var(--border)', color: 'var(--text-secondary)' }}
           >
@@ -265,7 +275,7 @@ export function PromptCard({ prompt, onRespond }: PromptCardProps) {
         )}
         <button
           type="button"
-          onClick={() => onRespond(prompt.requestId, { cancelled: true })}
+          onClick={() => submitOnce({ cancelled: true })}
           className="px-2 py-1 rounded border hover:bg-[var(--bg-hover)]"
           style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
         >
@@ -273,7 +283,7 @@ export function PromptCard({ prompt, onRespond }: PromptCardProps) {
         </button>
         <button
           type="button"
-          onClick={() => onRespond(prompt.requestId, { value: textVal })}
+          onClick={() => submitOnce({ value: textVal })}
           className="flex items-center gap-1.5 px-2.5 py-1 rounded font-medium"
           style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
         >

@@ -73,7 +73,7 @@ export const hotkeySelect = createPrompt((config, done) => {
     if (matchedChoice) {
       if (isCooldownAction(matchedChoice.value) && countRef.current > 0) {
         const actionVerb = matchedChoice.value === 'retry' ? 'retry' : 'accept';
-        setNotice(chalk.yellow(`⏳ 45s Cooldown Active: ${countRef.current}s remaining before you can ${actionVerb}. (Review prose cadence).`));
+        setNotice(chalk.yellow(`⏳ ${Number(cooldownSeconds) || countRef.current}s Cooldown Active: ${countRef.current}s remaining before you can ${actionVerb}. (Review prose cadence).`));
         return;
       }
       done(matchedChoice.value);
@@ -86,7 +86,7 @@ export const hotkeySelect = createPrompt((config, done) => {
       if (selectedChoice) {
         if (isCooldownAction(selectedChoice.value) && countRef.current > 0) {
           const actionVerb = selectedChoice.value === 'retry' ? 'retry' : 'accept';
-          setNotice(chalk.yellow(`⏳ 45s Cooldown Active: ${countRef.current}s remaining before you can ${actionVerb}. (Review prose cadence).`));
+          setNotice(chalk.yellow(`⏳ ${Number(cooldownSeconds) || countRef.current}s Cooldown Active: ${countRef.current}s remaining before you can ${actionVerb}. (Review prose cadence).`));
           return;
         }
         done(selectedChoice.value);
@@ -251,6 +251,8 @@ export async function promptReviewWorkflow({
   let effectiveCooldown;
   if (cooldownSeconds !== undefined) {
     effectiveCooldown = Number(cooldownSeconds) || 0;
+  } else if (effectiveIsPaid) {
+    effectiveCooldown = 0;
   } else if (config?.cooldownSeconds !== undefined) {
     effectiveCooldown = Number(config.cooldownSeconds) || 0;
   } else {

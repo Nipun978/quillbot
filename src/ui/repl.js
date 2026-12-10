@@ -83,6 +83,7 @@ export async function resolveCommandArguments(selected, cwd) {
     let ch = String(state.activeChapter || 1);
     let beat = '';
     let step = 0;
+    let chEdited = false;
 
     while (step >= 0 && step <= 1) {
       if (step === 0) {
@@ -93,12 +94,13 @@ export async function resolveCommandArguments(selected, cwd) {
         const ans = await navInput({
           message: 'Enter chapter number to plan:',
           default: ch,
-          prefill: 'editable'
+          prefill: chEdited ? 'editable' : 'tab'
         });
         if (isEscapeBack(ans)) {
           return '__cancel__';
         }
         ch = (ans || ch).trim();
+        chEdited = true;
         step++;
       } else if (step === 1) {
         if (!process.stdin.isTTY) {
@@ -127,6 +129,7 @@ export async function resolveCommandArguments(selected, cwd) {
     let ch = String(state.activeChapter || 1);
     let beat = '';
     let step = 0;
+    let chEdited = false;
 
     while (step >= 0 && step <= 1) {
       if (step === 0) {
@@ -137,12 +140,13 @@ export async function resolveCommandArguments(selected, cwd) {
         const ans = await navInput({
           message: 'Enter chapter number to write:',
           default: ch,
-          prefill: 'editable'
+          prefill: chEdited ? 'editable' : 'tab'
         });
         if (isEscapeBack(ans)) {
           return '__cancel__';
         }
         ch = (ans || ch).trim();
+        chEdited = true;
         step++;
       } else if (step === 1) {
         if (!process.stdin.isTTY) {
@@ -169,9 +173,10 @@ export async function resolveCommandArguments(selected, cwd) {
   } else if (selected === '/export') {
     let scope = '';
     let format = 'md';
+    let sceneBreaks = false;
     let step = 0;
 
-    while (step >= 0 && step <= 1) {
+    while (step >= 0 && step <= 2) {
       if (step === 0) {
         if (!process.stdin.isTTY) {
           break;
@@ -203,13 +208,32 @@ export async function resolveCommandArguments(selected, cwd) {
           continue;
         }
         format = ans || 'md';
+        step++;
+      } else if (step === 2) {
+        if (!process.stdin.isTTY) {
+          break;
+        }
+        const ans = await navSelect({
+          message: 'Insert * * * scene breaks between beats?',
+          choices: [
+            { name: 'No — continuous prose paragraphs', value: 'no' },
+            { name: 'Yes — insert * * * scene breaks between beats', value: 'yes' }
+          ],
+          default: sceneBreaks ? 'yes' : 'no'
+        });
+        if (isEscapeBack(ans)) {
+          step--;
+          continue;
+        }
+        sceneBreaks = ans === 'yes';
         break;
       }
     }
 
     const scopePart = scope && scope.trim() ? scope.trim() : 'all';
     const formatFlag = format === 'txt' ? ' txt' : '';
-    return `/export ${scopePart}${formatFlag}`;
+    const breaksFlag = sceneBreaks ? ' --scene-breaks' : '';
+    return `/export ${scopePart}${formatFlag}${breaksFlag}`;
   } else if (selected === '/bible') {
     return '/bible';
   }
@@ -410,12 +434,20 @@ export async function startRepl({
 
       // Handle Config
       if (input === '/config') {
+        const maskedConfig = {
+          ...config,
+          groqApiKey: config?.groqApiKey
+            ? `${config.groqApiKey.slice(0, 6)}...${config.groqApiKey.slice(-4)}`
+            : ''
+        };
         console.log(chalk.bold.cyan('\nCurrent Configuration:'));
-        console.log(JSON.stringify(config, null, 2));
+        console.log(JSON.stringify(maskedConfig, null, 2));
         const updated = await runOnboardingWizard(cwd);
         Object.assign(config, updated);
         groqClient.updateConfig(config);
         embedder.updateConfig(config);
+        vectorStore?.updateConfig?.(config);
+        reranker?.updateConfig?.(config);
         continue;
       }
 

@@ -17,14 +17,29 @@ import {
 } from '../config/configManager.js';
 import { setActiveBeat, loadState } from '../config/stateManager.js';
 import { createBackup } from '../config/backupManager.js';
-import { parseBeatsFromPlan, parseChapterPlanHeader } from './writeChapter.js';
+import {
+  padChapter,
+  stripCreativityComments,
+  parseChapterPlanHeader,
+  parseBeatsFromPlan,
+  updateBeatInPlan
+} from '../parsers/planParser.js';
 import { syncAllFiles } from '../rag/fileSync.js';
 import { resolveUiAdapter, isEscapeBack, ESCAPE_BACK } from '../ui/uiAdapter.js';
 import {
   saveCondensedBeatPlan,
+  pruneCondensedBeatsNotIn,
   loadPlanningContinuityContext,
   loadStoryContextForChapter
 } from '../config/condensedManager.js';
+
+export {
+  padChapter,
+  stripCreativityComments,
+  parseChapterPlanHeader,
+  parseBeatsFromPlan,
+  updateBeatInPlan
+};
 
 async function syncPlanIndex({ cwd, planFile, chapterNum, vectorStore, embedder, config }) {
   if (vectorStore && typeof vectorStore.syncFile === 'function') {
@@ -37,16 +52,6 @@ async function syncPlanIndex({ cwd, planFile, chapterNum, vectorStore, embedder,
   if (vectorStore && embedder) {
     await syncAllFiles({ cwd, vectorStore, embedder, config });
   }
-}
-
-export function padChapter(num) {
-  return String(num).padStart(2, '0');
-}
-
-export function stripCreativityComments(text = '') {
-  return String(text || '')
-    .replace(/<!--\s*(?:planning|beat)-creativity:[^>]*-->\s*\n?/gi, '')
-    .trim();
 }
 
 export function upsertChapterCreativityComment(planContent = '', level = 'balanced') {
@@ -366,60 +371,6 @@ export function validatePlanFormat(planText) {
 }
 
 /**
- * Updates or inserts a beat block into plan.md content,
- * maintaining strict numerical order of all beats.
- */
-export function updateBeatInPlan(planContent = '', targetBeatNum, newBeatBlock = '') {
-  if (!planContent || !planContent.trim()) {
-    return `# Chapter Plan\n\n## Beats\n\n${newBeatBlock.trim()}\n`;
-  }
-
-  const beatRegex = /^### Beat (\d+):/gm;
-  const matches = [...planContent.matchAll(beatRegex)];
-
-  if (matches.length === 0) {
-    if (planContent.includes('## Beats')) {
-      return `${planContent.trim()}\n\n${newBeatBlock.trim()}\n`;
-    }
-    return `${planContent.trim()}\n\n## Beats\n\n${newBeatBlock.trim()}\n`;
-  }
-
-  const preamble = planContent.slice(0, matches[0].index).trimEnd();
-  const lastBeatStartIndex = matches[matches.length - 1].index;
-  const afterLastBeat = planContent.slice(lastBeatStartIndex);
-
-  let postscript = '';
-  const postSectionMatch = afterLastBeat.match(/\n(##\s+[^\n]+[\s\S]*)$/);
-  let lastBeatEndIndex = planContent.length;
-  if (postSectionMatch) {
-    postscript = postSectionMatch[1].trim();
-    lastBeatEndIndex = lastBeatStartIndex + postSectionMatch.index;
-  }
-
-  const beats = [];
-  for (let i = 0; i < matches.length; i++) {
-    const num = parseInt(matches[i][1], 10);
-    const startIdx = matches[i].index;
-    const endIdx = i < matches.length - 1 ? matches[i + 1].index : lastBeatEndIndex;
-    const rawBlock = planContent.slice(startIdx, endIdx).trim();
-    beats.push({ num, rawBlock });
-  }
-
-  const existingIdx = beats.findIndex((b) => b.num === targetBeatNum);
-  if (existingIdx !== -1) {
-    beats[existingIdx] = { num: targetBeatNum, rawBlock: newBeatBlock.trim() };
-  } else {
-    beats.push({ num: targetBeatNum, rawBlock: newBeatBlock.trim() });
-    beats.sort((a, b) => a.num - b.num);
-  }
-
-  const beatsText = beats.map((b) => b.rawBlock).join('\n\n');
-  return postscript
-    ? `${preamble}\n\n${beatsText}\n\n${postscript}\n`
-    : `${preamble}\n\n${beatsText}\n`;
-}
-
-/**
  * Workflow to plan or edit a specific beat in a chapter plan.
  */
 export async function runEditSingleBeatPlanWorkflow({
@@ -500,6 +451,10 @@ export async function runEditSingleBeatPlanWorkflow({
           preferredEditor: config.editor,
           targetPath: relPlanPath
         });
+        if (editedRes?.cancelled || editedRes?.submitted === false || isEscapeBack(editedRes?.content)) {
+          activeUi.notify('info', `\nBeat ${targetNum} direct editor cancelled.`);
+          continue;
+        }
         const editedBeatPlan = editedRes.content;
 
         activeUi.printPreview(`--- Beat ${targetNum} Plan Preview ---`, editedBeatPlan);
@@ -1070,6 +1025,10 @@ export async function runPlanChapterWorkflow({
       preferredEditor: config.editor,
       targetPath: relPlanPath
     });
+    if (editedRes?.cancelled || editedRes?.submitted === false || isEscapeBack(editedRes?.content)) {
+      activeUi.notify('warn', `\nChapter ${chapterNum} plan editing cancelled.`);
+      return;
+    }
     const editedPlan = editedRes.content;
 
     activeUi.printPreview(`--- Chapter ${chapterNum} Plan Preview ---`, editedPlan);
@@ -1110,10 +1069,13 @@ export async function runPlanChapterWorkflow({
             config
           });
         }
+        await pruneCondensedBeatsNotIn(chapterNum, parsedBeats.map((b) => b.num), cwd);
         condenseSpinner.succeed(`All ${parsedBeats.length} beats condensed into ${relCondensedPath}`);
       } catch (err) {
         condenseSpinner.fail(`Failed to condense beat plans: ${err.message}`);
       }
+    } else {
+      await pruneCondensedBeatsNotIn(chapterNum, [], cwd);
     }
 
     activeUi.notify('success', `\nChapter ${chapterNum} plan saved to ${relPlanPath}`);
@@ -1324,13 +1286,17 @@ Draft the Chapter Title, Chapter Summary (1-2 paragraphs), and Chapter Instructi
     // 2. Plan Beats sequentially over multiple requests (Beats 1, 2, 3...)
     let currentBeatNum = 1;
     let continuePlanningBeats = true;
+    const savedInputsByBeat = new Map();
 
     while (continuePlanningBeats) {
       activeUi.notify('cyan', `\n  Step 2.${currentBeatNum}: Planning Beat ${currentBeatNum} for Chapter ${chapterNum}`);
+      const prevInputs = savedInputsByBeat.get(currentBeatNum) || {};
 
       const inputRes = await promptBeatInputsWithCreativity({
         beatNum: currentBeatNum,
         isEditingExisting: false,
+        initialEvents: prevInputs.beatEvents || '',
+        initialNotes: prevInputs.beatNotes || '',
         defaultCreativity: selectedPlanningCreativity,
         explicitCreativity,
         config,
@@ -1339,11 +1305,18 @@ Draft the Chapter Title, Chapter Summary (1-2 paragraphs), and Chapter Instructi
 
       if (inputRes.cancelled) {
         if (currentBeatNum > 1) {
-          currentBeatNum--;
-          continue;
+          activeUi.notify('warn', `\nStopped before Beat ${currentBeatNum}. Keeping completed beat(s) 1-${currentBeatNum - 1} in ${relPlanPath}.`);
+          continuePlanningBeats = false;
+          break;
         }
+        activeUi.notify('warn', `\nChapter ${chapterNum} planning cancelled before Beat 1.`);
         return;
       }
+
+      savedInputsByBeat.set(currentBeatNum, {
+        beatEvents: inputRes.beatEvents || '',
+        beatNotes: inputRes.beatNotes || ''
+      });
 
       const beatGuidance = [
         inputRes.beatEvents?.trim() ? `Beat Events & Plot Outline:\n${inputRes.beatEvents.trim()}` : '',
@@ -1788,6 +1761,7 @@ ${stripCreativityComments(finalPlan)}`;
       condenseSpinner.fail(`Failed to sync condensed beats: ${err.message}`);
     }
   }
+  await pruneCondensedBeatsNotIn(chapterNum, finalBeats.map((b) => b.num), cwd);
 
   activeUi.notify('success', `\nSaved plan to ${relPlanPath}`);
   activeUi.notify('cyan', `Active chapter set to ${chapterNum}, beat 1. Ready to write with: /write ${chapterNum}`);

@@ -298,7 +298,7 @@ export function ReviewCard({
         {issues.length > 0 && (
           <button
             type="button"
-            disabled={selectedIssues.length === 0}
+            disabled={cooldownBlocked || selectedIssues.length === 0}
             onClick={() =>
               onRespond(review.requestId, {
                 action: 'fix_critic',

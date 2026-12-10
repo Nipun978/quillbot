@@ -66,7 +66,7 @@ export const QUERY_REWRITE_SYSTEM_PROMPT = `You are a search query optimizer for
 Your task is to take the user's latest query along with recent conversation history and rewrite it into a clear, keyword-rich search query suitable for hybrid vector and BM25 search across the novel's Story Bible, chapter manuscripts, and notes.
 
 Rules:
-- Resolve ambiguous pronouns ("he", "she", "theya", "there", "it") to actual character names, locations, or items mentioned in recent conversation.
+- Resolve ambiguous pronouns ("he", "she", "they", "there", "it") to actual character names, locations, or items mentioned in recent conversation.
 - Retain proper nouns and key thematic terms.
 - Output ONLY the rewritten search query as plain text. Do not add quotes, explanations, or punctuation headers.`;
 
@@ -172,7 +172,7 @@ PERMANENT FIDELITY DIRECTIVE: STRICT FIDELITY MODE (ZERO INVENTED DETAILS)
 - NEVER invent unmentioned characters, backstories, plot events, motivations, twists, or unmentioned physical props.
 - Author intent is absolute. You are strictly forbidden from manufacturing new plot facts or unmentioned lore.
 - NEVER alter the moral alignment or emotional intent of characters (e.g. do not turn innocent or tragic characters into calculating villains).
-- Deliver direct, literal, unembellished execution of the approved blueprint. Keep scene mechanics strictly factual and bare. Natural prose connective tissue (movement between planned positions, shifting posture) is permitted, but manufactured objects or actions are strictly forbidden.
+- Deliver direct execution of the approved blueprint: keep scene plot mechanics strictly factual and bare of invented events, props, or lore, while dramatizing only planned actions, dialogue, and grounded setting into continuous prose. Natural prose connective tissue (movement between planned positions, shifting posture) is permitted, but manufactured objects or actions are strictly forbidden.
 - Obey the instruction precedence: Beat-Specific Instructions & Author's Notes > Chapter-Level Instructions > Global Writing Style.
 </creativity_and_fidelity_directive>`;
 }

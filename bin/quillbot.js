@@ -1,9 +1,39 @@
 #!/usr/bin/env node
 
+import fs from 'node:fs';
 import { main } from '../src/index.js';
 
 const args = process.argv.slice(2);
 const subcommand = args[0];
+
+if (args.includes('--help') || args.includes('-h')) {
+  console.log(`Quillbot — AI Novel-Writing CLI & Local Web IDE
+
+Usage:
+  quillbot                    Launch interactive terminal novel-writing REPL
+  quillbot ui [options]       Launch local Web IDE server
+  quillbot --web [options]    Alias for 'quillbot ui'
+
+Web IDE Options:
+  --port <number>             Port to listen on (default: 4173)
+  --dir <path>                Novel workspace directory (default: current directory)
+  --no-open                   Start server without opening browser automatically
+
+General Options:
+  -h, --help                  Show this help message
+  -v, --version               Print installed Quillbot version`);
+  process.exit(0);
+}
+
+if (args.includes('--version') || args.includes('-v')) {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+    console.log(pkg.version || '1.0.0');
+  } catch {
+    console.log('1.0.0');
+  }
+  process.exit(0);
+}
 
 if (subcommand === 'ui' || args.includes('--web')) {
   let port = 4173;

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
+  Activity,
   Archive,
   AtSign,
   Check,
@@ -31,6 +32,8 @@ import type {
 } from '../../types/ide';
 import { PromptCard } from './PromptCard';
 import { ReviewCard } from './ReviewCard';
+
+const IMMEDIATE_SLASH_COMMANDS = new Set(['/sync', '/status', '/help', '/new', '/archive', '/load', '/config']);
 
 const SLASH_COMMANDS = [
   { cmd: '/write', desc: 'Write or edit chapter beats sequentially or targeted' },
@@ -122,9 +125,32 @@ export function ChatSidebar({
   const [includeSelection, setIncludeSelection] = useState(true);
   const [mentionedFiles, setMentionedFiles] = useState<string[]>([]);
   const [showSessionMenu, setShowSessionMenu] = useState(false);
+  const [showRateLimits, setShowRateLimits] = useState(false);
   const [slashIdx, setSlashIdx] = useState(0);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [mentionIdx, setMentionIdx] = useState(0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const sessionMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!showSessionMenu) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (sessionMenuRef.current && !sessionMenuRef.current.contains(e.target as Node)) {
+        setShowSessionMenu(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowSessionMenu(false);
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [showSessionMenu]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -154,6 +180,7 @@ export function ChatSidebar({
   const handleInputChange = (val: string) => {
     setInputText(val);
     setSlashIdx(0);
+    setMentionIdx(0);
     const atMatch = val.match(/(?:^|\s)@([^\s]*)$/);
     if (atMatch) {
       setMentionQuery(atMatch[1]);
@@ -163,6 +190,12 @@ export function ChatSidebar({
   };
 
   const applySlashCommand = (cmd: string) => {
+    if (IMMEDIATE_SLASH_COMMANDS.has(cmd) && !isRunning) {
+      setInputText('');
+      setMentionQuery(null);
+      onSendMessage(cmd, null);
+      return;
+    }
     setInputText(`${cmd} `);
   };
 
@@ -214,7 +247,7 @@ export function ChatSidebar({
             Quillbot Agent
           </span>
 
-          <div className="relative">
+          <div ref={sessionMenuRef} className="relative">
             <button
               type="button"
               onClick={() => setShowSessionMenu((v) => !v)}
@@ -337,7 +370,7 @@ export function ChatSidebar({
                 )}
                 <div
                   className="max-w-[90%] rounded-lg px-3 py-2 text-xs whitespace-pre-wrap"
-                  style={{ background: 'var(--accent)', color: '#fff' }}
+                  style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
                 >
                   {item.content}
                 </div>
@@ -398,6 +431,25 @@ export function ChatSidebar({
                       {src}
                     </button>
                   ))}
+                </div>
+              )}
+
+              {!item.isStreaming && item.tpmInfo && (
+                <div
+                  className="pt-1.5 border-t flex items-center justify-between gap-2 text-[10px] tabular-nums"
+                  style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+                >
+                  <span>
+                    TPM used:{' '}
+                    <strong style={{ color: 'var(--text-secondary)' }}>
+                      {item.tpmInfo.usedTpm.toLocaleString()}
+                    </strong>{' '}
+                    / {item.tpmInfo.limitTpm.toLocaleString()}
+                    {item.tpmInfo.tokensUsed ? ` (+${item.tpmInfo.tokensUsed.toLocaleString()} tokens)` : ''}
+                  </span>
+                  <span className="truncate max-w-[120px]" title={item.tpmInfo.model}>
+                    {item.tpmInfo.model.split('/').pop()}
+                  </span>
                 </div>
               )}
             </div>
@@ -519,12 +571,15 @@ export function ChatSidebar({
             className="absolute left-2.5 right-2.5 bottom-full mb-1 rounded-lg border shadow-2xl max-h-48 overflow-y-auto z-40 p-1"
             style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
           >
-            {mentionMatches.map((filePath) => (
+            {mentionMatches.map((filePath, idx) => (
               <button
                 key={filePath}
                 type="button"
                 onClick={() => applyMention(filePath)}
                 className="w-full text-left px-2.5 py-1 rounded text-xs flex items-center gap-2 hover:bg-[var(--bg-hover)]"
+                style={{
+                  background: idx === mentionIdx ? 'var(--accent-soft)' : 'transparent'
+                }}
               >
                 <AtSign className="w-3 h-3 shrink-0" style={{ color: 'var(--accent-hover)' }} />
                 <span className="truncate">{filePath}</span>
@@ -615,6 +670,28 @@ export function ChatSidebar({
                   return;
                 }
               }
+              if (mentionQuery !== null && mentionMatches.length > 0) {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setMentionIdx((i) => (i + 1) % mentionMatches.length);
+                  return;
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setMentionIdx((i) => (i - 1 + mentionMatches.length) % mentionMatches.length);
+                  return;
+                }
+                if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                  e.preventDefault();
+                  applyMention(mentionMatches[mentionIdx % mentionMatches.length]);
+                  return;
+                }
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setMentionQuery(null);
+                  return;
+                }
+              }
               if (e.key === 'Escape' && inputText) {
                 e.preventDefault();
                 setInputText('');
@@ -666,33 +743,88 @@ export function ChatSidebar({
           </div>
         </div>
 
-        {/* Live Quota Telemetry Bar right below chat text box */}
+        {/* Rate Limits Label with Hover Popover */}
         {quota?.models && quota.models.length > 0 && (
-          <div
-            className="rounded-md border px-2.5 py-1.5 space-y-1 text-[10px]"
-            style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)' }}
-          >
-            {quota.models.map((m) => (
-              <div key={m.model} className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
-                <span className="font-semibold truncate max-w-[135px]" style={{ color: 'var(--cyan)' }} title={m.model}>
-                  {m.model.split('/').pop()}
-                </span>
-                <div className="flex flex-wrap items-center gap-2 tabular-nums" style={{ color: 'var(--text-secondary)' }}>
-                  <span title="Tokens Per Minute (remaining / limit)">
-                    TPM {m.remainingTpm?.toLocaleString?.()}/{m.limitTpm?.toLocaleString?.()}
-                  </span>
-                  <span title="Requests Per Minute (used / limit)">
-                    RPM {m.usedRpm}/{m.limitRpm}
-                  </span>
-                  <span title="Requests Per Day (remaining / limit)">
-                    RPD {m.limitRpd == null ? `${m.usedRpd}/∞` : `${m.remainingRpd}/${m.limitRpd}`}
-                  </span>
-                  <span title="Tokens Per Day (used / limit)">
-                    TPD {m.limitTpd == null ? `${m.usedTpd?.toLocaleString?.()}/∞` : `${m.usedTpd?.toLocaleString?.()}/${m.limitTpd?.toLocaleString?.()}`}
-                  </span>
+          <div className="flex items-center justify-between pt-0.5 relative">
+            <div
+              className="relative inline-flex"
+              onMouseEnter={() => setShowRateLimits(true)}
+              onMouseLeave={() => setShowRateLimits(false)}
+            >
+              <button
+                type="button"
+                onClick={() => setShowRateLimits((v) => !v)}
+                className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[10px] font-medium transition-colors hover:bg-[var(--bg-hover)]"
+                style={{
+                  background: 'var(--bg-elevated)',
+                  borderColor: showRateLimits ? 'var(--accent)' : 'var(--border)',
+                  color: 'var(--text-secondary)'
+                }}
+                title="Hover to inspect remaining RPD, TPD, TPM, and RPM"
+              >
+                <Activity className="w-3 h-3" style={{ color: 'var(--cyan)' }} />
+                <span>Rate Limits</span>
+              </button>
+
+              {showRateLimits && (
+                <div
+                  className="absolute left-0 bottom-full mb-1.5 w-80 max-w-[calc(100vw-2rem)] rounded-lg border shadow-2xl p-2.5 z-50 text-[11px] space-y-2"
+                  style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+                >
+                  <div className="flex items-center justify-between pb-1.5 border-b" style={{ borderColor: 'var(--border)' }}>
+                    <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                      Remaining Rate Limits
+                    </span>
+                    <span className="text-[10px] uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                      {quota.isPaid ? 'Paid Tier' : 'Free Tier'}
+                    </span>
+                  </div>
+
+                  {quota.models.map((m) => (
+                    <div
+                      key={m.model}
+                      className="rounded border p-2 space-y-1"
+                      style={{ background: 'var(--bg-panel)', borderColor: 'var(--border)' }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold truncate" style={{ color: 'var(--cyan)' }} title={m.model}>
+                          {m.model.split('/').pop()}
+                        </span>
+                        <span className="text-[10px] shrink-0" style={{ color: 'var(--text-muted)' }}>
+                          {m.label}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[10px] tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+                        <span>
+                          RPD left:{' '}
+                          <strong style={{ color: 'var(--text-primary)' }}>
+                            {m.limitRpd == null ? '∞' : `${m.remainingRpd?.toLocaleString?.()}/${m.limitRpd?.toLocaleString?.()}`}
+                          </strong>
+                        </span>
+                        <span>
+                          TPD left:{' '}
+                          <strong style={{ color: 'var(--text-primary)' }}>
+                            {m.limitTpd == null ? '∞' : `${m.remainingTpd?.toLocaleString?.()}/${m.limitTpd?.toLocaleString?.()}`}
+                          </strong>
+                        </span>
+                        <span>
+                          TPM left:{' '}
+                          <strong style={{ color: 'var(--text-primary)' }}>
+                            {m.remainingTpm?.toLocaleString?.()}/{m.limitTpm?.toLocaleString?.()}
+                          </strong>
+                        </span>
+                        <span>
+                          RPM left:{' '}
+                          <strong style={{ color: 'var(--text-primary)' }}>
+                            {m.remainingRpm}/{m.limitRpm}
+                          </strong>
+                        </span>
+                      </div>
+                    </div>
+                  ))}
                 </div>
-              </div>
-            ))}
+              )}
+            </div>
           </div>
         )}
       </div>

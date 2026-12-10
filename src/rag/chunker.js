@@ -200,7 +200,7 @@ export function chunkDocument({
               });
 
               // Calculate overlap from tail sentences to preserve sentence integrity
-              const sentences = paragraphChunk.split(/(?<=[.!?])\s+/);
+              const sentences = paragraphChunk.split(/(?<=[.!?]["”'’)]?)\s+/);
               let overlapText = '';
               for (let i = sentences.length - 1; i >= 0; i--) {
                 const candOverlap = sentences.slice(i).join(' ');
@@ -216,7 +216,7 @@ export function chunkDocument({
 
           // If single paragraph (or paragraph with overlap) exceeds chunkSizeTokens, split by sentences
           if (estimateTokenCount(paragraphChunk) > chunkSizeTokens) {
-            const sentences = paragraphChunk.split(/(?<=[.!?])\s+/);
+            const sentences = paragraphChunk.split(/(?<=[.!?]["”'’)]?)\s+/);
             let sentenceChunk = '';
 
             for (const sentence of sentences) {

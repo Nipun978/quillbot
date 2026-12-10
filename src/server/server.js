@@ -36,6 +36,24 @@ function asyncRoute(fn) {
   return (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 }
 
+function extractHostname(hostOrOrigin = '') {
+  const raw = String(hostOrOrigin || '').trim();
+  if (!raw) return '';
+  try {
+    if (raw.includes('://')) {
+      return new URL(raw).hostname.toLowerCase();
+    }
+    return new URL(`http://${raw}`).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function isLoopbackAddress(hostOrOrigin = '') {
+  const host = extractHostname(hostOrOrigin);
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+}
+
 const __serverDir = path.dirname(fileURLToPath(import.meta.url));
 
 /**
@@ -57,9 +75,22 @@ export function createIdeServer({
   let ollamaStatus = initialOllamaStatus;
   let activeWorkflow = null;
   let isSyncing = false;
+  let cachedTrackedFilesCount = null;
+  let cachedHasStoryBible = null;
 
   const app = express();
   app.use(express.json({ limit: '10mb' }));
+  app.use('/api', (req, res, next) => {
+    if (req.headers.host && !isLoopbackAddress(req.headers.host)) {
+      res.status(403).json({ error: 'Forbidden non-local host header.' });
+      return;
+    }
+    if (req.headers.origin && !isLoopbackAddress(req.headers.origin)) {
+      res.status(403).json({ error: 'Forbidden cross-origin request.' });
+      return;
+    }
+    next();
+  });
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws' });
@@ -76,9 +107,18 @@ export function createIdeServer({
     }
   }
 
-  async function buildStatusPayload() {
+  async function buildStatusPayload({ includeFilesCount = true } = {}) {
     const state = await loadState(cwd);
-    const tracked = await getTrackedFiles(cwd, activeConfig);
+    let trackedCount = cachedTrackedFilesCount ?? 0;
+    let hasStoryBible = cachedHasStoryBible ?? false;
+    if (includeFilesCount || cachedTrackedFilesCount === null) {
+      const tracked = await getTrackedFiles(cwd, activeConfig);
+      trackedCount = tracked.length;
+      hasStoryBible = tracked.some((f) => f.startsWith('story-bible/'));
+      cachedTrackedFilesCount = trackedCount;
+      cachedHasStoryBible = hasStoryBible;
+    }
+
     let lanceDbChunks = 0;
     try {
       if (vectorStore?.table) {
@@ -94,11 +134,10 @@ export function createIdeServer({
     } catch {}
 
     const initialized = await hasConfig(cwd);
-    const bibleFiles = tracked.filter((f) => f.startsWith('story-bible/'));
 
     return {
       initialized,
-      hasStoryBible: bibleFiles.length > 0,
+      hasStoryBible,
       cwd,
       projectTitle: activeConfig?.projectTitle || 'Untitled Novel',
       writingStyle: activeConfig?.writingStyle || '',
@@ -108,7 +147,7 @@ export function createIdeServer({
       activeChapter: state.activeChapter || 1,
       activeBeat: state.activeBeat || 1,
       activeSessionId: conversationMgr?.current?.id || 'none',
-      trackedFilesCount: tracked.length,
+      trackedFilesCount: trackedCount,
       lanceDbChunks,
       isSyncing,
       models: activeConfig?.models || {},
@@ -164,13 +203,14 @@ export function createIdeServer({
     res.json(await buildBootstrapPayload());
   }));
 
-  app.get('/api/status', asyncRoute(async (_req, res) => {
-    if (embedder?.checkConnection) {
+  app.get('/api/status', asyncRoute(async (req, res) => {
+    const quick = req.query.quick === '1' || req.query.quick === 'true';
+    if (!quick && embedder?.checkConnection) {
       try {
         ollamaStatus = await embedder.checkConnection({ autoStart: false });
       } catch {}
     }
-    res.json(await buildStatusPayload());
+    res.json(await buildStatusPayload({ includeFilesCount: !quick }));
   }));
 
   app.get('/api/config/api-key', (_req, res) => {
@@ -186,22 +226,36 @@ export function createIdeServer({
   }));
 
   app.post('/api/onboarding/save', asyncRoute(async (req, res) => {
-    const saved = await validateAndSaveConfigUpdate(cwd, req.body || {});
+    let saved = await validateAndSaveConfigUpdate(cwd, req.body || {});
     activeConfig = saved.config;
     groqClient?.updateConfig?.(activeConfig);
     embedder?.updateConfig?.(activeConfig);
+    vectorStore?.updateConfig?.(activeConfig);
+    reranker?.updateConfig?.(activeConfig);
+
+    if (embedder?.checkConnection) {
+      try {
+        ollamaStatus = await embedder.checkConnection({ autoStart: true });
+        if (
+          ollamaStatus?.ok &&
+          ollamaStatus?.dimensions > 0 &&
+          ollamaStatus.dimensions !== activeConfig?.ollama?.embeddingDimensions
+        ) {
+          saved = await validateAndSaveConfigUpdate(cwd, {
+            ollama: { ...activeConfig.ollama, embeddingDimensions: ollamaStatus.dimensions }
+          });
+          activeConfig = saved.config;
+          embedder?.updateConfig?.(activeConfig);
+          vectorStore?.updateConfig?.(activeConfig);
+        }
+      } catch {}
+    }
 
     if (vectorStore && !vectorStore.db && typeof vectorStore.init === 'function') {
       try { await vectorStore.init(); } catch {}
     }
     if (conversationMgr && !conversationMgr.current && typeof conversationMgr.init === 'function') {
       try { await conversationMgr.init(); } catch {}
-    }
-
-    if (embedder?.checkConnection) {
-      try {
-        ollamaStatus = await embedder.checkConnection({ autoStart: true });
-      } catch {}
     }
 
     const bootstrap = await buildBootstrapPayload();
@@ -560,8 +614,28 @@ export function createIdeServer({
     await runPromise;
   }
 
-  wss.on('connection', (ws) => {
+  wss.on('connection', (ws, req) => {
+    if (req?.headers?.origin && !isLoopbackAddress(req.headers.origin)) {
+      ws.close(1008, 'Forbidden cross-origin WebSocket connection.');
+      return;
+    }
     clients.add(ws);
+
+    if (activeWorkflow) {
+      try {
+        ws.send(JSON.stringify({
+          event: 'workflow:sync',
+          data: {
+            sessionId: activeWorkflow.sessionId,
+            command: activeWorkflow.command
+          }
+        }));
+        const pendingReqs = activeWorkflow.adapter?.getPendingSnapshot?.() || [];
+        for (const reqItem of pendingReqs) {
+          ws.send(JSON.stringify({ event: reqItem.eventType, data: reqItem.payload }));
+        }
+      } catch {}
+    }
 
     ws.on('message', (rawMsg) => {
       let msg;

@@ -102,7 +102,7 @@ export const navInputPrompt = createPrompt((config, done) => {
       }
     } else if (isBackspaceKey(key) && !value) {
       setDefaultValue(undefined);
-    } else if (isTabKey(key) && !value) {
+    } else if (isTabKey(key) && !value && defaultValue) {
       setDefaultValue(undefined);
       rl.clearLine(0);
       rl.write(defaultValue);

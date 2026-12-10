@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Activity, Database, RefreshCw, Wifi, WifiOff } from 'lucide-react';
 import type { BootstrapState } from '../../types/ide';
 
@@ -16,6 +16,7 @@ function formatLimit(n: number | null | undefined): string {
 
 export function StatusBar({ status, wsConnected, onSync, onRefreshStatus }: StatusBarProps) {
   const [showQuota, setShowQuota] = useState(false);
+  const lastHoverRefreshRef = useRef(0);
 
   const isPaid = Boolean(
     status?.quota?.isPaid ||
@@ -24,7 +25,11 @@ export function StatusBar({ status, wsConnected, onSync, onRefreshStatus }: Stat
   );
 
   const handleOpenHover = () => {
-    if (!showQuota) onRefreshStatus();
+    const now = Date.now();
+    if (!showQuota && now - lastHoverRefreshRef.current > 5000) {
+      lastHoverRefreshRef.current = now;
+      onRefreshStatus();
+    }
     setShowQuota(true);
   };
 

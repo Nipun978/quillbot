@@ -114,7 +114,12 @@ async function scanDirectoryTree(dirFullPath, cwd, config, state, { includeHidde
     const relPath = normalizeRelPath(path.relative(cwd, fullPath));
 
     if (relPath === '.quillbot/index' || relPath.startsWith('.quillbot/.corrupted_index')) continue;
-    if (!includeHidden && (relPath === '.quillbot/config.json' || relPath === '.quillbot/state.json')) continue;
+    if (!includeHidden && (
+      relPath === '.quillbot/config.json' ||
+      relPath === '.quillbot/state.json' ||
+      relPath === '.quillbot/backups' ||
+      relPath === 'logs'
+    )) continue;
 
     if (entry.isDirectory()) {
       const children = await scanDirectoryTree(fullPath, cwd, config, state, { includeHidden });
@@ -416,6 +421,11 @@ export async function deleteWorkspaceEntry(cwd, relPath, vectorStore = null) {
       }
     }
     await fs.rm(fullPath, { recursive: true, force: true });
+    if (vectorStore && typeof vectorStore.deleteBySourcePrefix === 'function') {
+      await vectorStore.deleteBySourcePrefix(normalized);
+    } else if (vectorStore && typeof vectorStore.deleteBySourcePath === 'function') {
+      await vectorStore.deleteBySourcePath(normalized);
+    }
   }
 
   return {

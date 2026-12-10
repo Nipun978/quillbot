@@ -687,6 +687,7 @@ export async function validateAndSaveConfigUpdate(cwd = process.cwd(), updates =
     throw new Error('Groq API Key is required.');
   }
 
+  const prevTier = existing.apiTier || 'free';
   let probeResult = null;
   let apiTier = updates.apiTier || existing.apiTier || 'free';
   let rateLimits = existing.rateLimits || defaults.rateLimits;
@@ -699,15 +700,20 @@ export async function validateAndSaveConfigUpdate(cwd = process.cwd(), updates =
 
   const keyChanged = typeof updates.groqApiKey === 'string' && updates.groqApiKey.trim() && updates.groqApiKey.trim() !== existing.groqApiKey;
   if (!updates.skipProbe && (keyChanged || updates.reprobe)) {
-    probeResult = await probeApiKey({ apiKey: candidateKey, model: smallModel });
+    probeResult = await probeApiKey({
+      apiKey: candidateKey,
+      model: smallModel,
+      baseUrl: updates.groqBaseUrl || existing.groqBaseUrl || existing.baseUrl
+    });
     if (!probeResult.valid) {
       throw new Error(probeResult.error || `Groq API Key rejected (HTTP ${probeResult.status || 401}).`);
     }
     apiTier = probeResult.tier === 'developer' ? 'paid' : 'free';
     rateLimits = probeResult.limits || rateLimits;
-    if (updates.cooldownSeconds === undefined) {
-      cooldownSeconds = apiTier === 'paid' ? 0 : 45;
-    }
+  }
+
+  if (prevTier !== apiTier && (updates.cooldownSeconds === undefined || Number(updates.cooldownSeconds) === Number(existing.cooldownSeconds))) {
+    cooldownSeconds = (apiTier === 'paid' || apiTier === 'developer') ? 0 : 45;
   }
 
   const isPaid = apiTier === 'paid' || apiTier === 'developer';

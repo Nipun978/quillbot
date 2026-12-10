@@ -79,7 +79,10 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
 
   const fetchBootstrap = useCallback(() => apiJson<BootstrapState>('/api/bootstrap'), []);
   const fetchTree = useCallback(() => apiJson<WorkspaceTree>('/api/tree'), []);
-  const fetchStatus = useCallback(() => apiJson<BootstrapState>('/api/status'), []);
+  const fetchStatus = useCallback(
+    (quick = false) => apiJson<BootstrapState>(quick ? '/api/status?quick=1' : '/api/status'),
+    []
+  );
   const fetchApiKey = useCallback(() => apiJson<{ groqApiKey: string }>('/api/config/api-key'), []);
 
   const readFile = useCallback(

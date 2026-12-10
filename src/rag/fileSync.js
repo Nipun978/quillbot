@@ -3,7 +3,28 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import chokidar from 'chokidar';
 import { chunkDocument } from './chunker.js';
-import { loadState, saveState } from '../config/stateManager.js';
+import { loadState, saveState, withStateLock } from '../config/stateManager.js';
+
+const syncLocks = new Map();
+
+async function withSyncLock(cwd, fn) {
+  const key = path.resolve(cwd);
+  const prev = syncLocks.get(key) || Promise.resolve();
+  let release;
+  const next = new Promise((resolve) => {
+    release = resolve;
+  });
+  syncLocks.set(key, next);
+  try {
+    await prev;
+    return await fn();
+  } finally {
+    release();
+    if (syncLocks.get(key) === next) {
+      syncLocks.delete(key);
+    }
+  }
+}
 
 export async function computeFileHash(filePath) {
   try {
@@ -164,7 +185,7 @@ export async function getTrackedFiles(cwd = process.cwd(), config = {}) {
   return tracked;
 }
 
-export async function syncAllFiles({
+async function runSyncAllFilesInternal({
   cwd = process.cwd(),
   vectorStore,
   embedder,
@@ -172,15 +193,19 @@ export async function syncAllFiles({
   force = false,
   _repairAttempts = 0
 }) {
+  const resolvedConfig = typeof config === 'function' ? config() : config;
   try {
-    const state = await loadState(cwd);
-    let currentHashes = force ? {} : (state.fileHashes || {});
-    const isPaid = config?.apiTier === 'paid' || config?.apiTier === 'developer';
-    const isExplicitFreeTier = config?.apiTier === 'free' || (Boolean(config?.apiTier) && !isPaid);
+    if (vectorStore && !vectorStore.db && typeof vectorStore.init === 'function') {
+      await vectorStore.init();
+    }
+    const initialState = await loadState(cwd);
+    const currentHashes = force ? {} : { ...(initialState.fileHashes || {}) };
+    const isPaid = resolvedConfig?.apiTier === 'paid' || resolvedConfig?.apiTier === 'developer';
+    const isExplicitFreeTier = resolvedConfig?.apiTier === 'free' || (Boolean(resolvedConfig?.apiTier) && !isPaid);
 
     // Get all unscoped files on disk to detect omitted files for free tier reporting
     const allDiskFiles = await getTrackedFiles(cwd, { apiTier: 'paid' });
-    const diskFiles = await getTrackedFiles(cwd, config);
+    const diskFiles = await getTrackedFiles(cwd, resolvedConfig);
     const diskFileSet = new Set(diskFiles);
 
     // Detect omitted files
@@ -191,6 +216,8 @@ export async function syncAllFiles({
     let hasChanges = force;
     let indexedCount = 0;
     let deletedCount = 0;
+    const removedPaths = new Set();
+    const updatedHashes = new Map();
 
     // 1. Detect deleted files (if not forcing a clean rebuild)
     if (!force) {
@@ -200,6 +227,7 @@ export async function syncAllFiles({
             await vectorStore.deleteBySourcePath(recordedPath);
           }
           delete currentHashes[recordedPath];
+          removedPaths.add(recordedPath);
           hasChanges = true;
           deletedCount++;
         }
@@ -218,7 +246,6 @@ export async function syncAllFiles({
       if (!hash) continue;
 
       if (force || currentHashes[relPath] !== hash) {
-        // Re-index this file
         if (vectorStore && typeof vectorStore.deleteBySourcePath === 'function') {
           await vectorStore.deleteBySourcePath(relPath);
         }
@@ -227,12 +254,11 @@ export async function syncAllFiles({
         const chunks = chunkDocument({
           relativePath: relPath,
           content,
-          chunkSizeTokens: config.rag?.chunkSizeTokens || 400,
-          chunkOverlapTokens: config.rag?.chunkOverlapTokens || 60
+          chunkSizeTokens: resolvedConfig.rag?.chunkSizeTokens || 400,
+          chunkOverlapTokens: resolvedConfig.rag?.chunkOverlapTokens || 60
         });
 
         if (chunks.length > 0) {
-          // Embed semantic content (section title + raw body) without noisy [File: ... | Type: ... | Tier: ...] header tags
           const textsToEmbed = chunks.map((c) => {
             const body = c.raw_text || c.text;
             return c.section_title ? `${c.section_title}\n${body}` : body;
@@ -243,18 +269,25 @@ export async function syncAllFiles({
             c.vector = embeddings[idx];
           });
 
-          await vectorStore.addChunks(chunks);
+          await vectorStore.addChunks(chunks, { rebuildFts: false });
           indexedCount += chunks.length;
         }
 
         currentHashes[relPath] = hash;
+        updatedHashes.set(relPath, hash);
         hasChanges = true;
       }
     }
 
     if (hasChanges) {
-      state.fileHashes = currentHashes;
-      await saveState(state, cwd);
+      await withStateLock(cwd, async () => {
+        const latestState = await loadState(cwd);
+        const mergedHashes = force ? {} : { ...(latestState.fileHashes || {}) };
+        for (const p of removedPaths) delete mergedHashes[p];
+        for (const [p, h] of updatedHashes.entries()) mergedHashes[p] = h;
+        latestState.fileHashes = mergedHashes;
+        await saveState(latestState, cwd);
+      });
       if (vectorStore && typeof vectorStore.rebuildFtsIndex === 'function') {
         await vectorStore.rebuildFtsIndex();
       }
@@ -274,19 +307,24 @@ export async function syncAllFiles({
       typeof vectorStore._isCorruptError === 'function' &&
       vectorStore._isCorruptError(err)
     ) {
-      console.warn('[fileSync] LanceDB corruption detected during file sync. Auto-recovering index and re-syncing...');
+      console.warn('[fileSync] LanceDB corruption or schema mismatch detected during file sync. Auto-recovering index and re-syncing...');
       await vectorStore.repairCorruptedIndex();
-      return await syncAllFiles({
+      return await runSyncAllFilesInternal({
         cwd,
         vectorStore,
         embedder,
-        config,
+        config: resolvedConfig,
         force: true,
         _repairAttempts: _repairAttempts + 1
       });
     }
     throw err;
   }
+}
+
+export async function syncAllFiles(options = {}) {
+  const cwd = options.cwd || process.cwd();
+  return withSyncLock(cwd, () => runSyncAllFilesInternal(options));
 }
 
 export function startFileWatcher({
@@ -312,7 +350,8 @@ export function startFileWatcher({
     if (debounceTimeout) clearTimeout(debounceTimeout);
     debounceTimeout = setTimeout(async () => {
       try {
-        const res = await syncAllFiles({ cwd, vectorStore, embedder, config });
+        const activeCfg = typeof config === 'function' ? config() : config;
+        const res = await syncAllFiles({ cwd, vectorStore, embedder, config: activeCfg });
         if (res.hasChanges) {
           onSync(res);
         }

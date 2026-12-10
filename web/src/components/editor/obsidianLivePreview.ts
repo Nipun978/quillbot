@@ -65,7 +65,7 @@ class TaskCheckboxWidget extends WidgetType {
     return input;
   }
   ignoreEvent() {
-    return false;
+    return true;
   }
 }
 
@@ -144,6 +144,8 @@ function decorateInlineMarkdown(
   while ((lm = linkRe.exec(text)) !== null) {
     const start = lineFrom + lm.index;
     const end = start + lm[0].length;
+    if (overlapsOccupied(start, end)) continue;
+    occupied.push([start, end]);
     const labelStart = start + 1;
     const labelEnd = labelStart + lm[1].length;
     out.push(Decoration.mark({ class: 'cm-live-link' }).range(labelStart, labelEnd));

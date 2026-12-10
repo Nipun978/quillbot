@@ -164,7 +164,7 @@ test('5. REPL slash menu & command arguments: Esc cancels and steps back between
     try {
       const res = await resolveCommandArguments('/plan', process.cwd());
       clearInterval(flowTimer);
-      assert.equal(res, '/plan 13 2');
+      assert.equal(res, '/plan 3 2');
     } finally {
       clearInterval(flowTimer);
     }

@@ -43,9 +43,9 @@ export function SettingsModal({
   const [writingStyle, setWritingStyle] = useState(cfg.writingStyle || '');
   const [smallModel, setSmallModel] = useState(cfg.models?.small || 'openai/gpt-oss-20b');
   const [largeModel, setLargeModel] = useState(cfg.models?.large || 'openai/gpt-oss-120b');
-  const [ollamaUrl, setOllamaUrl] = useState(cfg.ollama?.baseUrl || 'http://localhost:11434');
+  const [ollamaUrl, setOllamaUrl] = useState(cfg.ollama?.baseUrl || 'http://127.0.0.1:11434');
   const [embeddingModel, setEmbeddingModel] = useState(
-    cfg.ollama?.embeddingModel || 'qwen3-embedding:0.6b'
+    cfg.ollama?.embeddingModel || 'embeddinggemma'
   );
   const [planningCreativity, setPlanningCreativity] = useState(
     cfg.generation?.planningCreativity || cfg.defaultPlanningCreativity || 'balanced'
@@ -62,6 +62,14 @@ export function SettingsModal({
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
   const isPaid = detectedTier === 'paid' || detectedTier === 'developer';
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   useEffect(() => {
     let active = true;
@@ -89,6 +97,7 @@ export function SettingsModal({
         const tier = res.tier === 'developer' ? 'paid' : res.tier || 'free';
         setDetectedTier(tier);
         if (tier !== 'paid' && reasoningEffort === 'high') setReasoningEffort('medium');
+        setCooldownSeconds(tier === 'paid' ? 0 : 45);
         setProbeMsg({ ok: true, text: `Valid key (${tier.toUpperCase()} tier)` });
       } else {
         setProbeMsg({ ok: false, text: res.error || 'Invalid key' });
@@ -103,15 +112,16 @@ export function SettingsModal({
       projectTitle: projectTitle.trim() || 'Untitled Novel',
       writingStyle: writingStyle.trim(),
       reEnhanceStyle,
+      apiTier: detectedTier,
       cooldownSeconds: Math.max(0, Number(cooldownSeconds) || 0),
       models: {
         small: smallModel.trim() || 'openai/gpt-oss-20b',
         large: largeModel.trim() || 'openai/gpt-oss-120b'
       },
       ollama: {
-        baseUrl: ollamaUrl.trim() || 'http://localhost:11434',
-        embeddingModel: embeddingModel.trim() || 'qwen3-embedding:0.6b',
-        embeddingDimensions: cfg.ollama?.embeddingDimensions || 1024
+        baseUrl: ollamaUrl.trim() || 'http://127.0.0.1:11434',
+        embeddingModel: embeddingModel.trim() || 'embeddinggemma',
+        embeddingDimensions: cfg.ollama?.embeddingDimensions || 768
       },
       generation: {
         planningCreativity,

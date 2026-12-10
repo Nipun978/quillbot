@@ -126,6 +126,13 @@ export default function App() {
     } catch {}
   }, [client]);
 
+  const refreshStatusOnly = useCallback(async () => {
+    try {
+      const nextStatus = await client.fetchStatus(true);
+      setBootstrap((prev) => (prev ? { ...prev, ...nextStatus } : prev));
+    } catch {}
+  }, [client]);
+
   const syncOpenTabsWithDisk = useCallback(
     async (changedPaths: string[] = []) => {
       const openRegularTabs = tabsRef.current.filter((t) => !t.specialKind);
@@ -178,7 +185,7 @@ export default function App() {
   wsHandlerRef.current = (msg: ServerWsMessage) => {
     const { event, data = {} } = msg;
 
-    if (event === 'workflow:started') {
+    if (event === 'workflow:started' || event === 'workflow:sync') {
       setIsRunning(true);
       setRunningCommand(data.command || 'workflow');
       setPendingPrompt(null);
@@ -187,6 +194,7 @@ export default function App() {
       setCooldown(null);
       setWaitingDocTitle(null);
       pendingCitationsRef.current = null;
+      lastAssistantEntryIdRef.current = null;
       return;
     }
 
@@ -199,6 +207,8 @@ export default function App() {
       setEditedDraftOverride(undefined);
       setCooldown(null);
       setWaitingDocTitle(null);
+      pendingCitationsRef.current = null;
+      lastAssistantEntryIdRef.current = null;
       if (data.status) {
         setBootstrap((prev) => (prev ? { ...prev, ...data.status, conversation: data.conversation || prev.conversation } : prev));
       }
@@ -318,16 +328,17 @@ export default function App() {
     if (event === 'document:editRequest') {
       const req = data as DocumentEditRequestData;
       const tabId = `special:${req.requestId}`;
+      const isClarifications = req.kind === 'clarifications';
       setWaitingDocTitle(req.title);
       const docTab: OpenTab = {
         id: tabId,
         path: req.targetPath || req.title,
-        name: req.kind === 'clarifications' ? 'Clarifications' : req.title,
+        name: isClarifications ? 'Clarifications' : req.title,
         content: req.content || '',
         savedContent: req.content || '',
         wordCount: countWords(req.content),
         viewMode: 'source',
-        specialKind: 'clarifications',
+        specialKind: isClarifications ? 'clarifications' : 'document-edit',
         specialRequestId: req.requestId,
         specialTitle: req.title,
         specialHelpText: req.helpText
@@ -350,7 +361,11 @@ export default function App() {
     if (event === 'meta:event') {
       const { type, payload = {} } = data;
       if (type === 'citations') {
-        const citedFiles: string[] = Array.isArray(payload.citedFiles) ? payload.citedFiles : [];
+        const citedFiles: string[] = Array.isArray(payload.sources)
+          ? payload.sources
+          : Array.isArray(payload.citedFiles)
+            ? payload.citedFiles
+            : [];
         const improvisedQuery: string | undefined = payload.improvisedQuery;
         const lastId = lastAssistantEntryIdRef.current;
         if (lastId) {
@@ -398,7 +413,9 @@ export default function App() {
       const changedPaths: string[] = Array.isArray(data.paths) ? data.paths : [];
       syncRefreshTimerRef.current = setTimeout(() => {
         refreshTreeAndStatus();
-        syncOpenTabsWithDisk(changedPaths);
+        if (changedPaths.length > 0 || data.source === 'sync') {
+          syncOpenTabsWithDisk(changedPaths);
+        }
       }, 150);
       return;
     }
@@ -444,6 +461,8 @@ export default function App() {
       setEditedDraftOverride(undefined);
       setCooldown(null);
       setWaitingDocTitle(null);
+      pendingCitationsRef.current = null;
+      lastAssistantEntryIdRef.current = null;
       setTabs((prev) => prev.filter((t) => !t.specialKind));
       setBootstrap((prev) =>
         prev
@@ -484,6 +503,38 @@ export default function App() {
           );
           return { ...prev, quota: { ...prev.quota, models } };
         });
+      }
+
+      const targetEntryId = lastAssistantEntryIdRef.current;
+      if (targetEntryId) {
+        const modelName: string | undefined = data.model;
+        const snap = data.snapshot;
+        const quotaModels = data.quota?.models as Array<{
+          model: string;
+          limitTpm: number;
+          usedTpm: number;
+          remainingTpm: number;
+        }> | undefined;
+        const matched = modelName && quotaModels ? quotaModels.find((m) => m.model === modelName) : undefined;
+        const limitTpm = snap?.limitTpm ?? matched?.limitTpm;
+        const remainingTpm = snap?.remainingTpm ?? matched?.remainingTpm;
+        const usedTpm =
+          snap?.usedTpm ??
+          matched?.usedTpm ??
+          (limitTpm !== undefined && remainingTpm !== undefined ? Math.max(0, limitTpm - remainingTpm) : undefined);
+
+        if (limitTpm !== undefined && usedTpm !== undefined) {
+          const tpmInfo = {
+            model: modelName || matched?.model || 'groq',
+            usedTpm,
+            limitTpm,
+            remainingTpm: remainingTpm ?? Math.max(0, limitTpm - usedTpm),
+            tokensUsed: typeof snap?.lastRequestTokens === 'number' ? snap.lastRequestTokens : undefined
+          };
+          setTimeline((prev) =>
+            prev.map((item) => (item.id === targetEntryId ? { ...item, tpmInfo } : item))
+          );
+        }
       }
       return;
     }
@@ -714,7 +765,7 @@ export default function App() {
   };
 
   const handleSubmitSpecialTab = (tab: OpenTab, submitted: boolean) => {
-    if (tab.specialKind === 'clarifications' && tab.specialRequestId) {
+    if ((tab.specialKind === 'clarifications' || tab.specialKind === 'document-edit') && tab.specialRequestId) {
       client.sendWs('prompt:respond', {
         requestId: tab.specialRequestId,
         payload: { submitted, content: tab.content }
@@ -818,7 +869,11 @@ export default function App() {
   const handleCreateChapter = async (chapterNum: number) => {
     const res = await client.createChapter(chapterNum);
     await refreshTreeAndStatus();
-    await openFile(res.path);
+    appendTimeline({
+      kind: 'log',
+      level: 'info',
+      content: `Created Chapter ${res.chapterNum} folder (\`${res.path}\`). Run \`/plan ${res.chapterNum}\` to draft beat plans.`
+    });
   };
 
   const handleRenameEntry = async (oldPath: string, newPath: string) => {
@@ -1010,7 +1065,7 @@ export default function App() {
         status={bootstrap}
         wsConnected={client.wsConnected}
         onSync={() => client.triggerSync()}
-        onRefreshStatus={refreshTreeAndStatus}
+        onRefreshStatus={refreshStatusOnly}
       />
 
       {showOnboarding && bootstrap && (

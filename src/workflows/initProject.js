@@ -14,8 +14,9 @@ import { createSpinner, printMarkdown } from '../ui/renderer.js';
 import { openInEditor, hotkeySelect } from '../ui/reviewPrompt.js';
 import { syncAllFiles } from '../rag/fileSync.js';
 import { saveConfig, updateInstructionsFile, enhanceWritingStyleWithAi, getExecutionProfile } from '../config/configManager.js';
+import { createBackup } from '../config/backupManager.js';
 import { ensureCondensedDirectories } from '../config/condensedManager.js';
-import { ensureStdinRaw } from '../ui/ttyManager.js';
+import { ensureStdinRaw, suspendStdinProtection } from '../ui/ttyManager.js';
 import { resolveUiAdapter, isEscapeBack } from '../ui/uiAdapter.js';
 
 async function generateCondensedSummary(text, label, groqClient, temperature = 0.2) {
@@ -147,13 +148,19 @@ export async function promptAndIngestReferenceMaterials({
       if (process.stdin.isTTY) {
         console.log(chalk.cyan('Type or paste your reference text. Type END on a new line and press Enter when finished:'));
         const lines = [];
+        const resumeProtection = suspendStdinProtection();
         const rl = (await import('node:readline')).createInterface({
           input: process.stdin,
           output: process.stdout
         });
-        for await (const line of rl) {
-          if (line.trim() === 'END') break;
-          lines.push(line);
+        try {
+          for await (const line of rl) {
+            if (line.trim() === 'END') break;
+            lines.push(line);
+          }
+        } finally {
+          rl.close();
+          resumeProtection();
         }
         refContent = lines.join('\n').trim();
       } else {
@@ -293,6 +300,7 @@ async function generateAndReviewBibleDoc({
     if (review.action === 'accept') {
       content = review.content.trim();
       accepted = true;
+      await createBackup(targetPath, cwd);
       await fs.writeFile(targetPath, content, 'utf8');
       activeUi.notify('success', `✓ Saved story-bible/${fileName}`);
       activeUi.emitMeta('files_changed', { paths: [`story-bible/${fileName}`] });

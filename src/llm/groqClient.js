@@ -156,7 +156,25 @@ export class GroqClient {
           attempt++;
           const backoffMs = Math.min(this.retryBaseDelayMs * Math.pow(2, attempt - 1), 8000);
           if (backoffMs > 0) {
-            await new Promise((resolve) => setTimeout(resolve, backoffMs));
+            await new Promise((resolve, reject) => {
+              if (signal?.aborted) {
+                const abortErr = new Error('Request aborted');
+                abortErr.name = 'AbortError';
+                reject(abortErr);
+                return;
+              }
+              const timer = setTimeout(() => {
+                signal?.removeEventListener?.('abort', onAbort);
+                resolve();
+              }, backoffMs);
+              const onAbort = () => {
+                clearTimeout(timer);
+                const abortErr = new Error('Request aborted');
+                abortErr.name = 'AbortError';
+                reject(abortErr);
+              };
+              signal?.addEventListener?.('abort', onAbort, { once: true });
+            });
           }
           continue;
         }
@@ -172,6 +190,7 @@ export class GroqClient {
     temperature = 0.7,
     maxTokens = 4096,
     reasoningEffort = undefined,
+    signal = null,
     sessionId = 'current',
     workflow = 'chatCompletion'
   }) {
@@ -179,6 +198,7 @@ export class GroqClient {
     let effectiveMaxTokens = maxTokens;
     let effectiveEffort = this._resolveReasoningEffort(resolvedModel, reasoningEffort, workflow);
     let boostedAfterLength = false;
+    const effectiveSignal = signal || this.activeSignal;
 
     try {
       return await this._executeWithRetry(async () => {
@@ -191,7 +211,8 @@ export class GroqClient {
             ...(effectiveEffort ? { reasoning_effort: effectiveEffort } : {})
           };
 
-          const createPromise = this.client.chat.completions.create(payload);
+          const reqOpts = effectiveSignal ? { signal: effectiveSignal } : undefined;
+          const createPromise = this.client.chat.completions.create(payload, reqOpts);
 
           let response;
           let headers;
@@ -244,7 +265,7 @@ export class GroqClient {
           });
           return result;
         }
-      }, { model: resolvedModel, workflow });
+      }, { model: resolvedModel, workflow, signal: effectiveSignal });
     } catch (err) {
       await logLlmPayload({
         cwd: this.cwd,
@@ -266,6 +287,7 @@ export class GroqClient {
     temperature = 0.2,
     maxTokens = 4096,
     reasoningEffort = undefined,
+    signal = null,
     sessionId = 'current',
     workflow = 'jsonCompletion'
   }) {
@@ -273,10 +295,12 @@ export class GroqClient {
     let effectiveMaxTokens = maxTokens;
     let effectiveEffort = this._resolveReasoningEffort(resolvedModel, reasoningEffort, workflow);
     let boostedAfterLength = false;
+    const effectiveSignal = signal || this.activeSignal;
 
     try {
       return await this._executeWithRetry(async () => {
         while (true) {
+          const reqOpts = effectiveSignal ? { signal: effectiveSignal } : undefined;
           const createPromise = this.client.chat.completions.create({
             model: resolvedModel,
             messages,
@@ -284,7 +308,7 @@ export class GroqClient {
             max_tokens: effectiveMaxTokens,
             response_format: { type: 'json_object' },
             ...(effectiveEffort ? { reasoning_effort: effectiveEffort } : {})
-          });
+          }, reqOpts);
 
           let response;
           let headers;
@@ -353,7 +377,7 @@ export class GroqClient {
           });
           return parsed;
         }
-      }, { model: resolvedModel, workflow });
+      }, { model: resolvedModel, workflow, signal: effectiveSignal });
     } catch (err) {
       await logLlmPayload({
         cwd: this.cwd,
@@ -375,70 +399,150 @@ export class GroqClient {
     temperature = 0.7,
     maxTokens = 4096,
     reasoningEffort = undefined,
+    signal = null,
     onChunk = () => {},
     sessionId = 'current',
     workflow = 'streamChatCompletion'
   }) {
     const resolvedModel = this.resolveModel(model);
-    const effectiveEffort = this._resolveReasoningEffort(resolvedModel, reasoningEffort, workflow);
+    let effectiveMaxTokens = maxTokens;
+    let effectiveEffort = this._resolveReasoningEffort(resolvedModel, reasoningEffort, workflow);
+    let boostedAfterLength = false;
+    const effectiveSignal = signal || this.activeSignal;
+
     try {
       return await this._executeWithRetry(async () => {
-        const createPromise = this.client.chat.completions.create({
-          model: resolvedModel,
-          messages,
-          temperature,
-          max_tokens: maxTokens,
-          stream: true,
-          ...(effectiveEffort ? { reasoning_effort: effectiveEffort } : {})
-        });
+        while (true) {
+          const reqOpts = effectiveSignal ? { signal: effectiveSignal } : undefined;
+          const createPromise = this.client.chat.completions.create({
+            model: resolvedModel,
+            messages,
+            temperature,
+            max_tokens: effectiveMaxTokens,
+            stream: true,
+            ...(effectiveEffort ? { reasoning_effort: effectiveEffort } : {})
+          }, reqOpts);
 
-        let stream;
-        let headers;
-        if (typeof createPromise.withResponse === 'function') {
-          const withRes = await createPromise.withResponse();
-          stream = withRes.data;
-          headers = withRes.response?.headers;
-        } else {
-          stream = await createPromise;
-          headers = stream?.headers || stream?.response?.headers;
-        }
-
-        let fullText = '';
-        let lastUsage = null;
-        for await (const chunk of stream) {
-          const delta = chunk.choices?.[0]?.delta?.content || '';
-          if (delta) {
-            fullText += delta;
-            onChunk(delta);
+          let stream;
+          let headers;
+          if (typeof createPromise.withResponse === 'function') {
+            const withRes = await createPromise.withResponse();
+            stream = withRes.data;
+            headers = withRes.response?.headers;
+          } else {
+            stream = await createPromise;
+            headers = stream?.headers || stream?.response?.headers;
           }
-          if (chunk.usage || chunk.x_groq?.usage) {
-            lastUsage = chunk.usage || chunk.x_groq?.usage;
+
+          let fullText = '';
+          let lastUsage = null;
+          let lastFinishReason = null;
+          let emittedAny = false;
+          let thinkBuffer = '';
+          let thinkState = 'checking'; // 'checking' | 'inside' | 'done'
+
+          for await (const chunk of stream) {
+            if (effectiveSignal?.aborted) {
+              const abortErr = new Error('Request aborted');
+              abortErr.name = 'AbortError';
+              throw abortErr;
+            }
+            const choice = chunk.choices?.[0];
+            if (choice?.finish_reason) {
+              lastFinishReason = choice.finish_reason;
+            }
+            const delta = choice?.delta?.content || '';
+            if (delta) {
+              if (thinkState === 'done') {
+                fullText += delta;
+                emittedAny = true;
+                onChunk(delta);
+              } else {
+                thinkBuffer += delta;
+                if (thinkState === 'checking') {
+                  const trimmedLeft = thinkBuffer.trimStart();
+                  if (trimmedLeft.startsWith('<think>')) {
+                    thinkState = 'inside';
+                  } else if (trimmedLeft.length >= 7 || (trimmedLeft.length > 0 && !'<think>'.startsWith(trimmedLeft))) {
+                    thinkState = 'done';
+                    fullText += thinkBuffer;
+                    emittedAny = true;
+                    onChunk(thinkBuffer);
+                    thinkBuffer = '';
+                  }
+                }
+                if (thinkState === 'inside') {
+                  const endIdx = thinkBuffer.indexOf('</think>');
+                  if (endIdx !== -1) {
+                    const after = thinkBuffer.slice(endIdx + 8).replace(/^\s+/, '');
+                    thinkState = 'done';
+                    thinkBuffer = '';
+                    if (after) {
+                      fullText += after;
+                      emittedAny = true;
+                      onChunk(after);
+                    }
+                  }
+                }
+              }
+            }
+            if (chunk.usage || chunk.x_groq?.usage) {
+              lastUsage = chunk.usage || chunk.x_groq?.usage;
+            }
           }
-        }
 
-        const usage = lastUsage || {
-          total_tokens: Math.ceil(fullText.length / 4) + messages.reduce((acc, m) => acc + Math.ceil((m.content?.length || 0) / 4), 0)
-        };
-
-        if (this.quotaManager) {
-          await this.quotaManager.recordHeaders(resolvedModel, headers, usage, this.cwd);
-          if (typeof this.onQuotaUpdate === 'function') {
-            this.onQuotaUpdate(resolvedModel, this.quotaManager.getModelSnapshot(resolvedModel));
+          if (thinkBuffer) {
+            if (thinkState === 'inside') {
+              // Unclosed <think> tag: avoid emitting raw reasoning unless nothing else exists
+              if (!fullText.trim()) {
+                const fallback = thinkBuffer.replace(/<\/?think>/g, '').trim();
+                if (fallback) {
+                  fullText += fallback;
+                  emittedAny = true;
+                  onChunk(fallback);
+                }
+              }
+            } else {
+              fullText += thinkBuffer;
+              emittedAny = true;
+              onChunk(thinkBuffer);
+            }
           }
-        }
 
-        await logLlmPayload({
-          cwd: this.cwd,
-          sessionId,
-          workflow,
-          model: resolvedModel,
-          temperature,
-          maxTokens,
-          messages,
-          response: fullText
-        });
-        return fullText;
-      }, { model: resolvedModel, workflow });
+          // Recover transparently if reasoning model exhausted stream budget before producing content
+          if (!fullText.trim() && !emittedAny && lastFinishReason === 'length' && !boostedAfterLength) {
+            boostedAfterLength = true;
+            effectiveMaxTokens = Math.max(effectiveMaxTokens * 2, 2048);
+            if (isReasoningModel(resolvedModel)) {
+              effectiveEffort = 'low';
+            }
+            continue;
+          }
+
+          const usage = lastUsage || {
+            total_tokens: Math.ceil(fullText.length / 4) + messages.reduce((acc, m) => acc + Math.ceil((m.content?.length || 0) / 4), 0)
+          };
+
+          if (this.quotaManager) {
+            await this.quotaManager.recordHeaders(resolvedModel, headers, usage, this.cwd);
+            if (typeof this.onQuotaUpdate === 'function') {
+              this.onQuotaUpdate(resolvedModel, this.quotaManager.getModelSnapshot(resolvedModel));
+            }
+          }
+
+          await logLlmPayload({
+            cwd: this.cwd,
+            sessionId,
+            workflow,
+            model: resolvedModel,
+            temperature,
+            maxTokens: effectiveMaxTokens,
+            messages,
+            response: fullText
+          });
+          return fullText;
+        }
+      }, { model: resolvedModel, workflow, signal: effectiveSignal });
     } catch (err) {
       await logLlmPayload({
         cwd: this.cwd,
@@ -446,7 +550,7 @@ export class GroqClient {
         workflow,
         model: resolvedModel,
         temperature,
-        maxTokens,
+        maxTokens: effectiveMaxTokens,
         messages,
         error: err
       });
@@ -455,6 +559,9 @@ export class GroqClient {
   }
 
   _handleGroqError(err, model) {
+    if (err?.name === 'AbortError') {
+      throw err;
+    }
     const message = err?.message || String(err);
     if (message.includes('401') || message.includes('invalid_api_key')) {
       throw new Error(`Groq Authentication Failed: Invalid API key. Please run /config or check .quillbot/config.json.`);
