@@ -24,6 +24,7 @@ import {
 import { formatCriticFixFeedback } from '../ui/reviewPrompt.js';
 import { syncAllFiles } from '../rag/fileSync.js';
 import { resolveUiAdapter, isEscapeBack } from '../ui/uiAdapter.js';
+import { enforceWorkflowCooldown } from '../llm/quotaManager.js';
 import {
   loadStoryContextForChapter,
   loadCondensedBeats,
@@ -35,6 +36,10 @@ import {
   condenseChapterProse,
   updateStorySoFar
 } from '../config/condensedManager.js';
+import {
+  learnFromAuthorChange,
+  retrieveAuthorTasteContext
+} from '../config/tasteManager.js';
 
 export {
   padChapter,
@@ -226,7 +231,7 @@ Return your evaluation strictly as the JSON schema requested in your instruction
         { role: 'user', content: userPrompt }
       ],
       temperature: 0.1,
-      maxTokens: 2048,
+      maxTokens: 4096,
       reasoningEffort: 'low',
       sessionId,
       workflow: 'CONTINUITY_CRITIC'
@@ -364,7 +369,8 @@ async function finalizeAcceptedBeat({
   reranker = null,
   conversationMgr = null,
   config,
-  ui = null
+  ui = null,
+  autonomousAutoCommit = false
 }) {
   const activeUi = resolveUiAdapter(ui);
   const relChapterPath = `project/chapter-${padded}/chapter.md`;
@@ -416,7 +422,7 @@ async function finalizeAcceptedBeat({
       await generateChapterSummary({ chapterNum, chapterFile, summaryFile, groqClient, cwd, vectorStore, embedder, config, ui: activeUi });
     }
 
-    return { done: true };
+    return { done: true, completed: true };
   }
 
   // Standard sequential flow
@@ -458,12 +464,12 @@ async function finalizeAcceptedBeat({
 
     if (isEscapeBack(postBeatAction) || postBeatAction === 'pause') {
       activeUi.notify('warn', `\nPaused after Beat ${beat.num}. Next beat is Beat ${nextActiveBeatNum}. Resume anytime with /write ${chapterNum}`);
-      return { done: true };
+      return { done: true, completed: false, paused: true };
     }
     if (postBeatAction === 'end_chapter') {
       activeUi.notify('success', `\nEnding Chapter ${chapterNum} after Beat ${beat.num}...`);
       await generateChapterSummary({ chapterNum, chapterFile, summaryFile, groqClient, cwd, vectorStore, embedder, config, ui: activeUi });
-      return { done: true };
+      return { done: true, completed: true };
     }
     if (postBeatAction === 'plan_next') {
       activeUi.notify('cyan', `\nTransitioning to plan Beat ${maxPlannedBeatNum + 1} for Chapter ${chapterNum}...`);
@@ -479,7 +485,7 @@ async function finalizeAcceptedBeat({
         config,
         ui: activeUi
       });
-      return { done: true };
+      return { done: true, completed: false, paused: true };
     }
   }
 
@@ -495,7 +501,9 @@ export async function runWriteChapterWorkflow({
   reranker,
   conversationMgr,
   config,
-  ui = null
+  ui = null,
+  autonomousAutoCommit = false,
+  onProgress = null
 }) {
   const activeUi = resolveUiAdapter(ui);
   // Parse chapter, optional target beat number, and optional user edit instruction:
@@ -784,6 +792,23 @@ export async function runWriteChapterWorkflow({
         continue;
       }
 
+      const tasteRes = await learnFromAuthorChange({
+        cwd,
+        groqClient,
+        vectorStore,
+        embedder,
+        config,
+        sourcePath: relChapterPath,
+        changeKind: 'beat_prose_editor',
+        scope: 'writing',
+        beforeContent: existingBeatProse,
+        afterContent: review.content.trim(),
+        contextLabel: `Chapter ${chapterNum} Beat ${beat.num} Prose`
+      });
+      if (tasteRes.learned) {
+        activeUi.emitMeta('files_changed', { paths: [tasteRes.path] });
+      }
+
       const res = await finalizeAcceptedBeat({
         chapterNum,
         padded,
@@ -801,7 +826,8 @@ export async function runWriteChapterWorkflow({
         reranker,
         conversationMgr,
         config,
-        ui: activeUi
+        ui: activeUi,
+        autonomousAutoCommit
       });
 
       if (res.done) {
@@ -910,9 +936,20 @@ export async function runWriteChapterWorkflow({
 
     const activeLastSnippet = lastProseSnippet || tailSnippet;
 
-    const activeStyle = config.enhancedWritingStyle
-      ? config.enhancedWritingStyle.trim()
-      : (config.writingStyle || '');
+    const activeStyle = (config.enhancedWritingStyle && config.writingStyle && config.enhancedWritingStyle.trim() !== config.writingStyle.trim())
+      ? `Author's Original Writing Style (Higher Precedence):\n${config.writingStyle.trim()}\n\nAI-Enhanced Style Guide:\n${config.enhancedWritingStyle.trim()}`
+      : (config.writingStyle || config.enhancedWritingStyle || '').trim();
+
+    const tasteCtx = await retrieveAuthorTasteContext({
+      queryText: bibleQueryTerms || `Chapter ${chapterNum} Beat ${beat.num} ${beat.title || ''}`,
+      cwd,
+      vectorStore,
+      embedder,
+      reranker,
+      config,
+      topK: 3,
+      scope: 'writing'
+    });
 
     const profile = getExecutionProfile(isRevision ? 'EDIT_BEAT' : 'WRITE_BEAT', config);
     const creativityDirective = buildCreativityDirective('off');
@@ -933,9 +970,10 @@ You write ONE BEAT at a time with uncompromising psychological depth, sensory im
 
 <instruction_precedence>
 Hierarchy of Authority:
-1. Beat-Specific Instructions (Highest Precedence — exact tone, pacing, and scene blocking directives for this active beat)
-2. Chapter-Level Instructions (Middle Precedence — chapter-wide tension and pacing rules)
-3. Global Writing Style (Global Baseline Style)
+1. Author's Original Writing Notes & Beat-Specific Instructions (Highest Precedence — exact tone, pacing, and scene blocking directives for this active beat)
+2. Learned Author Writing Taste & Last 3 Exact Author Changes (<learned_author_taste> — follow the author's demonstrated voice, dialogue cadence, imagery restraint, and prose rhythm whenever not overridden by Author's Original Notes)
+3. Chapter-Level Instructions (Middle Precedence — chapter-wide tension and pacing rules)
+4. Global Writing Style (Global Baseline Style)
 
 Truth Precedence: Specific Past Chapters & Manuscript Progress override global Story Bible lore when resolving continuity.
 </instruction_precedence>
@@ -993,7 +1031,7 @@ ${beatEditNotes || 'Enhance the sensory immersion, dialogue rhythm, emotional de
 ${sceneProgressionBlock}
 </chapter_scene_progression>
 
-${storyBibleXml ? `${storyBibleXml}\n\n` : ''}### Immediate Narrative Seam:
+${storyBibleXml ? `${storyBibleXml}\n\n` : ''}${tasteCtx.xml ? `${tasteCtx.xml}\n\n` : ''}### Immediate Narrative Seam:
 #### Verbatim Final Words from Preceding Scene:
 ${activeLastSnippet ? `"...${activeLastSnippet}"` : '(Opening of the chapter - establish setting and atmosphere)'}
 ${downstreamContext ? `\n${downstreamContext}` : ''}
@@ -1014,15 +1052,13 @@ ${isRevision ? `Write the revised and improved narrative prose for Beat ${beat.n
 - Convert all planned dialogue and delivery cues into natural literary dialogue, action beats, and physical gestures. Never copy delivery cues literally into dialogue tags (e.g. strictly no "said personifying" or "said matter-of-fact").
 - Output ONLY the continuous narrative prose for Beat ${beat.num}.`}`;
 
-      if (groqClient?.quotaManager) {
-        const cd = config?.cooldownSeconds !== undefined ? config.cooldownSeconds : (activeUi.isInteractive ? 45 : 0);
-        await groqClient.quotaManager.enforceGenerationCooldown({
-          cooldownSeconds: cd,
-          isPaid,
-          onWait: activeUi.createCooldownHandler?.({ isPaid, model: largeModel, reason: 'cooldown' }),
-          signal: activeUi.signal
-        });
-      }
+      await enforceWorkflowCooldown({
+        groqClient,
+        config,
+        activeUi,
+        modelKey: 'large',
+        estimatedTokens: 2000
+      });
 
       const sink = activeUi.createStreamSink({
         mode: 'raw',
@@ -1143,7 +1179,16 @@ ${isRevision ? `Write the revised and improved narrative prose for Beat ${beat.n
         }
       }
 
-      // Review Gate with Critic Issues injected for auto-fix hotkey
+      onProgress?.({
+        phase: 'beat_needs_review',
+        chapterNum,
+        beatNum: beat.num,
+        totalBeats: beats.length,
+        beatTitle: beat.title,
+        issues: criticResult.issues || []
+      });
+
+      // Review Gate with Critic Issues injected for auto-fix hotkey (always review every individual beat)
       const review = await activeUi.reviewDraft({
         draftContent: beatProse,
         previousContent: existingBeatProse,
@@ -1160,6 +1205,31 @@ ${isRevision ? `Write the revised and improved narrative prose for Beat ${beat.n
 
       if (review.action === 'accept') {
         beatAccepted = true;
+        if (review.content.trim() !== beatProse.trim()) {
+          const tasteRes = await learnFromAuthorChange({
+            cwd,
+            groqClient,
+            vectorStore,
+            embedder,
+            config,
+            sourcePath: relChapterPath,
+            changeKind: 'beat_prose_review_edit',
+            scope: 'writing',
+            beforeContent: beatProse,
+            afterContent: review.content.trim(),
+            contextLabel: `Chapter ${chapterNum} Beat ${beat.num} Prose`
+          });
+          if (tasteRes.learned) {
+            activeUi.emitMeta('files_changed', { paths: [tasteRes.path] });
+          }
+        }
+        onProgress?.({
+          phase: 'beat_committed',
+          chapterNum,
+          beatNum: beat.num,
+          totalBeats: beats.length,
+          beatTitle: beat.title
+        });
         const res = await finalizeAcceptedBeat({
           chapterNum,
           padded,
@@ -1177,16 +1247,34 @@ ${isRevision ? `Write the revised and improved narrative prose for Beat ${beat.n
           reranker,
           conversationMgr,
           config,
-          ui: activeUi
+          ui: activeUi,
+          autonomousAutoCommit: false
         });
 
         if (res.done) {
-          return;
+          return { completed: Boolean(res.completed), paused: Boolean(res.paused), chapterNum };
         }
         break;
       } else if (review.action === 'fix_critic') {
         retryFeedback = formatCriticFixFeedback(criticResult.issues || [], review.selectedIssueIndices);
       } else if (review.action === 'retry') {
+        if (review.feedback && review.feedback.trim()) {
+          const tasteRes = await learnFromAuthorChange({
+            cwd,
+            groqClient,
+            vectorStore,
+            embedder,
+            config,
+            sourcePath: relChapterPath,
+            changeKind: 'beat_prose_retry_feedback',
+            scope: 'writing',
+            feedbackText: review.feedback,
+            contextLabel: `Chapter ${chapterNum} Beat ${beat.num} Prose`
+          });
+          if (tasteRes.learned) {
+            activeUi.emitMeta('files_changed', { paths: [tasteRes.path] });
+          }
+        }
         retryFeedback = review.feedback || 'Improve prose flow, pacing, and sensory engagement.';
       } else if (review.action === 'back') {
         activeUi.notify('warn', `\nBeat ${beat.num} prose draft discarded.`);
@@ -1208,6 +1296,7 @@ ${isRevision ? `Write the revised and improved narrative prose for Beat ${beat.n
   // All beats written! Chapter Completion Hook (standard flow)
   activeUi.notify('success', `\nChapter ${chapterNum} successfully written to completion!`);
   await generateChapterSummary({ chapterNum, chapterFile, summaryFile, groqClient, cwd, vectorStore, embedder, config, ui: activeUi });
+  return { completed: true, chapterNum };
 }
 
 export async function generateChapterSummary({
@@ -1405,7 +1494,23 @@ export async function runFullChapterEditWorkflow({
       await pruneCondensedBeatsNotIn(chapterNum, [], cwd);
     }
     activeUi.notify('success', `\nChapter ${chapterNum} updated in ${relChapterPath}`);
-    activeUi.emitMeta('files_changed', { paths: [relChapterPath, relCondensedPath] });
+    const tasteRes = await learnFromAuthorChange({
+      cwd,
+      groqClient,
+      vectorStore,
+      embedder,
+      config,
+      sourcePath: relChapterPath,
+      changeKind: 'full_chapter_editor',
+      scope: 'writing',
+      beforeContent: chapterRaw,
+      afterContent: review.content.trim(),
+      contextLabel: `Chapter ${chapterNum} Manuscript`
+    });
+    const changedPaths = tasteRes.learned
+      ? [relChapterPath, relCondensedPath, tasteRes.path]
+      : [relChapterPath, relCondensedPath];
+    activeUi.emitMeta('files_changed', { paths: changedPaths });
     await generateChapterSummary({ chapterNum, chapterFile, summaryFile, groqClient, cwd, vectorStore, embedder, config, ui: activeUi });
     return;
   }
@@ -1469,12 +1574,23 @@ export async function runFullChapterEditWorkflow({
   });
 
   const activeStyle = config.enhancedWritingStyle
-    ? `${config.enhancedWritingStyle}\n\nAuthor Core Preferences: ${config.writingStyle}`
+    ? `Author's Original Writing Style (Higher Precedence):\n${config.writingStyle || ''}\n\nAI-Enhanced Style Guide:\n${config.enhancedWritingStyle}`
     : (config.writingStyle || '');
+
+  const chapterTasteCtx = await retrieveAuthorTasteContext({
+    queryText: editInstructions || `Chapter ${chapterNum} manuscript edit`,
+    cwd,
+    vectorStore,
+    embedder,
+    reranker,
+    config,
+    topK: 3,
+    scope: 'writing'
+  });
 
   const systemPrompt = `${hierarchyXml}
 
-<chapter_plan>
+${chapterTasteCtx.xml ? `${chapterTasteCtx.xml}\n\n` : ''}<chapter_plan>
 ${planContent ? stripCreativityComments(planContent) : '(No beat plan)'}
 </chapter_plan>
 
@@ -1484,7 +1600,7 @@ ${activeStyle || '(Literary novel prose standards)'}
 </writing_style_rules>
 
 You are Quillbot's Senior Developmental & Line Editor.
-Your objective is to revise, polish, and elevate the author's full chapter manuscript according to the author's editorial direction, while adhering to Story Bible canon.
+Your objective is to revise, polish, and elevate the author's full chapter manuscript according to the author's editorial direction, closely matching the author's demonstrated prose, dialogue cadence, and imagery style in <learned_author_taste> (whenever it does not conflict with explicit <author_original_instructions>), while adhering to Story Bible canon.
 CRITICAL FORMATTING RULE:
 You MUST preserve all \`<!-- BEAT N -->\` structural comments intact in their correct sequential positions between scenes.`;
 
@@ -1500,15 +1616,13 @@ ${editInstructions}${retryFeedback ? `\n\n### REVISION FEEDBACK:\n${retryFeedbac
 
 Revise and polish Chapter ${chapterNum} according to the editorial direction. Elevate the prose, heighten immersion, and preserve all <!-- BEAT N --> markers.`;
 
-    if (groqClient?.quotaManager) {
-      const cd = config?.cooldownSeconds !== undefined ? config.cooldownSeconds : (activeUi.isInteractive ? 45 : 0);
-      await groqClient.quotaManager.enforceGenerationCooldown({
-        cooldownSeconds: cd,
-        isPaid,
-        onWait: activeUi.createCooldownHandler?.({ isPaid, model: largeModel, reason: 'cooldown' }),
-        signal: activeUi.signal
-      });
-    }
+    await enforceWorkflowCooldown({
+      groqClient,
+      config,
+      activeUi,
+      modelKey: 'large',
+      estimatedTokens: 2500
+    });
 
     const sink = activeUi.createStreamSink({
       mode: 'raw',
@@ -1557,11 +1671,46 @@ Revise and polish Chapter ${chapterNum} according to the editorial direction. El
     });
 
     if (review.action === 'retry') {
+      if (review.feedback && review.feedback.trim()) {
+        const tasteRes = await learnFromAuthorChange({
+          cwd,
+          groqClient,
+          vectorStore,
+          embedder,
+          config,
+          sourcePath: relChapterPath,
+          changeKind: 'full_chapter_retry_feedback',
+          scope: 'writing',
+          feedbackText: review.feedback,
+          contextLabel: `Chapter ${chapterNum} Manuscript`
+        });
+        if (tasteRes.learned) {
+          activeUi.emitMeta('files_changed', { paths: [tasteRes.path] });
+        }
+      }
       retryFeedback = review.feedback || 'Refine pacing and prose clarity.';
       continue;
     }
 
     if (review.action === 'accept') {
+      if (review.content.trim() !== revisedChapter.trim()) {
+        const tasteRes = await learnFromAuthorChange({
+          cwd,
+          groqClient,
+          vectorStore,
+          embedder,
+          config,
+          sourcePath: relChapterPath,
+          changeKind: 'full_chapter_review_edit',
+          scope: 'writing',
+          beforeContent: revisedChapter,
+          afterContent: review.content.trim(),
+          contextLabel: `Chapter ${chapterNum} Manuscript`
+        });
+        if (tasteRes.learned) {
+          activeUi.emitMeta('files_changed', { paths: [tasteRes.path] });
+        }
+      }
       await createBackup(chapterFile, cwd);
       const { header, beatsMap } = parseChapterBeats(review.content);
       const planBeats = planContent ? parseBeatsFromPlan(planContent) : [];

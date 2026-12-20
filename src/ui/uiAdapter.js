@@ -99,6 +99,45 @@ export function createCliUiAdapter() {
       return { submitted: changed, content: edited };
     },
 
+    async promptClarificationStep({
+      index = 0,
+      total = 1,
+      beatNum = 1,
+      beatTitle = '',
+      qLabel = 'Q1',
+      question = ''
+    }) {
+      if (!process.stdin?.isTTY) {
+        return { answer: '', skip: true, skipAll: false, openInEditor: false };
+      }
+      console.log(chalk.cyan(`\n  [Clarification ${index + 1}/${total}] Beat ${beatNum}${beatTitle ? `: ${beatTitle}` : ''} — ${qLabel}`));
+      console.log(chalk.white(`  ${question}`));
+      const ans = await this.promptText({
+        message: 'Answer (or type "skip", "skip all", or "editor" to answer all in editor):',
+        defaultValue: '',
+        allowBack: false
+      });
+      if (isEscapeBack(ans)) {
+        return { answer: '', skip: false, skipAll: true, openInEditor: false };
+      }
+      const trimmed = String(ans || '').trim();
+      const lower = trimmed.toLowerCase();
+      if (!trimmed || lower === 'skip' || lower === 's') {
+        return { answer: '', skip: true, skipAll: false, openInEditor: false };
+      }
+      if (lower === 'skip all' || lower === 'skipall') {
+        return { answer: '', skip: false, skipAll: true, openInEditor: false };
+      }
+      if (lower === 'editor' || lower === 'open editor' || lower === 'edit') {
+        return { answer: '', skip: false, skipAll: false, openInEditor: true };
+      }
+      return { answer: trimmed, skip: false, skipAll: false, openInEditor: false };
+    },
+
+    emitAgentPlan(planState = {}) {
+      this.emitMeta('agent_plan', planState);
+    },
+
     printPreview(title, content, { markdown = true } = {}) {
       if (title) {
         console.log('\n' + chalk.bold.magenta(title));
@@ -140,6 +179,12 @@ export function createCliUiAdapter() {
         console.log(chalk.dim(`\n  ${label}: [${payload.sources.join(', ')}]`));
       } else if (type === 'backup' && payload.relativePath) {
         console.log(chalk.dim(`[Safety Backup] Saved backup to ${payload.relativePath}`));
+      } else if (type === 'agent_plan' && Array.isArray(payload.steps)) {
+        const active = payload.steps.find((s) => s.status === 'in_progress' || s.status === 'waiting_approval');
+        if (active) {
+          const icon = active.status === 'waiting_approval' ? '⏸' : '▶';
+          console.log(chalk.cyan(`\n  ${icon} [Agent] ${active.label}${active.detail ? ` — ${active.detail}` : ''}`));
+        }
       }
     },
 

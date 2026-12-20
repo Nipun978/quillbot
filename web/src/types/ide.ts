@@ -78,6 +78,7 @@ export interface WorkspaceTree {
   condensed: WorkspaceFileNode[];
   exports: WorkspaceFileNode[];
   instructionsFile: WorkspaceFileNode | null;
+  authorTasteFile?: WorkspaceFileNode | null;
   rawTree: WorkspaceFileNode[];
   activeChapter: number;
   activeBeat: number;
@@ -112,6 +113,7 @@ export interface MaskedConfig {
     continuityTailWords: number;
     slidingChatWindowTurns: number;
     enableContinuityCritic: boolean;
+    enableTasteLearning?: boolean;
   };
   defaultPlanningCreativity: string;
   editor: string;
@@ -139,6 +141,10 @@ export interface QuotaModelInfo {
 export interface QuotaDashboard {
   tier: string;
   isPaid: boolean;
+  isUncapped?: boolean;
+  dailyRemainingPct: number;
+  bottleneckModel?: string | null;
+  bottleneckMetric?: string | null;
   models: QuotaModelInfo[];
 }
 
@@ -154,6 +160,7 @@ export interface ConversationSession {
   updatedAt?: string;
   rollingSummary: string;
   turns: ConversationTurn[];
+  timeline?: ChatTimelineEntry[];
 }
 
 export interface ArchivedSessionSummary {
@@ -238,7 +245,7 @@ export interface CriticIssue {
 export interface PromptRequestData {
   sessionId: string;
   requestId: string;
-  kind: 'text' | 'select' | 'references';
+  kind: 'text' | 'select' | 'references' | 'clarification_step';
   message: string;
   defaultValue?: string;
   allowBack?: boolean;
@@ -246,6 +253,12 @@ export interface PromptRequestData {
   placeholder?: string;
   mask?: boolean;
   showBackHint?: boolean;
+  index?: number;
+  total?: number;
+  beatNum?: number;
+  beatTitle?: string;
+  qLabel?: string;
+  question?: string;
   choices?: Array<{
     name: string;
     value: unknown;
@@ -299,14 +312,30 @@ export interface EditorContextSelection {
   endLine: number;
 }
 
+export interface AgentPlanStep {
+  id: string;
+  label: string;
+  status: 'pending' | 'in_progress' | 'waiting_approval' | 'done' | 'skipped' | 'failed';
+  detail?: string;
+}
+
+export interface AgentPlanState {
+  planId: string;
+  title: string;
+  intent: string;
+  summary?: string;
+  steps: AgentPlanStep[];
+}
+
 export interface ChatTimelineEntry {
   id: string;
-  kind: 'user' | 'assistant' | 'log' | 'critic' | 'stream';
+  kind: 'user' | 'assistant' | 'log' | 'critic' | 'stream' | 'agent-plan';
   content: string;
   level?: string;
   citations?: string[];
   improvisedQuery?: string;
   contextBadges?: string[];
+  agentPlan?: AgentPlanState;
   criticReport?: {
     chapterNum: number;
     beatNum: number;
@@ -328,4 +357,89 @@ export interface ChatTimelineEntry {
     tokensUsed?: number;
   };
   timestamp: string;
+}
+
+export interface DependencyCheckStatus {
+  checkedAt: string;
+  platform: string;
+  runtime: {
+    ok: boolean;
+    nodeVersion: string;
+    error?: string;
+  };
+  ollama: {
+    isLocal: boolean;
+    baseUrl: string;
+    installed: boolean;
+    binaryPath: string | null;
+    running: boolean;
+    embeddingModel: string;
+    embeddingModelReady: boolean;
+    availableModels: string[];
+  };
+  reranker: {
+    modelId: string;
+    cached: boolean;
+  };
+  groq: {
+    configured: boolean;
+    probe?: {
+      valid: boolean;
+      tier?: string;
+      limits?: { tpm: number; rpd: number; rpm: number; tpd: number };
+      error?: string;
+    } | null;
+  };
+  ragReady: boolean;
+  allReady: boolean;
+}
+
+export interface LibraryProjectSummary {
+  id: string;
+  slug: string;
+  dir: string;
+  title: string;
+  writingStyle: string;
+  apiTier: string;
+  chaptersCount: number;
+  wordCount: number;
+  activeChapter: number;
+  activeBeat: number;
+  hasStoryBible: boolean;
+  configured: boolean;
+  isExternal: boolean;
+  pendingInitSynopsis?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DesktopState {
+  isDesktop: boolean;
+  hasElectronBridge: boolean;
+  activeLibraryDir: string;
+  recentLibraries: string[];
+  activeProjectDir: string | null;
+  projects: LibraryProjectSummary[];
+  setupCompleted: boolean;
+  skippedOllama: boolean;
+  hasGroqApiKey: boolean;
+  groqApiKeyMasked: string;
+  apiTier: string;
+  ollama: {
+    baseUrl: string;
+    embeddingModel: string;
+    embeddingDimensions: number;
+  };
+  models: {
+    small: string;
+    large: string;
+  };
+  dependencyStatus: DependencyCheckStatus;
+}
+
+export interface DesktopSetupProgress {
+  step: string;
+  status: 'running' | 'done' | 'error';
+  percent?: number;
+  message: string;
 }

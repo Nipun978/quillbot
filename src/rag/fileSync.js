@@ -113,6 +113,10 @@ export function isIntendedFreeTierFile(relPath) {
     return false;
   }
 
+  if (normalized === '.quillbot/author-taste.md') {
+    return true;
+  }
+
   // 4. Archive sessions: strictly conversations/archive/session-*.{md,txt}
   const archiveMatch = normalized.match(/^conversations\/archive\/session-[^/]+\.(md|txt)$/);
   if (archiveMatch) {
@@ -170,6 +174,13 @@ export async function getTrackedFiles(cwd = process.cwd(), config = {}) {
         }
       }
     }
+  } catch {}
+
+  // 5. Learned Author Taste Profile (.quillbot/author-taste.md)
+  const authorTastePath = path.join(cwd, '.quillbot', 'author-taste.md');
+  try {
+    await fs.access(authorTastePath);
+    tracked.push('.quillbot/author-taste.md');
   } catch {}
 
   // Free Tier Filtering:

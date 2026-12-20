@@ -9,18 +9,64 @@ export function stripCreativityComments(text = '') {
 }
 
 export function parseChapterPlanHeader(planContent = '') {
-  if (!planContent) return { title: '', chapterSummary: '', chapterInstructions: '', planningCreativity: '' };
-  const creatMatch = planContent.match(/<!--\s*planning-creativity:\s*([a-z\s-]+?)\s*-->/i);
+  if (!planContent) {
+    return {
+      title: '',
+      chapterSummary: '',
+      chapterInstructions: '',
+      authorOriginalNotes: '',
+      planningCreativity: 'balanced'
+    };
+  }
   const cleanContent = stripCreativityComments(planContent);
   const titleMatch = cleanContent.match(/^#\s+(?:Chapter\s+\d+:\s*)?(.*?)$/m);
   const summaryMatch = cleanContent.match(/##\s+Chapter Summary\s*\n([\s\S]*?)(?=\n##\s+|$)/i);
   const instrMatch = cleanContent.match(/##\s+Chapter Instructions\s*\n([\s\S]*?)(?=\n##\s+|$)/i);
+  const origNotesMatch = cleanContent.match(/##\s+Author's Original Notes\s*\n([\s\S]*?)(?=\n##\s+|$)/i);
   return {
     title: titleMatch ? titleMatch[1].trim() : '',
     chapterSummary: summaryMatch ? summaryMatch[1].trim() : '',
     chapterInstructions: instrMatch ? instrMatch[1].trim() : '',
-    planningCreativity: creatMatch ? creatMatch[1].toLowerCase().trim() : ''
+    authorOriginalNotes: origNotesMatch ? origNotesMatch[1].trim() : '',
+    planningCreativity: 'balanced'
   };
+}
+
+export function upsertChapterOriginalNotes(planContent = '', notesText = '') {
+  const cleanNotes = String(notesText || '').trim();
+  const stripped = String(planContent || '')
+    .replace(/\n*##\s+Author's Original Notes\s*\n[\s\S]*?(?=\n##\s+|$)/i, '')
+    .trim();
+
+  if (!cleanNotes) {
+    return stripped;
+  }
+
+  const block = `## Author's Original Notes\n${cleanNotes}`;
+  const beatsHeadingMatch = stripped.match(/\n(##\s+Beats\b)/i);
+  if (beatsHeadingMatch && beatsHeadingMatch.index !== undefined) {
+    const before = stripped.slice(0, beatsHeadingMatch.index).trimEnd();
+    const after = stripped.slice(beatsHeadingMatch.index).trimStart();
+    return `${before}\n\n${block}\n\n${after}`;
+  }
+  return stripped ? `${stripped}\n\n${block}` : block;
+}
+
+export function upsertBeatOriginalNotes(beatBlock = '', notesText = '') {
+  const cleanNotes = String(notesText || '').trim();
+  const stripped = String(beatBlock || '')
+    .replace(/\n?(?:[-*]\s*)?\*\*Author's Original Notes:\*\*[\s\S]*?(?=(?:\n(?:[-*]\s*)?\*\*(?:Characters|Setting|Location|Beat Outline|Action|Author's Notes|Author Notes|Goal\/Hook|Beat Instructions|Instructions):\*\*)|$)/i, '')
+    .trim();
+
+  if (!cleanNotes) {
+    return stripped;
+  }
+
+  const formattedLine = cleanNotes.includes('\n')
+    ? `- **Author's Original Notes:**\n${cleanNotes}`
+    : `- **Author's Original Notes:** ${cleanNotes}`;
+
+  return stripped ? `${stripped}\n${formattedLine}` : formattedLine;
 }
 
 /**
@@ -59,19 +105,20 @@ export function parseBeatsFromPlan(planContent) {
     const start = indices[i].index;
     const end = i < indices.length - 1 ? indices[i + 1].index : lastBeatEndIndex;
     const fullBlock = beatsSection.slice(start, end).trim();
-    const beatCreatMatch = fullBlock.match(/<!--\s*beat-creativity:\s*([a-z\s-]+?)\s*-->/i);
     const cleanBlock = stripCreativityComments(fullBlock);
 
     const charsMatch = cleanBlock.match(/(?:[-*]\s*)?\*\*Characters:\*\*\s*([^\n\r]+)/i);
     const settingMatch = cleanBlock.match(/(?:[-*]\s*)?\*\*(?:Setting|Location):\*\*\s*([^\n\r]+)/i);
-    const outlineMatch = cleanBlock.match(/(?:[-*]\s*)?\*\*(?:Beat Outline|Action):\*\*\s*([\s\S]*?)(?=(?:(?:[-*]\s*)?\*\*(?:Author's Notes|Author Notes|Goal\/Hook|Beat Instructions|Instructions):\*\*)|$)/i);
-    const notesMatch = cleanBlock.match(/(?:[-*]\s*)?\*\*(?:Author's Notes|Author Notes|Goal\/Hook):\*\*\s*([\s\S]*?)(?=(?:(?:[-*]\s*)?\*\*(?:Beat Instructions|Instructions):\*\*)|$)/i);
-    const instrMatch = cleanBlock.match(/(?:[-*]\s*)?\*\*(?:Beat Instructions|Instructions):\*\*\s*([\s\S]*?)$/i);
+    const outlineMatch = cleanBlock.match(/(?:[-*]\s*)?\*\*(?:Beat Outline|Action):\*\*\s*([\s\S]*?)(?=(?:(?:[-*]\s*)?\*\*(?:Author's Notes|Author Notes|Goal\/Hook|Beat Instructions|Instructions|Author's Original Notes):\*\*)|$)/i);
+    const notesMatch = cleanBlock.match(/(?:[-*]\s*)?\*\*(?:Author's Notes|Author Notes|Goal\/Hook):\*\*\s*([\s\S]*?)(?=(?:(?:[-*]\s*)?\*\*(?:Beat Instructions|Instructions|Author's Original Notes):\*\*)|$)/i);
+    const instrMatch = cleanBlock.match(/(?:[-*]\s*)?\*\*(?:Beat Instructions|Instructions):\*\*\s*([\s\S]*?)(?=(?:(?:[-*]\s*)?\*\*Author's Original Notes:\*\*)|$)/i);
+    const origNotesMatch = cleanBlock.match(/(?:[-*]\s*)?\*\*Author's Original Notes:\*\*\s*([\s\S]*?)$/i);
 
     const setting = settingMatch ? settingMatch[1].trim() : '';
     const outline = outlineMatch ? outlineMatch[1].trim() : '';
     const authorNotes = notesMatch ? notesMatch[1].trim() : '';
     const instructions = instrMatch ? instrMatch[1].trim() : '';
+    const authorOriginalNotes = origNotesMatch ? origNotesMatch[1].trim() : '';
 
     // Support Unicode character names, contractions, and optional list numbering without cross-line leakage
     const dialogueRegex = /^(?:\[)?([\p{L}][\p{L}\p{N}_'.-]*(?:[ \t]+[\p{L}\p{N}_'.-]+){0,4})[ \t]+to[ \t]+([\p{L}][\p{L}\p{N}_'.-]*(?:[ \t]+[\p{L}\p{N}_'.-]+){0,4})(?:[ \t]*\(([^)\n]+)\))?(?:\])?:[ \t]*(?:"([^"\n]+)"|“([^”\n]+)”|'([^'\n]+)')/iu;
@@ -119,7 +166,7 @@ export function parseBeatsFromPlan(planContent) {
     beats.push({
       num: indices[i].beatNum,
       title: indices[i].title,
-      planningCreativity: beatCreatMatch ? beatCreatMatch[1].toLowerCase().trim() : '',
+      planningCreativity: 'balanced',
       characters: charsMatch ? charsMatch[1].trim() : '',
       location: setting,
       setting,
@@ -128,6 +175,7 @@ export function parseBeatsFromPlan(planContent) {
       outlineSteps: outlineSteps.length > 0 ? outlineSteps : null,
       goalHook: authorNotes,
       authorNotes,
+      authorOriginalNotes,
       instructions,
       dialogueTags,
       rawBlock: fullBlock
@@ -239,4 +287,102 @@ export function updateBeatInPlan(planContent = '', targetBeatNum, newBeatBlock =
   return postscript
     ? `${preamble}\n\n${beatsText}\n\n${postscript}\n`
     : `${preamble}\n\n${beatsText}\n`;
+}
+
+export function parseClarificationQuestions(markdown = '') {
+  const text = String(markdown || '').trim();
+  if (!text) return { header: '', items: [] };
+
+  const beatHeadingRegex = /^###\s*Beat\s+(\d+)\s*(?::|\-|–|—)?\s*(.*)$/gim;
+  const matches = [...text.matchAll(beatHeadingRegex)];
+  if (matches.length === 0) {
+    return { header: text, items: [] };
+  }
+
+  const header = text.slice(0, matches[0].index).trim();
+  const items = [];
+
+  for (let i = 0; i < matches.length; i++) {
+    const beatNum = parseInt(matches[i][1], 10);
+    const beatTitle = (matches[i][2] || `Beat ${beatNum}`).trim();
+    const blockStart = matches[i].index + matches[i][0].length;
+    const blockEnd = i < matches.length - 1 ? matches[i + 1].index : text.length;
+    const body = text.slice(blockStart, blockEnd);
+
+    const lines = body.split(/\r?\n/);
+    let current = null;
+    let inAnswer = false;
+
+    const flushCurrent = () => {
+      if (current && current.question) {
+        current.answer = current.answer.trim();
+        items.push(current);
+      }
+      current = null;
+      inAnswer = false;
+    };
+
+    for (const line of lines) {
+      const qMatch = line.match(/^\s*[-*]?\s*\*{0,2}(Q\d+)\s*:\*{0,2}\s*(.+)$/i);
+      if (qMatch) {
+        flushCurrent();
+        current = {
+          id: `b${beatNum}-${qMatch[1].trim().toLowerCase()}`,
+          beatNum,
+          beatTitle,
+          qLabel: qMatch[1].trim(),
+          question: qMatch[2].replace(/^\*{1,2}|\*{1,2}$/g, '').trim(),
+          answer: ''
+        };
+        continue;
+      }
+
+      if (!current) continue;
+
+      const ansMatch = line.match(/^\s*\*{0,2}Answer\s*:\*{0,2}\s*(.*)$/i);
+      if (ansMatch) {
+        inAnswer = true;
+        const ansPart = ansMatch[1].replace(/^\*{1,2}/, '').trim();
+        if (ansPart) {
+          current.answer = current.answer ? `${current.answer}\n${ansPart}` : ansPart;
+        }
+        continue;
+      }
+
+      if (inAnswer && line.trim()) {
+        current.answer = current.answer ? `${current.answer}\n${line.trim()}` : line.trim();
+      }
+    }
+    flushCurrent();
+  }
+
+  return { header, items };
+}
+
+export function serializeClarificationQuestions(items = [], headerTitle = '') {
+  if (!Array.isArray(items) || items.length === 0) return '';
+  const byBeat = new Map();
+  for (const item of items) {
+    if (!item || !item.beatNum) continue;
+    if (!byBeat.has(item.beatNum)) {
+      byBeat.set(item.beatNum, {
+        beatNum: item.beatNum,
+        beatTitle: item.beatTitle || `Beat ${item.beatNum}`,
+        questions: []
+      });
+    }
+    byBeat.get(item.beatNum).questions.push(item);
+  }
+
+  const sortedBeats = Array.from(byBeat.values()).sort((a, b) => a.beatNum - b.beatNum);
+  const sections = sortedBeats.map((b) => {
+    const qLines = b.questions.map((q) => {
+      const ans = String(q.answer || '').trim();
+      return `- **${q.qLabel}:** ${q.question}\n  **Answer:** ${ans}`;
+    });
+    return `### Beat ${b.beatNum}: ${b.beatTitle}\n${qLines.join('\n')}`;
+  });
+
+  const titleLine = headerTitle ? `${headerTitle.trim()}\n\n` : '';
+  return `${titleLine}${sections.join('\n\n')}\n`;
 }

@@ -2,10 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels';
 import {
   normalizeThemeMode,
+  type AgentPlanState,
   type BootstrapState,
   type ChatTimelineEntry,
+  type ConversationSession,
   type ConversationTurn,
   type CooldownState,
+  type DesktopSetupProgress,
+  type DesktopState,
   type DocumentEditRequestData,
   type EditorContextSelection,
   type EditorViewMode,
@@ -19,12 +23,14 @@ import { useIdeClient, type ServerWsMessage } from './hooks/useIdeClient';
 import { TopBar } from './components/layout/TopBar';
 import { StatusBar } from './components/layout/StatusBar';
 import { FileExplorer } from './components/sidebar/FileExplorer';
-import { EditorPane } from './components/editor/EditorPane';
+import { EditorPane, isMarkdownFilePath } from './components/editor/EditorPane';
 import { ChatSidebar } from './components/chat/ChatSidebar';
 import { OnboardingModal } from './components/modals/OnboardingModal';
 import { SettingsModal } from './components/modals/SettingsModal';
 import { ExportModal } from './components/modals/ExportModal';
 import { QuickOpenModal } from './components/modals/QuickOpenModal';
+import { DependencySetupView } from './components/desktop/DependencySetupView';
+import { LibraryHubView } from './components/desktop/LibraryHubView';
 
 function makeId(prefix = 'id'): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -45,6 +51,17 @@ function turnsToTimeline(turns: ConversationTurn[] = []): ChatTimelineEntry[] {
     }));
 }
 
+function sessionToTimeline(session: ConversationSession | null | undefined): ChatTimelineEntry[] {
+  if (!session) return [];
+  if (Array.isArray(session.timeline) && session.timeline.length > 0) {
+    return session.timeline.map((item) => ({
+      ...item,
+      isStreaming: false
+    }));
+  }
+  return turnsToTimeline(session.turns || []);
+}
+
 export default function App() {
   const [bootstrap, setBootstrap] = useState<BootstrapState | null>(null);
   const [tree, setTree] = useState<WorkspaceTree | null>(null);
@@ -52,6 +69,9 @@ export default function App() {
 
   const [theme, setTheme] = useState<ThemeMode>(() =>
     normalizeThemeMode(localStorage.getItem('quillbot.theme'))
+  );
+  const [autosaveEnabled, setAutosaveEnabled] = useState<boolean>(
+    () => localStorage.getItem('quillbot.autosave') === 'true'
   );
 
   const [leftOpen, setLeftOpen] = useState(true);
@@ -78,6 +98,19 @@ export default function App() {
   const [exportInitialChapter, setExportInitialChapter] = useState<number | null>(null);
   const [showQuickOpen, setShowQuickOpen] = useState(false);
 
+  // Desktop Shell State (Setup Wizard & Workspace Library Hub)
+  const [desktopState, setDesktopState] = useState<DesktopState | null>(null);
+  const [desktopScreen, setDesktopScreen] = useState<'loading' | 'setup' | 'library' | 'ide'>('loading');
+  const [setupRevisit, setSetupRevisit] = useState(false);
+  const [setupProgress, setSetupProgress] = useState<DesktopSetupProgress | null>(null);
+  const [desktopOllamaStatus, setDesktopOllamaStatus] = useState<{
+    ok: boolean;
+    checking: boolean;
+    phase?: string;
+    message?: string;
+  } | null>(null);
+  const pendingInitSynopsisRef = useRef<string>('');
+
   const tabsRef = useRef<OpenTab[]>(tabs);
   tabsRef.current = tabs;
   const activeTabIdRef = useRef<string | null>(activeTabId);
@@ -95,11 +128,15 @@ export default function App() {
     }, [])
   );
 
-  // Sync theme persistence
+  // Sync theme & autosave persistence
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
     localStorage.setItem('quillbot.theme', theme);
   }, [theme]);
+
+  useEffect(() => {
+    localStorage.setItem('quillbot.autosave', autosaveEnabled ? 'true' : 'false');
+  }, [autosaveEnabled]);
 
   const appendTimeline = useCallback((entry: Omit<ChatTimelineEntry, 'id' | 'timestamp'> & { id?: string }) => {
     const id = entry.id || makeId(entry.kind);
@@ -213,6 +250,7 @@ export default function App() {
         setBootstrap((prev) => (prev ? { ...prev, ...data.status, conversation: data.conversation || prev.conversation } : prev));
       }
       refreshTreeAndStatus();
+      syncOpenTabsWithDisk([]);
       return;
     }
 
@@ -337,7 +375,7 @@ export default function App() {
         content: req.content || '',
         savedContent: req.content || '',
         wordCount: countWords(req.content),
-        viewMode: 'source',
+        viewMode: 'inline',
         specialKind: isClarifications ? 'clarifications' : 'document-edit',
         specialRequestId: req.requestId,
         specialTitle: req.title,
@@ -400,11 +438,41 @@ export default function App() {
           level: 'success',
           content: `Exported ${payload.chaptersExported} chapter(s) (${payload.totalWords?.toLocaleString() || 0} words) -> \`${payload.relativePath}\``
         });
+      } else if (type === 'agent_plan' && payload.planId) {
+        const plan = payload as AgentPlanState;
+        const entryId = `agent-plan:${plan.planId}`;
+        setTimeline((prev) => {
+          const exists = prev.some((item) => item.id === entryId);
+          if (exists) {
+            return prev.map((item) => (item.id === entryId ? { ...item, agentPlan: plan } : item));
+          }
+          return [
+            ...prev,
+            {
+              id: entryId,
+              kind: 'agent-plan',
+              content: '',
+              agentPlan: plan,
+              timestamp: new Date().toISOString()
+            }
+          ];
+        });
       } else if (type === 'open_modal' && payload.modal === 'settings') {
         setShowSettings(true);
+      } else if (type === 'files_changed') {
+        const changedPaths: string[] = Array.isArray(payload.paths) ? payload.paths : [];
+        refreshTreeAndStatus();
+        syncOpenTabsWithDisk(changedPaths);
       } else if (type === 'status_snapshot') {
         setBootstrap((prev) => (prev ? { ...prev, ...payload } : prev));
       }
+      return;
+    }
+
+    if (event === 'taste:updated') {
+      const tastePath = typeof data.path === 'string' && data.path ? data.path : '.quillbot/author-taste.md';
+      refreshTreeAndStatus();
+      syncOpenTabsWithDisk([tastePath]);
       return;
     }
 
@@ -474,8 +542,8 @@ export default function App() {
             }
           : prev
       );
-      if (data.current?.turns) {
-        setTimeline(turnsToTimeline(data.current.turns));
+      if (data.current) {
+        setTimeline(sessionToTimeline(data.current));
       } else {
         setTimeline([]);
       }
@@ -539,6 +607,35 @@ export default function App() {
       return;
     }
 
+    if (event === 'desktop:setupProgress') {
+      setSetupProgress(data as DesktopSetupProgress);
+      return;
+    }
+
+    if (event === 'desktop:ollamaStatus') {
+      setDesktopOllamaStatus(
+        data as { ok: boolean; checking: boolean; phase?: string; message?: string }
+      );
+      return;
+    }
+
+    if (event === 'desktop:dependenciesUpdated' && data.dependencyStatus) {
+      setDesktopState((prev) =>
+        prev
+          ? {
+              ...prev,
+              dependencyStatus: data.dependencyStatus
+            }
+          : prev
+      );
+      return;
+    }
+
+    if (event === 'desktop:projectChanged') {
+      client.fetchDesktopState(false).then((st) => setDesktopState(st)).catch(() => {});
+      return;
+    }
+
     if (event === 'ollama:status') {
       setBootstrap((prev) =>
         prev
@@ -563,6 +660,7 @@ export default function App() {
         if (jumpBeatNum !== undefined) {
           setPendingJumpBeat({ path: normalized, beatNum: jumpBeatNum });
         }
+        void syncOpenTabsWithDisk([normalized]);
         return;
       }
 
@@ -579,7 +677,7 @@ export default function App() {
           fileKind: fileData.fileKind,
           beats: fileData.beats,
           planHeader: fileData.planHeader,
-          viewMode: 'source',
+          viewMode: isMarkdownFilePath(fileData.path) ? 'inline' : 'source',
           externalConflict: null
         };
         setTabs((prev) => [...prev, newTab]);
@@ -598,40 +696,131 @@ export default function App() {
     [client, appendTimeline]
   );
 
-  // Initial bootstrap load
+  const loadActiveProjectIde = useCallback(
+    async ({ suppressAutoOnboarding = false }: { suppressAutoOnboarding?: boolean } = {}) => {
+      const [boot, initialTree] = await Promise.all([
+        client.fetchBootstrap(),
+        client.fetchTree()
+      ]);
+      setBootstrap(boot);
+      setTree(initialTree);
+      if (boot.conversation) {
+        setTimeline(sessionToTimeline(boot.conversation));
+      } else {
+        setTimeline([]);
+      }
+      if (!suppressAutoOnboarding && !onboardingCheckedRef.current) {
+        onboardingCheckedRef.current = true;
+        if (!boot.initialized || !boot.hasStoryBible) {
+          setShowOnboarding(true);
+        }
+      }
+      if (tabsRef.current.length === 0) {
+        const chEntry = initialTree.chapters.find((c) => c.num === initialTree.activeChapter);
+        const chapterFile = chEntry?.files.find((f) => f.name === 'chapter.md' || f.name === 'plan.md');
+        const defaultPath =
+          chapterFile?.path ||
+          initialTree.storyBible[0]?.path ||
+          initialTree.instructionsFile?.path ||
+          null;
+        if (defaultPath) {
+          openFile(defaultPath);
+        }
+      }
+    },
+    [client, openFile]
+  );
+
+  const resetIdeWorkspaceState = useCallback(() => {
+    setTabs([]);
+    setActiveTabId(null);
+    setSelection(null);
+    setTimeline([]);
+    setIsRunning(false);
+    setRunningCommand(null);
+    setSpinnerText(null);
+    setPendingPrompt(null);
+    setPendingReview(null);
+    setEditedDraftOverride(undefined);
+    setCooldown(null);
+    setWaitingDocTitle(null);
+    setShowOnboarding(false);
+    setShowSettings(false);
+    setShowExport(false);
+    setShowQuickOpen(false);
+    onboardingCheckedRef.current = false;
+  }, []);
+
+  const openDesktopProject = useCallback(
+    async (projectDir: string, preloadedSynopsis = '') => {
+      resetIdeWorkspaceState();
+      const openRes = preloadedSynopsis
+        ? { pendingInitSynopsis: preloadedSynopsis }
+        : await client.openLibraryProject(projectDir);
+      const nextDesktop = await client.fetchDesktopState(false);
+      setDesktopState(nextDesktop);
+      setDesktopScreen('ide');
+      await loadActiveProjectIde({ suppressAutoOnboarding: true });
+      if (openRes?.pendingInitSynopsis) {
+        pendingInitSynopsisRef.current = openRes.pendingInitSynopsis;
+      }
+    },
+    [client, loadActiveProjectIde, resetIdeWorkspaceState]
+  );
+
+  // Trigger pending /init synopsis once WebSocket connects inside the newly created novel
+  useEffect(() => {
+    if (desktopScreen !== 'ide' || !client.wsConnected || !pendingInitSynopsisRef.current) {
+      return;
+    }
+    const synopsis = pendingInitSynopsisRef.current;
+    pendingInitSynopsisRef.current = '';
+    const cmd = `/init ${synopsis}`;
+    setRightOpen(true);
+    appendTimeline({ kind: 'user', content: cmd });
+    client.sendWs('workflow:start', { command: cmd, editorContext: null });
+  }, [desktopScreen, client, appendTimeline]);
+
+  // Initial bootstrap load (detects Desktop Shell vs standalone CLI `quillbot ui`)
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const [boot, initialTree] = await Promise.all([
-          client.fetchBootstrap(),
-          client.fetchTree()
-        ]);
+        try {
+          const dState = await client.fetchDesktopState(true);
+          if (cancelled) return;
+          setDesktopState(dState);
+
+          const needsSetup =
+            !dState.setupCompleted &&
+            !(
+              dState.dependencyStatus?.runtime?.ok &&
+              dState.dependencyStatus?.groq?.configured &&
+              (dState.skippedOllama ||
+                (dState.dependencyStatus?.ollama?.running &&
+                  dState.dependencyStatus?.ollama?.embeddingModelReady))
+            );
+
+          if (needsSetup) {
+            setDesktopScreen('setup');
+            return;
+          }
+
+          if (dState.activeProjectDir) {
+            setDesktopScreen('ide');
+            await loadActiveProjectIde({ suppressAutoOnboarding: true });
+            return;
+          }
+
+          setDesktopScreen('library');
+          return;
+        } catch {
+          // 404 when running standalone CLI `quillbot ui` — load IDE directly
+        }
+
         if (cancelled) return;
-        setBootstrap(boot);
-        setTree(initialTree);
-        if (boot.conversation?.turns?.length) {
-          setTimeline(turnsToTimeline(boot.conversation.turns));
-        }
-        if (!onboardingCheckedRef.current) {
-          onboardingCheckedRef.current = true;
-          if (!boot.initialized || !boot.hasStoryBible) {
-            setShowOnboarding(true);
-          }
-        }
-        // Auto-open active chapter plan or first Story Bible file if nothing open
-        if (tabsRef.current.length === 0) {
-          const chEntry = initialTree.chapters.find((c) => c.num === initialTree.activeChapter);
-          const chapterFile = chEntry?.files.find((f) => f.name === 'chapter.md' || f.name === 'plan.md');
-          const defaultPath =
-            chapterFile?.path ||
-            initialTree.storyBible[0]?.path ||
-            initialTree.instructionsFile?.path ||
-            null;
-          if (defaultPath) {
-            openFile(defaultPath);
-          }
-        }
+        setDesktopScreen('ide');
+        await loadActiveProjectIde({ suppressAutoOnboarding: false });
       } catch (err: any) {
         if (!cancelled) {
           setLoadError(err?.message || 'Failed to connect to Quillbot server.');
@@ -641,13 +830,13 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [client, openFile]);
+  }, [client, loadActiveProjectIde]);
 
   const handleSaveTab = useCallback(
-    async (tabId: string) => {
+    async (tabId: string, reason: 'manual' | 'autosave' = 'manual') => {
       const tab = tabsRef.current.find((t) => t.id === tabId);
       if (!tab || tab.specialKind) return;
-      const saved = await client.saveFile(tab.path, tab.content, true);
+      const saved = await client.saveFile(tab.path, tab.content, true, reason);
       setTabs((prev) =>
         prev.map((t) =>
           t.id === tabId
@@ -665,6 +854,23 @@ export default function App() {
     },
     [client, refreshTreeAndStatus]
   );
+
+  // Debounced autosave (2s after typing stops) when enabled
+  const activeTabForAutosave = tabs.find((t) => t.id === activeTabId) || null;
+  const activeTabDirty = Boolean(
+    activeTabForAutosave &&
+      !activeTabForAutosave.specialKind &&
+      !activeTabForAutosave.externalConflict &&
+      activeTabForAutosave.content !== activeTabForAutosave.savedContent
+  );
+  useEffect(() => {
+    if (!autosaveEnabled || !activeTabForAutosave || !activeTabDirty) return;
+    const targetId = activeTabForAutosave.id;
+    const timer = setTimeout(() => {
+      handleSaveTab(targetId, 'autosave').catch(() => {});
+    }, 2000);
+    return () => clearTimeout(timer);
+  }, [autosaveEnabled, activeTabForAutosave?.id, activeTabForAutosave?.content, activeTabDirty, handleSaveTab]);
 
   // Global IDE keyboard shortcuts
   useEffect(() => {
@@ -799,7 +1005,7 @@ export default function App() {
       savedContent: review.draftContent,
       previousContent: review.previousContent,
       wordCount: countWords(currentText),
-      viewMode: 'source',
+      viewMode: 'inline',
       specialKind: 'review-edit',
       specialRequestId: review.requestId,
       specialTitle: `Editing Draft: ${review.itemLabel}`,
@@ -912,18 +1118,31 @@ export default function App() {
   const handleSaveConfig = async (payload: Record<string, unknown>) => {
     const updated = await client.saveConfig(payload);
     setBootstrap(updated);
+    if (desktopState?.isDesktop && payload.groqApiKey) {
+      client.saveGlobalDefaults({
+        groqApiKey: payload.groqApiKey,
+        apiTier: payload.apiTier,
+        cooldownSeconds: payload.cooldownSeconds,
+        ollama: payload.ollama
+      }).catch(() => {});
+    }
     await refreshTreeAndStatus();
     return updated;
   };
 
-  const activeTab = tabs.find((t) => t.id === activeTabId) || null;
-  const isPaid = Boolean(
-    bootstrap?.quota?.isPaid ||
-      bootstrap?.config?.apiTier === 'paid' ||
-      bootstrap?.config?.apiTier === 'developer'
-  );
+  const handleBackToLibrary = async () => {
+    try {
+      await client.closeLibraryProject();
+    } catch {}
+    resetIdeWorkspaceState();
+    setBootstrap(null);
+    setTree(null);
+    const next = await client.fetchDesktopState(false);
+    setDesktopState(next);
+    setDesktopScreen('library');
+  };
 
-  if (loadError && !bootstrap) {
+  if (loadError && !bootstrap && desktopScreen !== 'setup' && desktopScreen !== 'library') {
     return (
       <div className="h-screen w-screen flex items-center justify-center p-6 text-sm" style={{ background: 'var(--bg-app)', color: 'var(--text-primary)' }}>
         <div className="max-w-md rounded-xl border p-6 space-y-3" style={{ background: 'var(--bg-panel)', borderColor: 'var(--danger)' }}>
@@ -941,6 +1160,102 @@ export default function App() {
       </div>
     );
   }
+
+  if (desktopScreen === 'loading') {
+    return (
+      <div className="h-screen w-screen flex items-center justify-center text-xs" style={{ background: 'var(--bg-app)', color: 'var(--text-secondary)' }}>
+        Starting Quillbot Studio…
+      </div>
+    );
+  }
+
+  if (desktopScreen === 'setup' && desktopState) {
+    return (
+      <DependencySetupView
+        desktopState={desktopState}
+        setupProgress={setupProgress}
+        ollamaBootStatus={desktopOllamaStatus}
+        isRevisit={setupRevisit}
+        onRefreshDependencies={client.fetchDesktopDependencies}
+        onProbeGroqKey={client.probeDesktopGroqKey}
+        onRunSetup={client.runDesktopDependencySetup}
+        onContinue={async (skippedOllama) => {
+          const next = await client.completeDesktopSetup(skippedOllama);
+          setDesktopState(next);
+          setSetupRevisit(false);
+          setDesktopScreen('library');
+        }}
+        onCancelRevisit={() => {
+          setSetupRevisit(false);
+          setDesktopScreen('library');
+        }}
+      />
+    );
+  }
+
+  if (desktopScreen === 'library' && desktopState) {
+    return (
+      <LibraryHubView
+        desktopState={desktopState}
+        ollamaBootStatus={desktopOllamaStatus}
+        theme={theme}
+        onChangeTheme={setTheme}
+        onPickLibraryFolder={async () => {
+          const res = await client.pickWorkspaceLibrary();
+          if (!res.canceled) {
+            const next = await client.fetchDesktopState(false);
+            setDesktopState(next);
+          }
+        }}
+        onSelectLibraryFolder={async (dir) => {
+          await client.selectWorkspaceLibrary(dir);
+          const next = await client.fetchDesktopState(false);
+          setDesktopState(next);
+        }}
+        onCreateProject={async (payload) => {
+          const res = await client.createLibraryProject({
+            ...payload,
+            openNow: true
+          });
+          await openDesktopProject(res.project.dir, res.pendingInitSynopsis);
+        }}
+        onImportProject={async (payload) => {
+          const res = await client.importLibraryProject(payload);
+          if (!res.canceled) {
+            const next = await client.fetchDesktopState(false);
+            setDesktopState(next);
+          }
+        }}
+        onOpenProject={async (projectDir) => {
+          await openDesktopProject(projectDir);
+        }}
+        onRenameProject={async (id, newTitle) => {
+          await client.renameLibraryProject(id, newTitle);
+          const next = await client.fetchDesktopState(false);
+          setDesktopState(next);
+        }}
+        onDeleteProject={async (id, deleteFiles) => {
+          await client.deleteLibraryProject(id, deleteFiles);
+          const next = await client.fetchDesktopState(false);
+          setDesktopState(next);
+        }}
+        onRevealPath={async (targetPath) => {
+          await client.revealPathInExplorer(targetPath);
+        }}
+        onOpenDependencySetup={() => {
+          setSetupRevisit(true);
+          setDesktopScreen('setup');
+        }}
+      />
+    );
+  }
+
+  const activeTab = tabs.find((t) => t.id === activeTabId) || null;
+  const isPaid = Boolean(
+    bootstrap?.quota?.isPaid ||
+      bootstrap?.config?.apiTier === 'paid' ||
+      bootstrap?.config?.apiTier === 'developer'
+  );
 
   return (
     <div
@@ -961,6 +1276,17 @@ export default function App() {
           setShowExport(true);
         }}
         onOpenSettings={() => setShowSettings(true)}
+        isDesktop={Boolean(desktopState?.isDesktop)}
+        projects={desktopState?.projects || []}
+        activeProjectDir={desktopState?.activeProjectDir || null}
+        onBackToLibrary={desktopState?.isDesktop ? handleBackToLibrary : undefined}
+        onSwitchProject={
+          desktopState?.isDesktop
+            ? (projectDir) => {
+                openDesktopProject(projectDir).catch(() => {});
+              }
+            : undefined
+        }
       />
 
       <main className="flex-1 min-h-0 overflow-hidden">
@@ -999,6 +1325,8 @@ export default function App() {
               activeBeat={bootstrap?.activeBeat ?? 1}
               theme={theme}
               focusMode={!leftOpen && !rightOpen}
+              autosaveEnabled={autosaveEnabled}
+              onToggleAutosave={() => setAutosaveEnabled((v) => !v)}
               onToggleFocusMode={() => {
                 if (!leftOpen && !rightOpen) {
                   setLeftOpen(true);
@@ -1054,6 +1382,10 @@ export default function App() {
                   onNewSession={() => client.startNewSession()}
                   onArchiveSession={() => client.archiveSession()}
                   onLoadSession={(filename) => client.loadSession(filename)}
+                  onOpenExport={() => {
+                    setExportInitialChapter(null);
+                    setShowExport(true);
+                  }}
                 />
               </Panel>
             </>
@@ -1082,6 +1414,8 @@ export default function App() {
       {showSettings && bootstrap && (
         <SettingsModal
           bootstrap={bootstrap}
+          autosaveEnabled={autosaveEnabled}
+          onToggleAutosave={() => setAutosaveEnabled((v) => !v)}
           onClose={() => setShowSettings(false)}
           onFetchApiKey={client.fetchApiKey}
           onProbeKey={client.probeGroqKey}

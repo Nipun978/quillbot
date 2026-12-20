@@ -588,12 +588,15 @@ export function FileExplorer({
         </div>
 
         {/* Prose Directives */}
-        {tree?.instructionsFile && (
+        {(tree?.instructionsFile || tree?.authorTasteFile) && (
           <div>
             <div className="px-1.5 py-1 text-[11px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
               Prose Directives
             </div>
-            {renderFileNodes([tree.instructionsFile])}
+            {renderFileNodes([
+              ...(tree.instructionsFile ? [tree.instructionsFile] : []),
+              ...(tree.authorTasteFile ? [tree.authorTasteFile] : [])
+            ])}
           </div>
         )}
 

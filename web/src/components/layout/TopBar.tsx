@@ -5,13 +5,14 @@ import {
   ChevronDown,
   Download,
   FileSearch,
+  FolderKanban,
   Moon,
   PanelLeft,
   PanelRight,
   Settings,
   Sun
 } from 'lucide-react';
-import { THEME_OPTIONS, isDarkTheme, type ThemeMode } from '../../types/ide';
+import { THEME_OPTIONS, isDarkTheme, type LibraryProjectSummary, type ThemeMode } from '../../types/ide';
 
 interface TopBarProps {
   projectTitle: string;
@@ -24,6 +25,11 @@ interface TopBarProps {
   onOpenQuickOpen: () => void;
   onOpenExport: () => void;
   onOpenSettings: () => void;
+  isDesktop?: boolean;
+  projects?: LibraryProjectSummary[];
+  activeProjectDir?: string | null;
+  onBackToLibrary?: () => void;
+  onSwitchProject?: (projectDir: string) => void;
 }
 
 export function TopBar({
@@ -36,21 +42,31 @@ export function TopBar({
   onToggleRight,
   onOpenQuickOpen,
   onOpenExport,
-  onOpenSettings
+  onOpenSettings,
+  isDesktop = false,
+  projects = [],
+  activeProjectDir = null,
+  onBackToLibrary,
+  onSwitchProject
 }: TopBarProps) {
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const projectMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!themeMenuOpen) return;
+    if (!themeMenuOpen && !projectMenuOpen) return;
     const handleClickOutside = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         setThemeMenuOpen(false);
       }
+      if (projectMenuRef.current && !projectMenuRef.current.contains(e.target as Node)) {
+        setProjectMenuOpen(false);
+      }
     };
     window.addEventListener('mousedown', handleClickOutside);
     return () => window.removeEventListener('mousedown', handleClickOutside);
-  }, [themeMenuOpen]);
+  }, [themeMenuOpen, projectMenuOpen]);
 
   const activeMeta = THEME_OPTIONS.find((t) => t.id === theme) || THEME_OPTIONS[0];
   const darkThemes = THEME_OPTIONS.filter((t) => t.group === 'dark');
@@ -74,15 +90,87 @@ export function TopBar({
         </button>
 
         <div className="flex items-center gap-2 min-w-0">
+          {isDesktop && onBackToLibrary && (
+            <button
+              type="button"
+              onClick={onBackToLibrary}
+              title="Back to Workspace Library Hub"
+              className="p-1.5 rounded-md transition-colors hover:bg-[var(--bg-hover)] shrink-0"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              <FolderKanban className="w-4 h-4" />
+            </button>
+          )}
           <span
             className="w-6 h-6 rounded-md flex items-center justify-center font-bold text-xs shadow-sm shrink-0"
             style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
           >
             <BookOpen className="w-3.5 h-3.5" />
           </span>
-          <span className="font-semibold text-sm tracking-tight truncate">
-            {projectTitle || 'Untitled Novel'}
-          </span>
+          {isDesktop && onSwitchProject && projects.length > 0 ? (
+            <div className="relative min-w-0" ref={projectMenuRef}>
+              <button
+                type="button"
+                onClick={() => setProjectMenuOpen((v) => !v)}
+                className="flex items-center gap-1.5 px-1.5 py-1 rounded-md hover:bg-[var(--bg-hover)] min-w-0"
+                title="Switch novel project"
+              >
+                <span className="font-semibold text-sm tracking-tight truncate">
+                  {projectTitle || 'Untitled Novel'}
+                </span>
+                <ChevronDown className="w-3.5 h-3.5 shrink-0 opacity-70" />
+              </button>
+              {projectMenuOpen && (
+                <div
+                  className="absolute left-0 mt-1.5 w-64 rounded-xl border shadow-xl p-1.5 z-50"
+                  style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+                >
+                  <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                    Workspace Library Novels
+                  </div>
+                  <div className="max-h-60 overflow-y-auto space-y-0.5">
+                    {projects.map((p) => {
+                      const isCurrent = activeProjectDir && p.dir === activeProjectDir;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => {
+                            setProjectMenuOpen(false);
+                            if (!isCurrent) onSwitchProject(p.dir);
+                          }}
+                          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs text-left hover:bg-[var(--bg-hover)]"
+                        >
+                          <span className="truncate">{p.title}</span>
+                          {isCurrent && <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-hover)' }} />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {onBackToLibrary && (
+                    <div className="mt-1 pt-1 border-t" style={{ borderColor: 'var(--border)' }}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setProjectMenuOpen(false);
+                          onBackToLibrary();
+                        }}
+                        className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium hover:bg-[var(--bg-hover)]"
+                        style={{ color: 'var(--accent-hover)' }}
+                      >
+                        <FolderKanban className="w-3.5 h-3.5" />
+                        Open Workspace Library Hub
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : (
+            <span className="font-semibold text-sm tracking-tight truncate">
+              {projectTitle || 'Untitled Novel'}
+            </span>
+          )}
         </div>
       </div>
 

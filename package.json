@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "description": "Interactive CLI Story Writing Agent with Local Hybrid RAG and Groq Inference",
   "type": "module",
+  "main": "electron/main.cjs",
   "bin": {
     "quillbot": "./bin/quillbot.js"
   },
@@ -12,8 +13,14 @@
   "scripts": {
     "start": "node ./bin/quillbot.js",
     "ui": "node ./bin/quillbot.js ui",
+    "ui:install": "npm --prefix web install",
     "ui:build": "npm --prefix web run build",
     "ui:dev": "node ./src/server/devRunner.js",
+    "setup": "npm install && npm --prefix web install && npm --prefix web run build",
+    "desktop": "electron .",
+    "desktop:dev": "node ./scripts/devDesktop.js",
+    "desktop:pack": "npm run ui:build && electron-builder --win --dir",
+    "desktop:build": "npm run ui:build && electron-builder --win",
     "test": "node --test --test-concurrency=1 test/"
   },
   "dependencies": {
@@ -30,5 +37,9 @@
     "marked-terminal": "^7.2.0",
     "ora": "^8.1.0",
     "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "electron": "^41.7.1",
+    "electron-builder": "^26.18.0"
   }
 }

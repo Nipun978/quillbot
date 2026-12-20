@@ -1,4 +1,4 @@
-import { Range } from '@codemirror/state';
+import { type EditorState, Range, StateField } from '@codemirror/state';
 import {
   Decoration,
   type DecorationSet,
@@ -293,3 +293,274 @@ export function obsidianLivePreviewExtension() {
     }
   );
 }
+
+type TableAlign = 'left' | 'center' | 'right';
+
+interface ParsedTableBlock {
+  from: number;
+  to: number;
+  rawText: string;
+  headers: string[];
+  alignments: TableAlign[];
+  rows: string[][];
+  headerLineFrom: number;
+  rowLineFroms: number[];
+}
+
+function splitTableCells(lineText: string): string[] {
+  let trimmed = lineText.trim();
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith('|')) trimmed = trimmed.slice(0, -1);
+  const cells: string[] = [];
+  let cur = '';
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === '\\' && i + 1 < trimmed.length && trimmed[i + 1] === '|') {
+      cur += '|';
+      i++;
+      continue;
+    }
+    if (ch === '|') {
+      cells.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function isTableDelimiterLine(lineText: string): TableAlign[] | null {
+  const trimmed = lineText.trim();
+  if (!trimmed.includes('|')) return null;
+  const cells = splitTableCells(trimmed);
+  if (cells.length === 0) return null;
+  const alignments: TableAlign[] = [];
+  for (const cell of cells) {
+    if (!/^:?-{2,}:?$/.test(cell)) return null;
+    if (cell.startsWith(':') && cell.endsWith(':')) alignments.push('center');
+    else if (cell.endsWith(':')) alignments.push('right');
+    else alignments.push('left');
+  }
+  return alignments;
+}
+
+function appendFormattedCellContent(parent: HTMLElement, text: string) {
+  const tokenRe = /(\*\*[^*]+\*\*|__[^_]+__|\*[^*]+\*|~~[^~]+~~|==[^=]+==|`[^`]+`|\[[^\]]+\]\([^)\s]+\))/g;
+  let lastIdx = 0;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(text)) !== null) {
+    if (m.index > lastIdx) {
+      parent.appendChild(document.createTextNode(text.slice(lastIdx, m.index)));
+    }
+    const tok = m[0];
+    if (tok.startsWith('**') || tok.startsWith('__')) {
+      const el = document.createElement('strong');
+      el.textContent = tok.slice(2, -2);
+      parent.appendChild(el);
+    } else if (tok.startsWith('~~')) {
+      const el = document.createElement('del');
+      el.textContent = tok.slice(2, -2);
+      parent.appendChild(el);
+    } else if (tok.startsWith('==')) {
+      const el = document.createElement('mark');
+      el.className = 'cm-live-highlight';
+      el.textContent = tok.slice(2, -2);
+      parent.appendChild(el);
+    } else if (tok.startsWith('`')) {
+      const el = document.createElement('code');
+      el.className = 'cm-live-code';
+      el.textContent = tok.slice(1, -1);
+      parent.appendChild(el);
+    } else if (tok.startsWith('*')) {
+      const el = document.createElement('em');
+      el.textContent = tok.slice(1, -1);
+      parent.appendChild(el);
+    } else if (tok.startsWith('[')) {
+      const linkMatch = tok.match(/^\[([^\]]+)\]\(([^)\s]+)\)$/);
+      if (linkMatch) {
+        const a = document.createElement('a');
+        a.className = 'cm-live-link';
+        a.textContent = linkMatch[1];
+        a.href = linkMatch[2];
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        parent.appendChild(a);
+      } else {
+        parent.appendChild(document.createTextNode(tok));
+      }
+    }
+    lastIdx = m.index + tok.length;
+  }
+  if (lastIdx < text.length) {
+    parent.appendChild(document.createTextNode(text.slice(lastIdx)));
+  }
+}
+
+class TableWidget extends WidgetType {
+  constructor(private table: ParsedTableBlock) {
+    super();
+  }
+  eq(other: TableWidget) {
+    return (
+      this.table.rawText === other.table.rawText &&
+      this.table.from === other.table.from &&
+      this.table.to === other.table.to
+    );
+  }
+  toDOM(view: EditorView) {
+    const wrap = document.createElement('div');
+    wrap.className = 'cm-live-table-wrap';
+    wrap.title = 'Click any row to edit Markdown table';
+
+    const tableEl = document.createElement('table');
+    tableEl.className = 'cm-live-table';
+
+    const thead = document.createElement('thead');
+    const headTr = document.createElement('tr');
+    headTr.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      view.dispatch({
+        selection: { anchor: this.table.headerLineFrom },
+        effects: EditorView.scrollIntoView(this.table.headerLineFrom, { y: 'nearest' })
+      });
+      view.focus();
+    });
+
+    const colCount = Math.max(this.table.headers.length, this.table.alignments.length);
+    for (let c = 0; c < colCount; c++) {
+      const th = document.createElement('th');
+      th.style.textAlign = this.table.alignments[c] || 'left';
+      appendFormattedCellContent(th, this.table.headers[c] || '');
+      headTr.appendChild(th);
+    }
+    thead.appendChild(headTr);
+    tableEl.appendChild(thead);
+
+    if (this.table.rows.length > 0) {
+      const tbody = document.createElement('tbody');
+      this.table.rows.forEach((rowCells, rIdx) => {
+        const tr = document.createElement('tr');
+        const targetPos = this.table.rowLineFroms[rIdx] ?? this.table.headerLineFrom;
+        tr.addEventListener('mousedown', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          view.dispatch({
+            selection: { anchor: targetPos },
+            effects: EditorView.scrollIntoView(targetPos, { y: 'nearest' })
+          });
+          view.focus();
+        });
+        for (let c = 0; c < colCount; c++) {
+          const td = document.createElement('td');
+          td.style.textAlign = this.table.alignments[c] || 'left';
+          appendFormattedCellContent(td, rowCells[c] || '');
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      });
+      tableEl.appendChild(tbody);
+    }
+
+    wrap.appendChild(tableEl);
+    return wrap;
+  }
+  ignoreEvent() {
+    return true;
+  }
+}
+
+function buildTableDecorations(state: EditorState): DecorationSet {
+  const doc = state.doc;
+  const totalLines = doc.lines;
+  const decos: Range<Decoration>[] = [];
+  let inFence = false;
+
+  const selectionOverlapsRange = (from: number, to: number) => {
+    for (const range of state.selection.ranges) {
+      if (range.from <= to && range.to >= from) return true;
+    }
+    return false;
+  };
+
+  let ln = 1;
+  while (ln <= totalLines) {
+    const line = doc.line(ln);
+    if (/^\s*```/.test(line.text)) {
+      inFence = !inFence;
+      ln++;
+      continue;
+    }
+    if (inFence) {
+      ln++;
+      continue;
+    }
+
+    if (ln + 1 <= totalLines && line.text.includes('|')) {
+      const nextLine = doc.line(ln + 1);
+      const alignments = isTableDelimiterLine(nextLine.text);
+      if (alignments) {
+        const headers = splitTableCells(line.text);
+        if (headers.length >= 1 && (headers.length === alignments.length || line.text.trim().startsWith('|'))) {
+          const rows: string[][] = [];
+          const rowLineFroms: number[] = [];
+          let endLine = nextLine;
+          let scan = ln + 2;
+          while (scan <= totalLines) {
+            const rowLine = doc.line(scan);
+            if (!rowLine.text.trim() || !rowLine.text.includes('|') || /^\s*```/.test(rowLine.text)) {
+              break;
+            }
+            rows.push(splitTableCells(rowLine.text));
+            rowLineFroms.push(rowLine.from);
+            endLine = rowLine;
+            scan++;
+          }
+
+          const from = line.from;
+          const to = endLine.to;
+          if (!selectionOverlapsRange(from, to)) {
+            const rawText = doc.sliceString(from, to);
+            decos.push(
+              Decoration.replace({
+                widget: new TableWidget({
+                  from,
+                  to,
+                  rawText,
+                  headers,
+                  alignments,
+                  rows,
+                  headerLineFrom: line.from,
+                  rowLineFroms
+                }),
+                block: true
+              }).range(from, to)
+            );
+          }
+
+          ln = scan;
+          continue;
+        }
+      }
+    }
+
+    ln++;
+  }
+
+  return Decoration.set(decos, true);
+}
+
+export const markdownTableField = StateField.define<DecorationSet>({
+  create(state) {
+    return buildTableDecorations(state);
+  },
+  update(decorations, tr) {
+    if (tr.docChanged || tr.selection) {
+      return buildTableDecorations(tr.state);
+    }
+    return decorations;
+  },
+  provide: (f) => EditorView.decorations.from(f)
+});

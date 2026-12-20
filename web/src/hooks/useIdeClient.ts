@@ -3,6 +3,9 @@ import type {
   ArchivedSessionSummary,
   BootstrapState,
   ConversationSession,
+  DependencyCheckStatus,
+  DesktopState,
+  LibraryProjectSummary,
   QuotaDashboard,
   WorkspaceTree
 } from '../types/ide';
@@ -102,10 +105,10 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
   );
 
   const saveFile = useCallback(
-    (relPath: string, content: string, sync = true) =>
+    (relPath: string, content: string, sync = true, reason: 'manual' | 'autosave' = 'manual') =>
       apiJson<{ path: string; wordCount: number; mtimeMs: number; backupPath: string | null }>('/api/file', {
         method: 'PUT',
-        body: JSON.stringify({ path: relPath, content, sync })
+        body: JSON.stringify({ path: relPath, content, sync, reason })
       }),
     []
   );
@@ -227,6 +230,186 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
     []
   );
 
+  // Desktop Workspace Library & Dependency Setup APIs
+  const fetchDesktopState = useCallback(
+    (checkDeps = false) =>
+      apiJson<DesktopState>(checkDeps ? '/api/desktop/state?checkDeps=1' : '/api/desktop/state'),
+    []
+  );
+
+  const fetchDesktopDependencies = useCallback(
+    (opts?: { probeGroq?: boolean; ollamaUrl?: string; embeddingModel?: string }) => {
+      const params = new URLSearchParams();
+      if (opts?.probeGroq) params.set('probeGroq', '1');
+      if (opts?.ollamaUrl) params.set('ollamaUrl', opts.ollamaUrl);
+      if (opts?.embeddingModel) params.set('embeddingModel', opts.embeddingModel);
+      const q = params.toString();
+      return apiJson<DependencyCheckStatus>(`/api/desktop/dependencies${q ? `?${q}` : ''}`);
+    },
+    []
+  );
+
+  const probeDesktopGroqKey = useCallback(
+    (apiKey: string, save = true) =>
+      apiJson<{
+        valid: boolean;
+        tier?: string;
+        limits?: { tpm: number; rpd: number; rpm: number; tpd: number };
+        error?: string;
+      }>('/api/desktop/dependencies/probe-groq', {
+        method: 'POST',
+        body: JSON.stringify({ apiKey, save })
+      }),
+    []
+  );
+
+  const runDesktopDependencySetup = useCallback(
+    (payload: {
+      installOllama?: boolean;
+      pullModel?: boolean;
+      warmReranker?: boolean;
+      ollamaUrl?: string;
+      embeddingModel?: string;
+      groqApiKey?: string;
+      skipOllama?: boolean;
+    }) =>
+      apiJson<{
+        ok: boolean;
+        ready: boolean;
+        dependencyStatus: DependencyCheckStatus;
+        state: DesktopState;
+      }>('/api/desktop/dependencies/setup', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const completeDesktopSetup = useCallback(
+    (skippedOllama = false) =>
+      apiJson<DesktopState>('/api/desktop/dependencies/complete', {
+        method: 'POST',
+        body: JSON.stringify({ skippedOllama })
+      }),
+    []
+  );
+
+  const pickWorkspaceLibrary = useCallback(
+    (title?: string) =>
+      apiJson<{
+        canceled: boolean;
+        libraryDir?: string;
+        projects?: LibraryProjectSummary[];
+        recentLibraries?: string[];
+      }>('/api/desktop/library/pick', {
+        method: 'POST',
+        body: JSON.stringify({ title })
+      }),
+    []
+  );
+
+  const selectWorkspaceLibrary = useCallback(
+    (libraryDir: string) =>
+      apiJson<{
+        libraryDir: string;
+        projects: LibraryProjectSummary[];
+        recentLibraries: string[];
+      }>('/api/desktop/library/select', {
+        method: 'POST',
+        body: JSON.stringify({ libraryDir })
+      }),
+    []
+  );
+
+  const fetchLibraryProjects = useCallback(
+    () => apiJson<{ libraryDir: string; projects: LibraryProjectSummary[] }>('/api/desktop/projects'),
+    []
+  );
+
+  const createLibraryProject = useCallback(
+    (payload: {
+      libraryDir?: string;
+      title: string;
+      writingStyle?: string;
+      reasoningEffort?: 'low' | 'medium' | 'high';
+      synopsis?: string;
+      autoLaunchInit?: boolean;
+      openNow?: boolean;
+    }) =>
+      apiJson<{
+        project: LibraryProjectSummary;
+        opened: boolean;
+        pendingInitSynopsis: string;
+      }>('/api/desktop/projects/create', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const importLibraryProject = useCallback(
+    (payload: { libraryDir?: string; sourceDir?: string; pickFolder?: boolean; copyIntoLibrary?: boolean }) =>
+      apiJson<{ canceled: boolean; project?: LibraryProjectSummary }>('/api/desktop/projects/import', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const openLibraryProject = useCallback(
+    (projectDir: string, libraryDir?: string) =>
+      apiJson<{ ok: boolean; projectDir: string; pendingInitSynopsis: string }>('/api/desktop/projects/open', {
+        method: 'POST',
+        body: JSON.stringify({ projectDir, libraryDir })
+      }),
+    []
+  );
+
+  const closeLibraryProject = useCallback(
+    () => apiJson<{ ok: boolean }>('/api/desktop/projects/close', { method: 'POST' }),
+    []
+  );
+
+  const renameLibraryProject = useCallback(
+    (id: string, title: string, libraryDir?: string) =>
+      apiJson<{ project: LibraryProjectSummary }>(`/api/desktop/projects/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ title, libraryDir })
+      }),
+    []
+  );
+
+  const deleteLibraryProject = useCallback(
+    (id: string, deleteFiles = false, libraryDir?: string) => {
+      const params = new URLSearchParams();
+      if (deleteFiles) params.set('deleteFiles', '1');
+      if (libraryDir) params.set('libraryDir', libraryDir);
+      return apiJson<{ removedId: string; deletedFiles: boolean }>(
+        `/api/desktop/projects/${encodeURIComponent(id)}?${params.toString()}`,
+        { method: 'DELETE' }
+      );
+    },
+    []
+  );
+
+  const revealPathInExplorer = useCallback(
+    (path: string) =>
+      apiJson<{ ok: boolean }>('/api/desktop/reveal', {
+        method: 'POST',
+        body: JSON.stringify({ path })
+      }),
+    []
+  );
+
+  const saveGlobalDefaults = useCallback(
+    (payload: Record<string, unknown>) =>
+      apiJson<{ ok: boolean; hasGroqApiKey: boolean; apiTier: string }>('/api/desktop/global-config', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
   return {
     wsConnected,
     sendWs,
@@ -247,7 +430,23 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
     exportManuscript,
     startNewSession,
     archiveSession,
-    loadSession
+    loadSession,
+    fetchDesktopState,
+    fetchDesktopDependencies,
+    probeDesktopGroqKey,
+    runDesktopDependencySetup,
+    completeDesktopSetup,
+    pickWorkspaceLibrary,
+    selectWorkspaceLibrary,
+    fetchLibraryProjects,
+    createLibraryProject,
+    importLibraryProject,
+    openLibraryProject,
+    closeLibraryProject,
+    renameLibraryProject,
+    deleteLibraryProject,
+    revealPathInExplorer,
+    saveGlobalDefaults
   };
 }
 

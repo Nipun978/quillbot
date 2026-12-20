@@ -498,6 +498,12 @@ test('Requirement 5: QuotaManager getDashboardData formats structured quota numb
     assert.equal(largeModelData.usedRpm, 1);
     assert.equal(largeModelData.remainingRpm, 29); // 30 - 1
     assert.equal(largeModelData.remainingRpd, 950);
+
+    // Unified single daily usage left percentage (bottleneck across TPD/RPD)
+    assert.equal(dashboard.isUncapped, false);
+    assert.equal(dashboard.bottleneckModel, 'openai/gpt-oss-120b');
+    assert.equal(dashboard.bottleneckMetric, 'RPD');
+    assert.equal(dashboard.dailyRemainingPct, 95);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

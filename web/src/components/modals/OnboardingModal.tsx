@@ -26,14 +26,6 @@ interface OnboardingModalProps {
   onLaunchInit: () => void;
 }
 
-const CREATIVITY_OPTIONS = [
-  { value: 'off', label: 'Off (0.1) — Strict / Literal execution, zero extrapolation' },
-  { value: 'low', label: 'Low (0.3) — Guided fidelity, minimal sensory embellishment' },
-  { value: 'balanced', label: 'Balanced (0.5) — Recommended: Grounded sensory textures & depth' },
-  { value: 'expressive', label: 'Expressive (0.7) — Rich atmospheric cadence & sensory detail' },
-  { value: 'highly expressive', label: 'Highly Expressive (0.9) — Maximum lyrical atmosphere' }
-];
-
 export function OnboardingModal({
   bootstrap,
   onClose,
@@ -53,9 +45,6 @@ export function OnboardingModal({
   const [autoEnhanceStyle, setAutoEnhanceStyle] = useState(!cfg.enhancedWritingStyle);
   const [reasoningEffort, setReasoningEffort] = useState<'low' | 'medium' | 'high'>(
     cfg.generation?.defaultReasoningEffort || 'medium'
-  );
-  const [planningCreativity, setPlanningCreativity] = useState(
-    cfg.generation?.planningCreativity || cfg.defaultPlanningCreativity || 'balanced'
   );
   const [ollamaUrl, setOllamaUrl] = useState(cfg.ollama?.baseUrl || 'http://127.0.0.1:11434');
   const [embeddingModel, setEmbeddingModel] = useState(
@@ -145,8 +134,8 @@ export function OnboardingModal({
         },
         generation: {
           defaultReasoningEffort: isPaid ? reasoningEffort : reasoningEffort === 'high' ? 'medium' : reasoningEffort,
-          defaultPlanningCreativity: planningCreativity,
-          planningCreativity,
+          defaultPlanningCreativity: 'balanced',
+          planningCreativity: 'balanced',
           enableContinuityCritic: cfg.generation?.enableContinuityCritic ?? true
         }
       };
@@ -334,38 +323,20 @@ export function OnboardingModal({
           </div>
 
           {/* Generation & Reasoning */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div className="space-y-1">
-              <label className="font-semibold">Planning Creativity</label>
-              <select
-                value={planningCreativity}
-                onChange={(e) => setPlanningCreativity(e.target.value)}
-                className="w-full rounded-md border px-3 py-2 outline-none focus:border-[var(--accent)]"
-                style={{ background: 'var(--bg-input)', borderColor: 'var(--border)' }}
-              >
-                {CREATIVITY_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="space-y-1">
-              <label className="font-semibold">Reasoning Effort</label>
-              <select
-                value={reasoningEffort}
-                onChange={(e) => setReasoningEffort(e.target.value as 'low' | 'medium' | 'high')}
-                className="w-full rounded-md border px-3 py-2 outline-none focus:border-[var(--accent)]"
-                style={{ background: 'var(--bg-input)', borderColor: 'var(--border)' }}
-              >
-                <option value="low">Low (faster, concise thoughts)</option>
-                <option value="medium">Medium (balanced continuity)</option>
-                <option value="high" disabled={!isPaid}>
-                  High {isPaid ? '(deep paid-tier reasoning)' : '(Paid tier only)'}
-                </option>
-              </select>
-            </div>
+          <div className="space-y-1">
+            <label className="font-semibold">Reasoning Effort</label>
+            <select
+              value={reasoningEffort}
+              onChange={(e) => setReasoningEffort(e.target.value as 'low' | 'medium' | 'high')}
+              className="w-full rounded-md border px-3 py-2 outline-none focus:border-[var(--accent)]"
+              style={{ background: 'var(--bg-input)', borderColor: 'var(--border)' }}
+            >
+              <option value="low">Low (faster, concise thoughts)</option>
+              <option value="medium">Medium (balanced continuity)</option>
+              <option value="high" disabled={!isPaid}>
+                High {isPaid ? '(deep paid-tier reasoning)' : '(Paid tier only)'}
+              </option>
+            </select>
           </div>
 
           {/* Ollama */}

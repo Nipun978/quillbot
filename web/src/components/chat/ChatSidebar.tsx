@@ -5,17 +5,26 @@ import {
   Activity,
   Archive,
   AtSign,
+  BookOpen,
   Check,
   ChevronDown,
+  ChevronUp,
   Clock,
+  Download,
   FileCode2,
   FolderOpen,
   History,
+  ListChecks,
   Loader2,
+  MessageCircleQuestion,
   MessageSquarePlus,
+  PenTool,
   Send,
   Slash,
+  Sparkles,
   Square,
+  UserPlus,
+  Wrench,
   X
 } from 'lucide-react';
 import type {
@@ -30,6 +39,7 @@ import type {
   WorkspaceFileNode,
   WorkspaceTree
 } from '../../types/ide';
+import { AgentPlanCard } from './AgentPlanCard';
 import { PromptCard } from './PromptCard';
 import { ReviewCard } from './ReviewCard';
 
@@ -92,7 +102,84 @@ interface ChatSidebarProps {
   onNewSession: () => void;
   onArchiveSession: () => void;
   onLoadSession: (filename: string) => void;
+  onOpenExport?: () => void;
 }
+
+interface QuickActionDef {
+  id: string;
+  label: string;
+  shortLabel: string;
+  description: string;
+  icon: typeof Sparkles;
+  mode: 'prefill' | 'command' | 'export';
+  value: string;
+}
+
+const QUICK_ACTIONS: QuickActionDef[] = [
+  {
+    id: 'plan-write',
+    label: 'Plan & Write Chapter',
+    shortLabel: 'Plan & Write',
+    description: 'Describe a chapter premise; Quillbot plans, clarifies & drafts beat-by-beat',
+    icon: Sparkles,
+    mode: 'prefill',
+    value: 'I want to have a chapter where '
+  },
+  {
+    id: 'plan-chapter',
+    label: 'Plan a Chapter',
+    shortLabel: 'Plan',
+    description: 'Draft or edit beat blueprints for a chapter',
+    icon: ListChecks,
+    mode: 'command',
+    value: '/plan'
+  },
+  {
+    id: 'write-chapter',
+    label: 'Write a Chapter',
+    shortLabel: 'Write',
+    description: 'Draft or revise chapter prose beat-by-beat',
+    icon: PenTool,
+    mode: 'command',
+    value: '/write'
+  },
+  {
+    id: 'add-character',
+    label: 'Add Character / Lore',
+    shortLabel: '+ Character',
+    description: 'Add a new character or lore entry to Story Bible',
+    icon: UserPlus,
+    mode: 'prefill',
+    value: 'Add a new character to story-bible/characters.md: '
+  },
+  {
+    id: 'edit-bible',
+    label: 'Edit Story Bible',
+    shortLabel: 'Edit Bible',
+    description: 'Safely update characters, locations, or world lore',
+    icon: Wrench,
+    mode: 'prefill',
+    value: 'Edit story-bible/characters.md to '
+  },
+  {
+    id: 'ask-story',
+    label: 'Ask About Story',
+    shortLabel: 'Ask Story',
+    description: 'Query canon, continuity, or manuscript progress',
+    icon: MessageCircleQuestion,
+    mode: 'prefill',
+    value: 'In our story so far, '
+  },
+  {
+    id: 'export-ms',
+    label: 'Export Manuscript',
+    shortLabel: 'Export',
+    description: 'Compile clean .md or .txt chapters for reading',
+    icon: Download,
+    mode: 'export',
+    value: '/export'
+  }
+];
 
 export function ChatSidebar({
   timeline,
@@ -118,19 +205,21 @@ export function ChatSidebar({
   onOpenFileCitation,
   onNewSession,
   onArchiveSession,
-  onLoadSession
+  onLoadSession,
+  onOpenExport
 }: ChatSidebarProps) {
   const [inputText, setInputText] = useState('');
   const [includeActiveFile, setIncludeActiveFile] = useState(false);
   const [includeSelection, setIncludeSelection] = useState(true);
   const [mentionedFiles, setMentionedFiles] = useState<string[]>([]);
   const [showSessionMenu, setShowSessionMenu] = useState(false);
-  const [showRateLimits, setShowRateLimits] = useState(false);
+  const [showQuickBar, setShowQuickBar] = useState(false);
   const [slashIdx, setSlashIdx] = useState(0);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionIdx, setMentionIdx] = useState(0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const sessionMenuRef = useRef<HTMLDivElement | null>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
     if (!showSessionMenu) return;
@@ -158,9 +247,11 @@ export function ChatSidebar({
     el.scrollTop = el.scrollHeight;
   }, [timeline.length, pendingPrompt?.requestId, pendingReview?.requestId, spinnerText, cooldown?.remaining]);
 
-  const allFiles = useMemo(() => {
+  const attachableFiles = useMemo(() => {
     if (!tree) return [];
-    return flattenFilePaths(tree.rawTree);
+    return flattenFilePaths(tree.rawTree).filter((p) =>
+      /^project\/chapter-\d+\/(chapter|plan)\.(md|txt)$/i.test(p.replace(/\\/g, '/'))
+    );
   }, [tree]);
 
   const showSlashMenu = inputText.startsWith('/') && !inputText.includes(' ');
@@ -174,8 +265,8 @@ export function ChatSidebar({
   const mentionMatches = useMemo(() => {
     if (mentionQuery === null) return [];
     const q = mentionQuery.toLowerCase();
-    return allFiles.filter((p) => p.toLowerCase().includes(q)).slice(0, 8);
-  }, [mentionQuery, allFiles]);
+    return attachableFiles.filter((p) => p.toLowerCase().includes(q)).slice(0, 8);
+  }, [mentionQuery, attachableFiles]);
 
   const handleInputChange = (val: string) => {
     setInputText(val);
@@ -209,10 +300,22 @@ export function ChatSidebar({
     const trimmed = inputText.trim();
     if (!trimmed || isRunning) return;
 
+    const mergedMentions = [...mentionedFiles];
+    const inlineAtMatches = trimmed.matchAll(/(?:^|\s)@([^\s,;:!?]+)/g);
+    for (const m of inlineAtMatches) {
+      let cand = m[1].replace(/\\/g, '/').replace(/^\/+/, '');
+      if (/^chapter-\d+\/(chapter|plan)\.(md|txt)$/i.test(cand)) {
+        cand = `project/${cand}`;
+      }
+      if (attachableFiles.includes(cand) && !mergedMentions.includes(cand)) {
+        mergedMentions.push(cand);
+      }
+    }
+
     const hasContext =
       (includeActiveFile && activeTab && !activeTab.specialKind) ||
       (includeSelection && selection && selection.text.trim()) ||
-      mentionedFiles.length > 0;
+      mergedMentions.length > 0;
 
     onSendMessage(
       trimmed,
@@ -224,12 +327,39 @@ export function ChatSidebar({
                 ? { path: activeTab.path, content: activeTab.content }
                 : null,
             selection: includeSelection ? selection : null,
-            mentionedFiles
+            mentionedFiles: mergedMentions
           }
         : null
     );
     setInputText('');
     setMentionQuery(null);
+    setMentionedFiles([]);
+  };
+
+  const handleQuickAction = (qa: QuickActionDef) => {
+    if (isRunning) return;
+    if (qa.mode === 'export') {
+      if (onOpenExport) {
+        onOpenExport();
+      } else {
+        onSendMessage('/export', null);
+      }
+      return;
+    }
+    if (qa.mode === 'command') {
+      onSendMessage(qa.value, null);
+      return;
+    }
+    setInputText(qa.value);
+    setMentionQuery(null);
+    requestAnimationFrame(() => {
+      const el = composerInputRef.current;
+      if (el) {
+        el.focus();
+        const len = qa.value.length;
+        el.setSelectionRange(len, len);
+      }
+    });
   };
 
   return (
@@ -351,7 +481,53 @@ export function ChatSidebar({
 
       {/* Chat & Workflow Stream */}
       <div ref={scrollRef} className="flex-1 overflow-y-auto p-3 space-y-3">
+        {timeline.length === 0 && !isRunning && !pendingPrompt && !pendingReview && (
+          <div className="space-y-3 py-2">
+            <div className="space-y-1 px-0.5">
+              <div className="flex items-center gap-1.5 text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
+                <BookOpen className="w-3.5 h-3.5" style={{ color: 'var(--accent-hover)' }} />
+                <span>Autonomous Story Agent</span>
+              </div>
+              <p className="text-[11px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                Ask anything in plain English or pick a quick action below — Quillbot plans, confirms with you, and executes beat-by-beat.
+              </p>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              {QUICK_ACTIONS.map((qa) => {
+                const Icon = qa.icon;
+                return (
+                  <button
+                    key={qa.id}
+                    type="button"
+                    disabled={isRunning}
+                    onClick={() => handleQuickAction(qa)}
+                    className={`text-left rounded-lg border p-2.5 space-y-1 transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-45 ${
+                      qa.id === 'plan-write' ? 'col-span-2' : ''
+                    }`}
+                    style={{
+                      background: qa.id === 'plan-write' ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                      borderColor: qa.id === 'plan-write' ? 'var(--accent)' : 'var(--border)'
+                    }}
+                  >
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                      <Icon className="w-3.5 h-3.5 shrink-0" style={{ color: qa.id === 'plan-write' ? 'var(--accent-hover)' : 'var(--cyan)' }} />
+                      <span className="truncate">{qa.label}</span>
+                    </div>
+                    <div className="text-[10px] leading-snug line-clamp-2" style={{ color: 'var(--text-secondary)' }}>
+                      {qa.description}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {timeline.map((item) => {
+          if (item.kind === 'agent-plan' && item.agentPlan) {
+            return <AgentPlanCard key={item.id} plan={item.agentPlan} />;
+          }
+
           if (item.kind === 'user') {
             return (
               <div key={item.id} className="flex flex-col items-end gap-1">
@@ -539,6 +715,53 @@ export function ChatSidebar({
 
       {/* Composer */}
       <div className="p-2.5 border-t space-y-2 shrink-0 relative" style={{ borderColor: 'var(--border)' }}>
+        {/* Compact Quick Actions Strip when conversation has started */}
+        {timeline.length > 0 && (
+          <div className="space-y-1.5">
+            <button
+              type="button"
+              onClick={() => setShowQuickBar((v) => !v)}
+              className="inline-flex items-center gap-1 text-[10px] font-medium px-1.5 py-0.5 rounded border hover:bg-[var(--bg-hover)]"
+              style={{
+                background: 'var(--bg-elevated)',
+                borderColor: 'var(--border)',
+                color: 'var(--text-secondary)'
+              }}
+            >
+              <Sparkles className="w-2.5 h-2.5" style={{ color: 'var(--accent-hover)' }} />
+              <span>Quick Actions</span>
+              {showQuickBar ? <ChevronDown className="w-2.5 h-2.5" /> : <ChevronUp className="w-2.5 h-2.5" />}
+            </button>
+            {showQuickBar && (
+              <div className="flex flex-wrap gap-1">
+                {QUICK_ACTIONS.map((qa) => {
+                  const Icon = qa.icon;
+                  return (
+                    <button
+                      key={qa.id}
+                      type="button"
+                      disabled={isRunning}
+                      onClick={() => {
+                        handleQuickAction(qa);
+                        setShowQuickBar(false);
+                      }}
+                      title={qa.description}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded border text-[10px] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                      style={{
+                        background: 'var(--bg-elevated)',
+                        borderColor: 'var(--border)',
+                        color: 'var(--text-primary)'
+                      }}
+                    >
+                      <Icon className="w-2.5 h-2.5" style={{ color: 'var(--cyan)' }} />
+                      <span>{qa.shortLabel}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
         {/* Slash Autocomplete Menu */}
         {showSlashMenu && slashMatches.length > 0 && (
           <div
@@ -565,26 +788,32 @@ export function ChatSidebar({
           </div>
         )}
 
-        {/* @File Mention Autocomplete */}
-        {mentionQuery !== null && mentionMatches.length > 0 && (
+        {/* @File Mention Autocomplete (Chapters & Plans only) */}
+        {mentionQuery !== null && (
           <div
             className="absolute left-2.5 right-2.5 bottom-full mb-1 rounded-lg border shadow-2xl max-h-48 overflow-y-auto z-40 p-1"
             style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
           >
-            {mentionMatches.map((filePath, idx) => (
-              <button
-                key={filePath}
-                type="button"
-                onClick={() => applyMention(filePath)}
-                className="w-full text-left px-2.5 py-1 rounded text-xs flex items-center gap-2 hover:bg-[var(--bg-hover)]"
-                style={{
-                  background: idx === mentionIdx ? 'var(--accent-soft)' : 'transparent'
-                }}
-              >
-                <AtSign className="w-3 h-3 shrink-0" style={{ color: 'var(--accent-hover)' }} />
-                <span className="truncate">{filePath}</span>
-              </button>
-            ))}
+            {mentionMatches.length > 0 ? (
+              mentionMatches.map((filePath, idx) => (
+                <button
+                  key={filePath}
+                  type="button"
+                  onClick={() => applyMention(filePath)}
+                  className="w-full text-left px-2.5 py-1 rounded text-xs flex items-center gap-2 hover:bg-[var(--bg-hover)]"
+                  style={{
+                    background: idx === mentionIdx ? 'var(--accent-soft)' : 'transparent'
+                  }}
+                >
+                  <AtSign className="w-3 h-3 shrink-0" style={{ color: 'var(--accent-hover)' }} />
+                  <span className="truncate">{filePath}</span>
+                </button>
+              ))
+            ) : (
+              <div className="px-2.5 py-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                No matching chapter or plan files (only chapter &amp; plan files can be attached with @).
+              </div>
+            )}
           </div>
         )}
 
@@ -648,6 +877,7 @@ export function ChatSidebar({
           style={{ background: 'var(--bg-input)', borderColor: 'var(--border-strong)' }}
         >
           <textarea
+            ref={composerInputRef}
             rows={2}
             value={inputText}
             disabled={isRunning}
@@ -725,9 +955,10 @@ export function ChatSidebar({
                 type="button"
                 onClick={() => handleInputChange(`${inputText}${inputText && !inputText.endsWith(' ') ? ' ' : ''}@`)}
                 className="flex items-center gap-0.5 px-1.5 py-0.5 rounded hover:bg-[var(--bg-hover)]"
+                title="Attach a chapter or plan file (@)"
               >
                 <AtSign className="w-3 h-3" />
-                Attach File
+                Attach Chapter/Plan
               </button>
             </div>
             <button
@@ -743,88 +974,56 @@ export function ChatSidebar({
           </div>
         </div>
 
-        {/* Rate Limits Label with Hover Popover */}
-        {quota?.models && quota.models.length > 0 && (
-          <div className="flex items-center justify-between pt-0.5 relative">
-            <div
-              className="relative inline-flex"
-              onMouseEnter={() => setShowRateLimits(true)}
-              onMouseLeave={() => setShowRateLimits(false)}
-            >
-              <button
-                type="button"
-                onClick={() => setShowRateLimits((v) => !v)}
-                className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[10px] font-medium transition-colors hover:bg-[var(--bg-hover)]"
-                style={{
-                  background: 'var(--bg-elevated)',
-                  borderColor: showRateLimits ? 'var(--accent)' : 'var(--border)',
-                  color: 'var(--text-secondary)'
-                }}
-                title="Hover to inspect remaining RPD, TPD, TPM, and RPM"
-              >
-                <Activity className="w-3 h-3" style={{ color: 'var(--cyan)' }} />
-                <span>Rate Limits</span>
-              </button>
-
-              {showRateLimits && (
-                <div
-                  className="absolute left-0 bottom-full mb-1.5 w-80 max-w-[calc(100vw-2rem)] rounded-lg border shadow-2xl p-2.5 z-50 text-[11px] space-y-2"
-                  style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
-                >
-                  <div className="flex items-center justify-between pb-1.5 border-b" style={{ borderColor: 'var(--border)' }}>
-                    <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
-                      Remaining Rate Limits
+        {/* Single Daily Usage Left Bar (0% to 100%) */}
+        {quota && (
+          <div className="pt-1">
+            {(() => {
+              const pct = Number.isFinite(quota.dailyRemainingPct)
+                ? Math.max(0, Math.min(100, Math.round(quota.dailyRemainingPct)))
+                : 100;
+              const isUncapped = Boolean(quota.isUncapped || quota.isPaid);
+              const barColor =
+                isUncapped || pct > 50
+                  ? 'var(--success)'
+                  : pct > 20
+                    ? 'var(--warn)'
+                    : '#ef4444';
+              const tooltip = isUncapped
+                ? 'Pay-As-You-Go / Uncapped daily usage'
+                : quota.bottleneckModel && quota.bottleneckMetric
+                  ? `Daily usage left (${pct}% — lowest remaining: ${quota.bottleneckMetric} on ${quota.bottleneckModel.split('/').pop()})`
+                  : `Daily usage left: ${pct}%`;
+              return (
+                <div className="space-y-1" title={tooltip}>
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="inline-flex items-center gap-1 font-medium" style={{ color: 'var(--text-secondary)' }}>
+                      <Activity className="w-3 h-3" style={{ color: 'var(--cyan)' }} />
+                      Daily Usage Left
                     </span>
-                    <span className="text-[10px] uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-                      {quota.isPaid ? 'Paid Tier' : 'Free Tier'}
+                    <span className="font-semibold tabular-nums" style={{ color: barColor }}>
+                      {isUncapped ? '100% · Uncapped' : `${pct}%`}
                     </span>
                   </div>
-
-                  {quota.models.map((m) => (
+                  <div
+                    className="w-full h-1.5 rounded-full overflow-hidden"
+                    style={{ background: 'var(--bg-elevated)' }}
+                    role="progressbar"
+                    aria-valuenow={pct}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-label="Daily usage left"
+                  >
                     <div
-                      key={m.model}
-                      className="rounded border p-2 space-y-1"
-                      style={{ background: 'var(--bg-panel)', borderColor: 'var(--border)' }}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold truncate" style={{ color: 'var(--cyan)' }} title={m.model}>
-                          {m.model.split('/').pop()}
-                        </span>
-                        <span className="text-[10px] shrink-0" style={{ color: 'var(--text-muted)' }}>
-                          {m.label}
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[10px] tabular-nums" style={{ color: 'var(--text-secondary)' }}>
-                        <span>
-                          RPD left:{' '}
-                          <strong style={{ color: 'var(--text-primary)' }}>
-                            {m.limitRpd == null ? '∞' : `${m.remainingRpd?.toLocaleString?.()}/${m.limitRpd?.toLocaleString?.()}`}
-                          </strong>
-                        </span>
-                        <span>
-                          TPD left:{' '}
-                          <strong style={{ color: 'var(--text-primary)' }}>
-                            {m.limitTpd == null ? '∞' : `${m.remainingTpd?.toLocaleString?.()}/${m.limitTpd?.toLocaleString?.()}`}
-                          </strong>
-                        </span>
-                        <span>
-                          TPM left:{' '}
-                          <strong style={{ color: 'var(--text-primary)' }}>
-                            {m.remainingTpm?.toLocaleString?.()}/{m.limitTpm?.toLocaleString?.()}
-                          </strong>
-                        </span>
-                        <span>
-                          RPM left:{' '}
-                          <strong style={{ color: 'var(--text-primary)' }}>
-                            {m.remainingRpm}/{m.limitRpm}
-                          </strong>
-                        </span>
-                      </div>
-                    </div>
-                  ))}
+                      className="h-full rounded-full transition-all duration-300"
+                      style={{
+                        width: `${pct}%`,
+                        background: barColor
+                      }}
+                    />
+                  </div>
                 </div>
-              )}
-            </div>
+              );
+            })()}
           </div>
         )}
       </div>

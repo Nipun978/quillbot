@@ -14,6 +14,7 @@ import { loadState } from '../config/stateManager.js';
 import { createBackup } from '../config/backupManager.js';
 import { syncAllFiles } from '../rag/fileSync.js';
 import { resolveUiAdapter, isEscapeBack } from '../ui/uiAdapter.js';
+import { enforceWorkflowCooldown } from '../llm/quotaManager.js';
 
 function resolveSafeBibleFile(bibleDir, rawName) {
   const root = path.resolve(bibleDir);
@@ -65,19 +66,57 @@ Formatting & Readability Rules:
 - Write in a helpful, clear, well-structured conversational style using clean GitHub-flavored Markdown (headings, bullet lists, and bold labels where helpful, avoiding messy ASCII tables).
 - Cite exact workspace relative paths (for example \`story-bible/characters.md\` or \`project/chapter-01/chapter.md\`) when referencing facts.`;
 
+export function isAllowedMentionedFilePath(relPath = '') {
+  const cleaned = String(relPath || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  return /^project\/chapter-\d+\/(chapter|plan)\.(md|txt)$/i.test(cleaned);
+}
+
+export function filterMentionedChapterOrPlanFiles(paths = []) {
+  if (!Array.isArray(paths)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const p of paths) {
+    const cleaned = String(p || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
+    if (cleaned && isAllowedMentionedFilePath(cleaned) && !seen.has(cleaned)) {
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+  }
+  return out.slice(0, 3);
+}
+
+export async function buildMentionedFilesContextXml(cwd, editorContext = null) {
+  const allowed = filterMentionedChapterOrPlanFiles(editorContext?.mentionedFiles || []);
+  if (allowed.length === 0) return '';
+  const root = path.resolve(cwd);
+  const blocks = [];
+  for (const rel of allowed) {
+    const resolved = path.resolve(root, rel);
+    if (!resolved.startsWith(`${root}${path.sep}`)) continue;
+    try {
+      const content = await fs.readFile(resolved, 'utf8');
+      if (content.trim()) {
+        blocks.push(`### Attached File (${rel}):\n${content.slice(0, 12000)}`);
+      }
+    } catch {}
+  }
+  if (blocks.length === 0) return '';
+  return `<attached_chapter_or_plan_files>\n${blocks.join('\n\n')}\n</attached_chapter_or_plan_files>`;
+}
+
 async function buildEditorContextXml(cwd, editorContext = null) {
   if (!editorContext || typeof editorContext !== 'object') return '';
   const blocks = [];
   const root = path.resolve(cwd);
 
-  const safeReadExcerpt = async (relPath) => {
+  const safeReadExcerpt = async (relPath, maxChars = 3500) => {
     if (!relPath || typeof relPath !== 'string') return '';
     const cleaned = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
     const resolved = path.resolve(root, cleaned);
     if (!resolved.startsWith(`${root}${path.sep}`)) return '';
     try {
       const content = await fs.readFile(resolved, 'utf8');
-      return content.slice(0, 3500);
+      return content.slice(0, maxChars);
     } catch {
       return '';
     }
@@ -94,18 +133,17 @@ async function buildEditorContextXml(cwd, editorContext = null) {
   if (editorContext.activeFile?.path && editorContext.includeActiveFile !== false) {
     const fileText = typeof editorContext.activeFile.content === 'string'
       ? editorContext.activeFile.content.slice(0, 3500)
-      : await safeReadExcerpt(editorContext.activeFile.path);
+      : await safeReadExcerpt(editorContext.activeFile.path, 3500);
     if (fileText) {
       blocks.push(`### Active Open File (${editorContext.activeFile.path}):\n${fileText}`);
     }
   }
 
-  if (Array.isArray(editorContext.mentionedFiles)) {
-    for (const rel of editorContext.mentionedFiles.slice(0, 3)) {
-      const excerpt = await safeReadExcerpt(rel);
-      if (excerpt) {
-        blocks.push(`### Mentioned File (${rel}):\n${excerpt}`);
-      }
+  const allowedMentions = filterMentionedChapterOrPlanFiles(editorContext.mentionedFiles || []);
+  for (const rel of allowedMentions) {
+    const excerpt = await safeReadExcerpt(rel, 12000);
+    if (excerpt) {
+      blocks.push(`### Attached @File (${rel}):\n${excerpt}`);
     }
   }
 
@@ -262,6 +300,13 @@ async function runRagConsultation({
     });
     let fullAnswer = '';
     try {
+      await enforceWorkflowCooldown({
+        groqClient,
+        config,
+        activeUi,
+        modelKey: 'large',
+        estimatedTokens: 600
+      });
       fullAnswer = await groqClient.streamChatCompletion({
         model: 'large',
         messages: [
@@ -279,6 +324,7 @@ async function runRagConsultation({
         onChunk: (delta) => sink.push(delta)
       });
       sink.end(fullAnswer);
+      groqClient?.quotaManager?.recordGenerationEnd?.();
       if (conversationMgr?.addTurn) {
         await conversationMgr.addTurn('user', cleanQuery);
         await conversationMgr.addTurn('assistant', stripMarkdownForStorage(fullAnswer));
@@ -299,7 +345,12 @@ async function runRagConsultation({
       ? recentTurns.map((t) => `${t.role}: ${t.content}`).join('\n')
       : '(None — standalone question)';
 
-    const improvisePrompt = `Conversation History:\n${turnsText}\n\nUser Question:\n${cleanQuery}\n\nImprovised search query:`;
+    const allowedMentions = filterMentionedChapterOrPlanFiles(editorContext?.mentionedFiles || []);
+    const attachHint = allowedMentions.length > 0
+      ? `\nAttached Chapter/Plan Files: ${allowedMentions.join(', ')}`
+      : '';
+
+    const improvisePrompt = `Conversation History:\n${turnsText}${attachHint}\n\nUser Question:\n${cleanQuery}\n\nImprovised search query:`;
 
     const rewritten = await groqClient.chatCompletion({
       model: 'small',
@@ -419,7 +470,7 @@ async function runRagConsultation({
     systemMessage = `${bibleContext}${rollingSummary ? `\n\n<recent_discussion_summary>\n${rollingSummary}\n</recent_discussion_summary>` : ''}${editorContextXml ? `\n\n${editorContextXml}` : ''}
 
 You are Quillbot, a helpful Story Bible canon assistant.
-Answer the author's question based strictly on the Story Bible files retrieved above.
+Answer the author's question based strictly on the Story Bible files retrieved above${editorContextXml ? ' and any files explicitly attached or open in <active_editor_context>' : ''}.
 Mention the relevant Story Bible filenames naturally. If a detail is not recorded in the Story Bible yet, state that clearly and offer helpful creative suggestions consistent with existing canon.
 ${responseRules}`;
   } else {
@@ -466,8 +517,9 @@ Synthesize the most relevant facts while honoring the Hierarchy of Truth (Past C
 
 CRITICAL GROUNDING & MANUSCRIPT INTEGRITY RULES:
 1. Distinguish strictly between events ALREADY WRITTEN in the manuscript (<past_chapters> / project/) versus high-level planned outline arcs in <story_bible_canon> (story-bible/plot-overview.md).
-2. MANUSCRIPT GROUNDING RULE: You may ONLY state that a character, event, or object "appears in the written manuscript" or "has already happened in the story" if that character or event is explicitly named in <past_chapters> (Previous Chapter Summaries or Manuscript Excerpts). If they are only mentioned in <story_bible_canon>, state explicitly that they exist in the planned Story Bible outline but have NOT YET appeared in the written manuscript.
-3. If something hasn't been written or decided yet, say so clearly and offer practical next-step suggestions.
+2. MANUSCRIPT GROUNDING RULE: You may ONLY state that a character, event, or object "appears in the written manuscript" or "has already happened in the story" if that character or event is explicitly named in <past_chapters> (Previous Chapter Summaries or Manuscript Excerpts) or in an attached chapter file inside <active_editor_context>. If they are only mentioned in <story_bible_canon>, state explicitly that they exist in the planned Story Bible outline but have NOT YET appeared in the written manuscript.
+3. ATTACHED FILES RULE: When <active_editor_context> contains an Attached @File (chapter or plan), treat its full text as directly provided by the author and answer directly based on its contents.
+4. If something hasn't been written or decided yet, say so clearly and offer practical next-step suggestions.
 ${responseRules}`;
   }
 
@@ -496,6 +548,13 @@ ${responseRules}`;
   let fullAnswer = '';
 
   try {
+    await enforceWorkflowCooldown({
+      groqClient,
+      config,
+      activeUi,
+      modelKey: 'large',
+      estimatedTokens: 1500
+    });
     fullAnswer = await groqClient.streamChatCompletion({
       model: 'large',
       messages,
@@ -508,6 +567,7 @@ ${responseRules}`;
       }
     });
     sink.end(fullAnswer);
+    groqClient?.quotaManager?.recordGenerationEnd?.();
   } catch (err) {
     sink.end(fullAnswer);
     activeUi.notify('error', `\nGeneration error: ${err.message}`);
@@ -693,6 +753,9 @@ export async function runBibleQuery({
  */
 export async function handleBibleCreate({
   arg = '',
+  initialDescription = '',
+  onPhase = null,
+  editorContext = null,
   cwd = process.cwd(),
   groqClient,
   vectorStore,
@@ -705,7 +768,7 @@ export async function handleBibleCreate({
   await fs.mkdir(bibleDir, { recursive: true });
 
   let filename = (arg || '').trim();
-  let description = '';
+  let description = String(initialDescription || '').trim();
   let step = filename ? 1 : 0;
 
   while (step >= 0 && step <= 2) {
@@ -734,26 +797,48 @@ export async function handleBibleCreate({
       filename = resolved.relName;
       const filePath = resolved.filePath;
 
+      let fileExists = false;
       try {
         await fs.access(filePath);
+        fileExists = true;
+      } catch {}
+
+      if (fileExists) {
+        if (description) {
+          return handleBibleEdit({
+            arg: filename,
+            initialInstructions: description,
+            editModeOverride: 'ai',
+            onPhase,
+            editorContext,
+            cwd,
+            groqClient,
+            vectorStore,
+            embedder,
+            config,
+            ui: activeUi
+          });
+        }
         activeUi.notify('warn', `\nFile story-bible/${filename} already exists! Use /bible edit ${filename} to safely update it.`);
         if (arg) return '__back__';
         step = 0;
         continue;
-      } catch {}
-
-      const ans = await activeUi.promptText({
-        message: `What should story-bible/${filename} document? (Describe topics, factions, or leave empty for template):`,
-        defaultValue: description,
-        prefill: description ? 'editable' : 'tab',
-        multiline: true
-      });
-      if (isEscapeBack(ans)) {
-        if (arg) return '__back__';
-        step = 0;
-        continue;
       }
-      description = ans || '';
+
+      if (!description) {
+        const ans = await activeUi.promptText({
+          message: `What should story-bible/${filename} document? (Describe topics, factions, or leave empty for template):`,
+          defaultValue: description,
+          prefill: description ? 'editable' : 'tab',
+          multiline: true
+        });
+        if (isEscapeBack(ans)) {
+          if (arg) return '__back__';
+          step = 0;
+          continue;
+        }
+        description = ans || '';
+      }
       step = 2;
     } else if (step === 2) {
       const resolved = resolveSafeBibleFile(bibleDir, filename);
@@ -766,6 +851,14 @@ export async function handleBibleCreate({
       let fileContent = '';
 
       if (description && description.trim()) {
+        await enforceWorkflowCooldown({
+          groqClient,
+          config,
+          activeUi,
+          modelKey: 'large',
+          estimatedTokens: 1500
+        });
+        const attachedXml = await buildMentionedFilesContextXml(cwd, editorContext);
         const spinner = activeUi.spinner(`Drafting story-bible/${filename} in paragraph format...`).start();
         try {
           fileContent = await groqClient.chatCompletion({
@@ -774,7 +867,7 @@ export async function handleBibleCreate({
               { role: 'system', content: CREATE_BIBLE_FILE_SYSTEM_PROMPT },
               {
                 role: 'user',
-                content: `Project Title: ${config.projectTitle || 'Novel'}\nWriting Style: ${config.writingStyle || 'Prose'}\n\nTarget File: story-bible/${filename}\nTopic & Requirements:\n${description.trim()}`
+                content: `Project Title: ${config.projectTitle || 'Novel'}\nWriting Style: ${config.writingStyle || 'Prose'}\n\n${attachedXml ? `${attachedXml}\n\n` : ''}Target File: story-bible/${filename}\nTopic & Requirements:\n${description.trim()}`
               }
             ],
             temperature: 0.7,
@@ -783,6 +876,7 @@ export async function handleBibleCreate({
             signal: activeUi.signal
           });
           spinner.succeed(`Generated draft for story-bible/${filename}`);
+          groqClient?.quotaManager?.recordGenerationEnd?.();
         } catch (err) {
           spinner.fail(`Generation failed: ${err.message}`);
           return;
@@ -793,6 +887,7 @@ export async function handleBibleCreate({
       }
 
       activeUi.printPreview(`--- Preview: story-bible/${filename} ---`, fileContent);
+      onPhase?.('review');
 
       const review = await activeUi.reviewDraft({
         draftContent: fileContent,
@@ -830,8 +925,9 @@ export async function handleBibleCreate({
         } catch (err) {
           syncSpinner.fail(`Index update failed: ${err.message}`);
         }
+        return { saved: true, path: `story-bible/${filename}` };
       }
-      return;
+      return { saved: false };
     }
   }
 }
@@ -841,6 +937,10 @@ export async function handleBibleCreate({
  */
 export async function handleBibleEdit({
   arg = '',
+  initialInstructions = '',
+  editModeOverride = '',
+  onPhase = null,
+  editorContext = null,
   cwd = process.cwd(),
   groqClient,
   vectorStore,
@@ -853,8 +953,8 @@ export async function handleBibleEdit({
   await fs.mkdir(bibleDir, { recursive: true });
 
   let filename = (arg || '').trim();
-  let editMode = 'editor';
-  let instructions = '';
+  let editMode = editModeOverride || 'editor';
+  let instructions = String(initialInstructions || '').trim();
   let step = filename ? 1 : 0;
 
   while (step >= 0 && step <= 3) {
@@ -890,12 +990,38 @@ export async function handleBibleEdit({
       const filePath = resolved.filePath;
 
       let existingContent = '';
+      let fileExists = false;
       try {
         existingContent = await fs.readFile(filePath, 'utf8');
+        fileExists = true;
       } catch {
+        fileExists = false;
+      }
+
+      if (!fileExists) {
+        if (instructions) {
+          return handleBibleCreate({
+            arg: filename,
+            initialDescription: instructions,
+            onPhase,
+            editorContext,
+            cwd,
+            groqClient,
+            vectorStore,
+            embedder,
+            config,
+            ui: activeUi
+          });
+        }
         activeUi.notify('warn', `\nFile story-bible/${filename} does not exist. Use /bible create to create it.`);
         if (arg) return '__back__';
         step = 0;
+        continue;
+      }
+
+      if (editModeOverride === 'ai' && instructions) {
+        editMode = 'ai';
+        step = 3;
         continue;
       }
 
@@ -1001,6 +1127,14 @@ export async function handleBibleEdit({
 
       let currentFeedback = '';
       while (true) {
+        await enforceWorkflowCooldown({
+          groqClient,
+          config,
+          activeUi,
+          modelKey: 'large',
+          estimatedTokens: 1600
+        });
+        const attachedXml = await buildMentionedFilesContextXml(cwd, editorContext);
         const spinner = activeUi.spinner(`Updating story-bible/${filename} with AI (preserving existing canon)...`).start();
         let updatedContent = '';
 
@@ -1009,7 +1143,7 @@ export async function handleBibleEdit({
             { role: 'system', content: EDIT_BIBLE_FILE_SYSTEM_PROMPT },
             {
               role: 'user',
-              content: `Project Title: ${config.projectTitle || 'Novel'}\nFile: story-bible/${filename}\n\nEXISTING CANON CONTENT (PRESERVE ALL EXISTING FACTS & PARAGRAPHS):\n${existingContent}\n\nAUTHOR REQUESTED UPDATE (INTEGRATE SEAMLESSLY WITHOUT RUINING EXISTING CONTENT):\n${instructions}${currentFeedback ? `\n\nREVISION FEEDBACK:\n${currentFeedback}` : ''}`
+              content: `Project Title: ${config.projectTitle || 'Novel'}\nFile: story-bible/${filename}\n\n${attachedXml ? `${attachedXml}\n\n` : ''}EXISTING CANON CONTENT (PRESERVE ALL EXISTING FACTS & PARAGRAPHS):\n${existingContent}\n\nAUTHOR REQUESTED UPDATE (INTEGRATE SEAMLESSLY WITHOUT RUINING EXISTING CONTENT):\n${instructions}${currentFeedback ? `\n\nREVISION FEEDBACK:\n${currentFeedback}` : ''}`
             }
           ];
 
@@ -1023,12 +1157,14 @@ export async function handleBibleEdit({
           });
 
           spinner.succeed(`Generated updated draft for story-bible/${filename}`);
+          groqClient?.quotaManager?.recordGenerationEnd?.();
         } catch (err) {
           spinner.fail(`Failed to update: ${err.message}`);
           return;
         }
 
         activeUi.printPreview(`--- Updated Preview: story-bible/${filename} ---`, updatedContent);
+        onPhase?.('review');
 
         const review = await activeUi.reviewDraft({
           draftContent: updatedContent,

@@ -7,7 +7,7 @@ import { markdown } from '@codemirror/lang-markdown';
 import { syntaxHighlighting, HighlightStyle } from '@codemirror/language';
 import { tags } from '@lezer/highlight';
 import { isDarkTheme, type EditorContextSelection, type ThemeMode } from '../../types/ide';
-import { obsidianLivePreviewExtension } from './obsidianLivePreview';
+import { markdownTableField, obsidianLivePreviewExtension } from './obsidianLivePreview';
 
 export interface CodeMirrorEditorHandle {
   scrollToPattern: (regex: RegExp) => void;
@@ -274,7 +274,7 @@ export const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, CodeMirrorEdi
           syntaxHighlighting(markdownHighlight),
           EditorView.lineWrapping,
           themeCompRef.current.of(buildCursorTheme(isDarkTheme(theme))),
-          inlineCompRef.current.of(inlineMode ? obsidianLivePreviewExtension() : []),
+          inlineCompRef.current.of(inlineMode ? [obsidianLivePreviewExtension(), markdownTableField] : []),
           saveKeymap,
           keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap]),
           EditorView.editorAttributes.of({ class: 'cm-mono-prose' }),
@@ -341,7 +341,7 @@ export const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, CodeMirrorEdi
       const view = viewRef.current;
       if (!view) return;
       view.dispatch({
-        effects: inlineCompRef.current.reconfigure(inlineMode ? obsidianLivePreviewExtension() : [])
+        effects: inlineCompRef.current.reconfigure(inlineMode ? [obsidianLivePreviewExtension(), markdownTableField] : [])
       });
     }, [inlineMode]);
 

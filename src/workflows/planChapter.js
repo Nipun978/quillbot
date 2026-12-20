@@ -6,14 +6,15 @@ import {
   PLAN_CHAPTER_HEADER_SYSTEM_PROMPT,
   PLAN_SINGLE_BEAT_SYSTEM_PROMPT,
   GENERATE_BEAT_QUESTIONS_SYSTEM_PROMPT,
+  GENERATE_SINGLE_BEAT_QUESTIONS_SYSTEM_PROMPT,
   buildHierarchyContext,
   buildStoryBibleContext,
-  buildPlanningCreativityDirective
+  buildPlanningCreativityDirective,
+  buildAuthorOriginalInstructionsContext
 } from '../llm/prompts.js';
 import {
   loadInstructions,
-  getExecutionProfile,
-  PLANNING_CREATIVITY_LEVELS
+  getExecutionProfile
 } from '../config/configManager.js';
 import { setActiveBeat, loadState } from '../config/stateManager.js';
 import { createBackup } from '../config/backupManager.js';
@@ -22,8 +23,13 @@ import {
   stripCreativityComments,
   parseChapterPlanHeader,
   parseBeatsFromPlan,
-  updateBeatInPlan
+  updateBeatInPlan,
+  upsertChapterOriginalNotes,
+  upsertBeatOriginalNotes,
+  parseClarificationQuestions,
+  serializeClarificationQuestions
 } from '../parsers/planParser.js';
+import { enforceWorkflowCooldown } from '../llm/quotaManager.js';
 import { syncAllFiles } from '../rag/fileSync.js';
 import { resolveUiAdapter, isEscapeBack, ESCAPE_BACK } from '../ui/uiAdapter.js';
 import {
@@ -32,13 +38,19 @@ import {
   loadPlanningContinuityContext,
   loadStoryContextForChapter
 } from '../config/condensedManager.js';
+import {
+  learnFromAuthorChange,
+  retrieveAuthorTasteContext
+} from '../config/tasteManager.js';
 
 export {
   padChapter,
   stripCreativityComments,
   parseChapterPlanHeader,
   parseBeatsFromPlan,
-  updateBeatInPlan
+  updateBeatInPlan,
+  upsertChapterOriginalNotes,
+  upsertBeatOriginalNotes
 };
 
 async function syncPlanIndex({ cwd, planFile, chapterNum, vectorStore, embedder, config }) {
@@ -54,30 +66,12 @@ async function syncPlanIndex({ cwd, planFile, chapterNum, vectorStore, embedder,
   }
 }
 
-export function upsertChapterCreativityComment(planContent = '', level = 'balanced') {
-  const normLevel = PLANNING_CREATIVITY_LEVELS.includes(String(level || '').toLowerCase().trim())
-    ? String(level).toLowerCase().trim()
-    : 'balanced';
-  const comment = `<!-- planning-creativity: ${normLevel} -->`;
-  const cleaned = String(planContent || '').replace(/<!--\s*planning-creativity:[^>]*-->\s*\n?/gi, '');
-
-  if (/^#\s+[^\n]+/m.test(cleaned)) {
-    return cleaned.replace(/^(#\s+[^\n]+)/m, `$1\n${comment}`);
-  }
-  return `${comment}\n${cleaned}`;
+export function upsertChapterCreativityComment(planContent = '') {
+  return stripCreativityComments(planContent);
 }
 
-export function upsertBeatCreativityComment(beatBlock = '', level = 'balanced') {
-  const normLevel = PLANNING_CREATIVITY_LEVELS.includes(String(level || '').toLowerCase().trim())
-    ? String(level).toLowerCase().trim()
-    : 'balanced';
-  const comment = `<!-- beat-creativity: ${normLevel} -->`;
-  const cleaned = String(beatBlock || '').replace(/<!--\s*beat-creativity:[^>]*-->\s*\n?/gi, '').trim();
-
-  if (/^###\s+Beat\s+\d+[^\n]*/m.test(cleaned)) {
-    return cleaned.replace(/^(###\s+Beat\s+\d+[^\n]*)/m, `$1\n${comment}`);
-  }
-  return `${comment}\n${cleaned}`;
+export function upsertBeatCreativityComment(beatBlock = '') {
+  return stripCreativityComments(beatBlock);
 }
 
 export function parseCreativityFlagFromArg(rawArg = '') {
@@ -90,10 +84,8 @@ export function parseCreativityFlagFromArg(rawArg = '') {
     return { creativityArg: null, cleanArg: str };
   }
 
-  const candidate = String(match[1] || match[2] || match[3] || '').toLowerCase().replace(/\s+/g, ' ').trim();
-  const creativityArg = PLANNING_CREATIVITY_LEVELS.includes(candidate) ? candidate : null;
   const cleanArg = str.replace(match[0], ' ').replace(/\s+/g, ' ').trim();
-  return { creativityArg, cleanArg };
+  return { creativityArg: null, cleanArg };
 }
 
 function buildMacroStorySummaryString({ storySoFar = '', previousChapterSummary = '', currentChapterNum = 1 }) {
@@ -103,94 +95,29 @@ function buildMacroStorySummaryString({ storySoFar = '', previousChapterSummary 
   ].filter(Boolean).join('\n\n');
 }
 
-export async function promptPlanningCreativity(config = {}, options = {}) {
-  const activeUi = resolveUiAdapter(options.ui);
-  const configDefault = config?.generation?.planningCreativity || config?.defaultPlanningCreativity || config?.planningCreativity || 'balanced';
-  const requestedDefault = String(options.defaultLevel || '').toLowerCase().trim();
-  const defaultLevel = PLANNING_CREATIVITY_LEVELS.includes(requestedDefault) ? requestedDefault : configDefault;
-  const allowBack = Boolean(options.allowBack);
-
-  if (!activeUi.isInteractive) {
-    return defaultLevel;
-  }
-
-  const choices = [
-    {
-      name: `${chalk.bold('balanced (0.5)')}          — Recommended: Grounded sensory micro-details & non-verbal subtext`,
-      value: 'balanced'
-    },
-    {
-      name: `${chalk.bold('low (0.3)')}               — Guided fidelity, minimal physical staging`,
-      value: 'low'
-    },
-    {
-      name: `${chalk.bold('off (0.1)')}               — Strict 1:1 literal blueprint, zero embellishment`,
-      value: 'off'
-    },
-    {
-      name: `${chalk.bold('expressive (0.7)')}        — Rich atmosphere, nuanced dramatic friction & dialogue proposals`,
-      value: 'expressive'
-    },
-    {
-      name: `${chalk.bold('highly expressive (0.9)')} — Bold canon-faithful scene angles, micro-twists & rich dialogue proposals`,
-      value: 'highly expressive'
-    }
-  ];
-
-  try {
-    const res = await activeUi.select({
-      message: options.message || `Select Planning Creativity Level [default: ${defaultLevel}]:`,
-      choices,
-      defaultValue: defaultLevel,
-      showBackHint: allowBack
-    });
-    if (isEscapeBack(res)) {
-      return allowBack ? ESCAPE_BACK : defaultLevel;
-    }
-    return res;
-  } catch {
-    return defaultLevel;
-  }
-}
-
-async function promptBeatInputsWithCreativity({
+async function promptBeatInputs({
   beatNum,
   isEditingExisting = false,
   initialEvents = '',
   initialNotes = '',
-  defaultCreativity = 'balanced',
-  explicitCreativity = null,
   skipTextPrompts = false,
-  config = {},
   ui = null
 }) {
   const activeUi = resolveUiAdapter(ui);
   let beatEvents = initialEvents;
   let beatNotes = initialNotes;
-  let beatCreativity = explicitCreativity || defaultCreativity;
 
-  if (!activeUi.isInteractive) {
+  if (!activeUi.isInteractive || skipTextPrompts) {
     return {
       cancelled: false,
       beatEvents,
       beatNotes,
-      beatCreativity
+      beatCreativity: 'balanced'
     };
   }
 
-  const maxStep = explicitCreativity ? 1 : 2;
-  let inputStep = skipTextPrompts ? 2 : 0;
-
-  if (skipTextPrompts && explicitCreativity) {
-    return {
-      cancelled: false,
-      beatEvents,
-      beatNotes,
-      beatCreativity
-    };
-  }
-
-  while (inputStep >= 0 && inputStep <= maxStep) {
+  let inputStep = 0;
+  while (inputStep >= 0 && inputStep <= 1) {
     if (inputStep === 0) {
       const ans = await activeUi.promptText({
         message: isEditingExisting
@@ -201,7 +128,7 @@ async function promptBeatInputsWithCreativity({
         multiline: true
       });
       if (isEscapeBack(ans)) {
-        return { cancelled: true, beatEvents, beatNotes, beatCreativity };
+        return { cancelled: true, beatEvents, beatNotes, beatCreativity: 'balanced' };
       }
       beatEvents = ans || '';
       inputStep = 1;
@@ -217,22 +144,6 @@ async function promptBeatInputsWithCreativity({
         continue;
       }
       beatNotes = ans || '';
-      inputStep = 2;
-    } else if (inputStep === 2) {
-      const picked = await promptPlanningCreativity(config, {
-        defaultLevel: beatCreativity,
-        message: `Select Planning Creativity for Beat ${beatNum} [default: ${beatCreativity}]:`,
-        allowBack: true,
-        ui: activeUi
-      });
-      if (isEscapeBack(picked)) {
-        if (skipTextPrompts) {
-          return { cancelled: true, beatEvents, beatNotes, beatCreativity };
-        }
-        inputStep = 1;
-        continue;
-      }
-      beatCreativity = picked;
       break;
     }
   }
@@ -241,48 +152,26 @@ async function promptBeatInputsWithCreativity({
     cancelled: false,
     beatEvents,
     beatNotes,
-    beatCreativity
+    beatCreativity: 'balanced'
   };
-}
-
-async function reviewWithCreativitySupport({
-  reviewArgs,
-  currentCreativity,
-  config,
-  creativityMessage = 'Select new planning creativity level:',
-  ui = null
-}) {
-  const activeUi = resolveUiAdapter(ui);
-  while (true) {
-    const review = await activeUi.reviewDraft({
-      ...reviewArgs,
-      allowCreativityChange: true
-    });
-    if (review.action !== 'change_creativity') {
-      return { review, nextCreativity: currentCreativity };
-    }
-    const picked = await promptPlanningCreativity(config, {
-      defaultLevel: currentCreativity,
-      message: creativityMessage,
-      allowBack: true,
-      ui: activeUi
-    });
-    if (!isEscapeBack(picked)) {
-      return {
-        review: { action: 'change_creativity', content: review.content },
-        nextCreativity: picked
-      };
-    }
-  }
 }
 
 function assemblePlanningStyle(config = {}) {
   const enhanced = (config.enhancedWritingStyle || '').trim();
   const core = (config.writingStyle || '').trim();
-  if (enhanced && core && core !== enhanced) {
-    return `${enhanced}\n\nAuthor Core Preferences: ${core}`;
+  if (core && enhanced && core !== enhanced) {
+    return `Author's Original Writing Style (Higher Precedence):\n${core}\n\nAI-Enhanced Style Guide:\n${enhanced}`;
   }
-  return enhanced || core || '';
+  return core || enhanced || '';
+}
+
+function mergeOriginalNotes(existingNotes = '', newNotes = '') {
+  const prev = String(existingNotes || '').trim();
+  const next = String(newNotes || '').trim();
+  if (!next) return prev;
+  if (!prev || prev === next || prev.includes(next)) return prev || next;
+  if (next.includes(prev)) return next;
+  return `${prev}\n\n${next}`;
 }
 
 async function retrieveScopedPlanContext({
@@ -373,6 +262,176 @@ export function validatePlanFormat(planText) {
 /**
  * Workflow to plan or edit a specific beat in a chapter plan.
  */
+export function upsertBeatClarificationsInPlan(planContent = '', beatNum, beatTitle = '', answeredItems = []) {
+  if (!Array.isArray(answeredItems) || answeredItems.length === 0) return planContent;
+  const serializedBeat = serializeClarificationQuestions(
+    answeredItems.map((q) => ({ ...q, beatNum, beatTitle: beatTitle || q.beatTitle || `Beat ${beatNum}` }))
+  ).trim();
+  if (!serializedBeat) return planContent;
+
+  const sectionRegex = /##\s+(?:Author\s+Clarifications[^\n]*|Clarifications[^\n]*)([\s\S]*)$/i;
+  const secMatch = planContent.match(sectionRegex);
+  if (!secMatch) {
+    return `${planContent.trim()}\n\n## Author Clarifications & Beat Directives\n\n${serializedBeat}\n`;
+  }
+
+  const sectionHeaderEnd = secMatch.index + secMatch[0].indexOf(secMatch[1]);
+  const beforeSection = planContent.slice(0, sectionHeaderEnd).trimEnd();
+  const body = secMatch[1] || '';
+
+  const beatBlockRegex = new RegExp(`###?\\s*Beat\\s*${beatNum}[:\\s][^\\n]*[\\s\\S]*?(?=(?:###?\\s*Beat\\s*\\d+)|$)`, 'i');
+  let nextBody;
+  if (beatBlockRegex.test(body)) {
+    nextBody = body.replace(beatBlockRegex, `${serializedBeat}\n\n`).trim();
+  } else {
+    nextBody = body.trim() ? `${body.trim()}\n\n${serializedBeat}` : serializedBeat;
+  }
+  return `${beforeSection}\n\n${nextBody}\n`;
+}
+
+export async function runSingleBeatClarificationsStep({
+  chapterNum,
+  beatNum,
+  beatTitle = '',
+  beatGuidance = '',
+  chapterSummary = '',
+  chapterInstructions = '',
+  previousBeatPlan = '',
+  storyBibleXml = '',
+  planFilePath = '',
+  groqClient,
+  config,
+  activeUi,
+  onProgress = null
+}) {
+  if (!config?.groqApiKey || !groqClient?.chatCompletion) {
+    return { answeredItems: [], clarificationsText: '' };
+  }
+
+  onProgress?.({ phase: 'generating_clarifications', chapterNum, beatNum });
+  activeUi.notify('cyan', `\n  Generating clarification questions for Beat ${beatNum}...`);
+  const questionsProfile = getExecutionProfile('PLAN_BEAT_QUESTIONS', config);
+
+  let draft = '';
+  const qSpinner = activeUi.spinner(`Formulating Beat ${beatNum} clarifying questions...`).start();
+  try {
+    await enforceWorkflowCooldown({
+      groqClient,
+      config,
+      activeUi,
+      modelKey: 'large',
+      estimatedTokens: 1200
+    });
+
+    const qPrompt = `Project Title: ${config.projectTitle || 'Novel'}
+Target: Chapter ${chapterNum}, Beat ${beatNum}${beatTitle ? ` (${beatTitle})` : ''}
+
+${storyBibleXml ? `${storyBibleXml}\n\n` : ''}${chapterSummary ? `Chapter Summary:\n${chapterSummary}\n\n` : ''}${chapterInstructions ? `Chapter Instructions:\n${chapterInstructions}\n\n` : ''}${previousBeatPlan ? `Immediate Preceding Beat Plan:\n${previousBeatPlan}\n\n` : ''}Author's Beat ${beatNum} Direction & Notes:
+${beatGuidance?.trim() || `(Beat ${beatNum} of Chapter ${chapterNum})`}
+
+Generate 1 to 2 targeted clarifying questions specifically for Beat ${beatNum}.`;
+
+    draft = await groqClient.chatCompletion({
+      model: 'large',
+      messages: [
+        { role: 'system', content: GENERATE_SINGLE_BEAT_QUESTIONS_SYSTEM_PROMPT },
+        { role: 'user', content: qPrompt }
+      ],
+      temperature: questionsProfile.temperaturePlan,
+      maxTokens: questionsProfile.maxTokens,
+      reasoningEffort: questionsProfile.reasoningEffort,
+      sessionId: `plan_questions_ch_${chapterNum}_b_${beatNum}`,
+      workflow: 'PLAN_BEAT_QUESTIONS'
+    });
+    qSpinner.succeed(`Beat ${beatNum} clarifying questions ready.`);
+    groqClient?.quotaManager?.recordGenerationEnd?.();
+  } catch (err) {
+    qSpinner.warn(`Skipping Beat ${beatNum} clarifications: ${err.message}`);
+    return { answeredItems: [], clarificationsText: '' };
+  }
+
+  if (!draft || !draft.trim()) {
+    return { answeredItems: [], clarificationsText: '' };
+  }
+
+  const parsed = parseClarificationQuestions(draft);
+  const items = parsed.items.map((item) => ({
+    ...item,
+    beatNum,
+    beatTitle: item.beatTitle || beatTitle || `Beat ${beatNum}`
+  }));
+
+  if (items.length > 0 && activeUi.isInteractive && typeof activeUi.promptClarificationStep === 'function') {
+    onProgress?.({ phase: 'clarifications_input', chapterNum, beatNum, totalQuestions: items.length });
+    let openedInEditor = false;
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const stepRes = await activeUi.promptClarificationStep({
+        index: i,
+        total: items.length,
+        beatNum,
+        beatTitle: item.beatTitle,
+        qLabel: item.qLabel,
+        question: item.question
+      });
+
+      if (stepRes?.openInEditor) {
+        openedInEditor = true;
+        const prefilledMarkdown = serializeClarificationQuestions(
+          items,
+          `# Beat ${beatNum} Clarifications (Chapter ${chapterNum})\nAnswer below **Answer:** and click Submit & Continue (or Skip).`
+        );
+        try {
+          const editRes = await activeUi.editDocument({
+            kind: 'clarifications',
+            title: `Chapter ${chapterNum} Beat ${beatNum} Clarifications`,
+            content: prefilledMarkdown,
+            targetPath: planFilePath,
+            preferredEditor: config.editor,
+            helpText: 'Answer below **Answer:** for this beat, then click Submit & Continue (or Skip).'
+          });
+          if (editRes.submitted && editRes.content && editRes.content.trim()) {
+            const reparsed = parseClarificationQuestions(editRes.content);
+            const answered = reparsed.items.filter((q) => q.answer && q.answer.trim());
+            if (answered.length > 0) {
+              activeUi.notify('success', `✓ Recorded ${answered.length} clarification(s) for Beat ${beatNum}.`);
+              return {
+                answeredItems: answered,
+                clarificationsText: serializeClarificationQuestions(answered).trim()
+              };
+            }
+          }
+        } catch (err) {
+          activeUi.notify('warn', `Could not open editor (${err.message}). Continuing without clarifications.`);
+        }
+        break;
+      }
+
+      if (stepRes?.skipAll) {
+        break;
+      }
+      if (!stepRes?.skip && stepRes?.answer && stepRes.answer.trim()) {
+        items[i].answer = stepRes.answer.trim();
+      }
+    }
+
+    if (!openedInEditor) {
+      const answeredItems = items.filter((q) => q.answer && q.answer.trim());
+      if (answeredItems.length > 0) {
+        activeUi.notify('success', `✓ Recorded ${answeredItems.length} clarification answer(s) for Beat ${beatNum}.`);
+        return {
+          answeredItems,
+          clarificationsText: serializeClarificationQuestions(answeredItems).trim()
+        };
+      }
+    }
+    return { answeredItems: [], clarificationsText: '' };
+  }
+
+  return { answeredItems: [], clarificationsText: '' };
+}
+
 export async function runEditSingleBeatPlanWorkflow({
   chapterNum,
   targetBeatNum,
@@ -388,6 +447,7 @@ export async function runEditSingleBeatPlanWorkflow({
   conversationMgr,
   config,
   userGuidance = '',
+  autofillBeat = null,
   explicitCreativity = null,
   ui = null
 }) {
@@ -406,8 +466,6 @@ export async function runEditSingleBeatPlanWorkflow({
   const matchedBeat = existingBeats.find((b) => b.num === targetNum);
   const isEditingExisting = Boolean(matchedBeat);
   const existingHeader = parseChapterPlanHeader(existingPlan);
-  const configDefaultCreativity = config?.generation?.planningCreativity || config?.defaultPlanningCreativity || config?.planningCreativity || 'balanced';
-  const defaultBeatCreativity = explicitCreativity || matchedBeat?.planningCreativity || existingHeader.planningCreativity || configDefaultCreativity;
 
   if (isEditingExisting) {
     activeUi.notify('cyan', `\n  Editing Planned Beat ${targetNum} of Chapter ${chapterNum}: "${matchedBeat.title}"`);
@@ -416,10 +474,9 @@ export async function runEditSingleBeatPlanWorkflow({
   }
 
   let beatEditMode = 'generate_prompt';
-  let beatEvents = '';
-  let beatNotes = '';
+  let beatEvents = autofillBeat?.events || '';
+  let beatNotes = autofillBeat?.notes || '';
   let guidance = userGuidance;
-  let selectedPlanningCreativity = defaultBeatCreativity;
 
   while (true) {
     if (isEditingExisting && !userGuidance && activeUi.isInteractive) {
@@ -480,9 +537,7 @@ export async function runEditSingleBeatPlanWorkflow({
         }
 
         const editedClean = review.content.trim();
-        const finalBeatPlan = matchedBeat?.planningCreativity
-          ? upsertBeatCreativityComment(editedClean, matchedBeat.planningCreativity)
-          : editedClean;
+        const finalBeatPlan = stripCreativityComments(editedClean);
 
         await fs.mkdir(chapterDir, { recursive: true });
         await createBackup(planFile, cwd);
@@ -524,15 +579,12 @@ export async function runEditSingleBeatPlanWorkflow({
     }
 
     if (activeUi.isInteractive) {
-      const inputRes = await promptBeatInputsWithCreativity({
+      const inputRes = await promptBeatInputs({
         beatNum: targetNum,
         isEditingExisting,
         initialEvents: beatEvents,
         initialNotes: beatNotes,
-        defaultCreativity: selectedPlanningCreativity,
-        explicitCreativity,
-        skipTextPrompts: Boolean(userGuidance),
-        config,
+        skipTextPrompts: Boolean(userGuidance && !autofillBeat),
         ui: activeUi
       });
 
@@ -545,7 +597,6 @@ export async function runEditSingleBeatPlanWorkflow({
 
       beatEvents = inputRes.beatEvents;
       beatNotes = inputRes.beatNotes;
-      selectedPlanningCreativity = inputRes.beatCreativity;
 
       if (!userGuidance) {
         guidance = [
@@ -554,6 +605,11 @@ export async function runEditSingleBeatPlanWorkflow({
         ].filter(Boolean).join('\n\n');
       }
     }
+
+    const effectiveBeatOriginalNotes = mergeOriginalNotes(
+      matchedBeat?.authorOriginalNotes || '',
+      beatNotes?.trim() || ''
+    );
 
     const spinner = activeUi.spinner('Gathering story lore & beat context...').start();
     const instructions = await loadInstructions(cwd);
@@ -587,6 +643,16 @@ export async function runEditSingleBeatPlanWorkflow({
       reranker,
       isPaid
     });
+    const tasteCtx = await retrieveAuthorTasteContext({
+      queryText: searchQuery,
+      cwd,
+      vectorStore,
+      embedder,
+      reranker,
+      config,
+      topK: 3,
+      scope: 'planning'
+    });
 
     spinner.succeed('Context assembled.');
 
@@ -600,6 +666,11 @@ export async function runEditSingleBeatPlanWorkflow({
     });
 
     const activeStyle = assemblePlanningStyle(config);
+    const authorOriginalXml = buildAuthorOriginalInstructionsContext({
+      globalStyle: config?.writingStyle || '',
+      chapterOriginalNotes: existingHeader.authorOriginalNotes || '',
+      beatOriginalNotes: effectiveBeatOriginalNotes
+    });
     const beatContextBlock = [
       priorCondensedPlans.length > 0 ? `Prior Beats in Chapter ${chapterNum} (Condensed):\n${priorCondensedPlans.map((p) => `- ${p}`).join('\n')}` : '',
       previousBeatPlan ? `Immediate Preceding Beat Plan (Beat ${targetNum - 1} Full Plan):\n${previousBeatPlan}` : '',
@@ -616,23 +687,42 @@ export async function runEditSingleBeatPlanWorkflow({
     let returnedBackFromReview = false;
     const largeModel = config.models?.large || 'openai/gpt-oss-120b';
 
+    const storyBibleXmlForQ = tier1.length > 0 ? buildStoryBibleContext(tier1) : '';
+    const singleBeatClarifyRes = await runSingleBeatClarificationsStep({
+      chapterNum,
+      beatNum: targetNum,
+      beatTitle: matchedBeat?.title || `Beat ${targetNum}`,
+      beatGuidance: guidance,
+      chapterSummary: existingHeader.chapterSummary || '',
+      chapterInstructions: existingHeader.chapterInstructions || '',
+      previousBeatPlan,
+      storyBibleXml: storyBibleXmlForQ,
+      planFilePath: relPlanPath,
+      groqClient,
+      config,
+      activeUi
+    });
+    const beatClarificationBlock = singleBeatClarifyRes.clarificationsText
+      ? `\n<beat_author_clarifications>\n${singleBeatClarifyRes.clarificationsText}\n</beat_author_clarifications>\n`
+      : '';
+
     while (!accepted) {
-      const profile = getExecutionProfile('PLAN_BEAT', config, selectedPlanningCreativity);
-      const creativityDirective = buildPlanningCreativityDirective(selectedPlanningCreativity, 'beat');
+      const profile = getExecutionProfile('PLAN_BEAT', config);
+      const creativityDirective = buildPlanningCreativityDirective('balanced', 'beat');
       const planTemp = profile.temperaturePlan;
       const reasoningEffort = profile.reasoningEffort;
       const maxTokens = profile.maxTokens;
 
       const beatSpinner = activeUi.spinner(
         isEditingExisting
-          ? `Re-planning Beat ${targetNum} for Chapter ${chapterNum} (${selectedPlanningCreativity}, temp ${planTemp})...`
-          : `Drafting Beat ${targetNum} for Chapter ${chapterNum} (${selectedPlanningCreativity}, temp ${planTemp})...`
+          ? `Re-planning Beat ${targetNum} for Chapter ${chapterNum} (balanced, temp ${planTemp})...`
+          : `Drafting Beat ${targetNum} for Chapter ${chapterNum} (balanced, temp ${planTemp})...`
       ).start();
 
       try {
         const userPrompt = `${hierarchyXml}
 
-<writing_style_and_pacing_rules>
+${authorOriginalXml ? `${authorOriginalXml}\n\n` : ''}${tasteCtx.xml ? `${tasteCtx.xml}\n\n` : ''}<writing_style_and_pacing_rules>
 ${activeStyle || '(Standard literary prose guidelines)'}
 </writing_style_and_pacing_rules>
 
@@ -654,28 +744,26 @@ ${guidance || 'Improve the beat structure, deepen character motivation, and ensu
 ### OBJECTIVE FOR NEW BEAT ${targetNum}:
 ${guidance || 'Plan an impactful new beat advancing the chapter story arc seamlessly.'}
 `}
-${currentFeedback ? `\nRevision Feedback from previous attempt:\n${currentFeedback}` : ''}
+${beatClarificationBlock}${currentFeedback ? `\nRevision Feedback from previous attempt:\n${currentFeedback}` : ''}
 
-Generate the streamlined planning blueprint for Beat ${targetNum} matching:
+Generate the deterministic, complete scene blueprint for Beat ${targetNum} defining the entire scene chronologically from start to end (numbered list of every event and dialogue turn as it occurs and how it occurs, matching the author's intent with zero invented details):
 ### Beat ${targetNum}: [Short Beat Title]
 - **Characters:** [Comma-separated character names matching Story Bible]
 - **Setting:** [Location and time/environment]
 - **Beat Outline:**
-1. [Concrete physical action and level-appropriate grounded details]
-2. Speaker to Listener (how): "Verbatim line"
-3. [Physical reaction, non-verbal interaction, or subsequent step]
+1. [Exact chronological physical action / movement and how it occurs]
+2. Speaker to Listener (how): "Verbatim or author-intended line"
+3. [Exact physical reaction, non-verbal interaction, or subsequent step as it occurs]
 - **Author's Notes:** [Captures how and what the author wants to achieve: the emotional texture, subtext, and creative vision for this specific beat.]
 - **Beat Instructions:** [Concise beat-level prose directives: pacing, tone, and emotional distance. NO camera/screenplay jargon.]`;
 
-        if (groqClient?.quotaManager) {
-          const cd = config?.cooldownSeconds !== undefined ? config.cooldownSeconds : (activeUi.isInteractive ? 45 : 0);
-          await groqClient.quotaManager.enforceGenerationCooldown({
-            cooldownSeconds: cd,
-            isPaid,
-            onWait: activeUi.createCooldownHandler?.({ isPaid, model: largeModel, reason: 'cooldown' }),
-            signal: activeUi.signal
-          });
-        }
+        await enforceWorkflowCooldown({
+          groqClient,
+          config,
+          activeUi,
+          modelKey: 'large',
+          estimatedTokens: 1600
+        });
 
         finalBeatPlan = await groqClient.chatCompletion({
           model: 'large',
@@ -690,7 +778,7 @@ Generate the streamlined planning blueprint for Beat ${targetNum} matching:
           workflow: 'PLAN_BEAT'
         });
 
-        beatSpinner.succeed(`Generated Beat ${targetNum} plan (${selectedPlanningCreativity}, temp ${planTemp}).`);
+        beatSpinner.succeed(`Generated Beat ${targetNum} plan (balanced, temp ${planTemp}).`);
         if (groqClient?.quotaManager) {
           groqClient.quotaManager.recordGenerationEnd();
         }
@@ -699,32 +787,70 @@ Generate the streamlined planning blueprint for Beat ${targetNum} matching:
         return;
       }
 
-      activeUi.printPreview(`--- Beat ${targetNum} Plan Preview ---`, finalBeatPlan);
+      const draftForReview = upsertBeatOriginalNotes(
+        stripCreativityComments(finalBeatPlan),
+        effectiveBeatOriginalNotes
+      );
 
-      const { review, nextCreativity } = await reviewWithCreativitySupport({
-        reviewArgs: {
-          draftContent: finalBeatPlan,
-          previousContent: matchedBeat ? stripCreativityComments(matchedBeat.rawBlock || '') : '',
-          targetPath: relPlanPath,
-          itemLabel: `Chapter ${chapterNum} Beat ${targetNum} Plan`,
-          allowPause: false,
-          preferredEditor: config.editor,
-          quotaManager: groqClient?.quotaManager,
-          config,
-          model: largeModel
-        },
-        currentCreativity: selectedPlanningCreativity,
+      activeUi.printPreview(`--- Beat ${targetNum} Plan Preview ---`, draftForReview);
+
+      const review = await activeUi.reviewDraft({
+        draftContent: draftForReview,
+        previousContent: matchedBeat ? stripCreativityComments(matchedBeat.rawBlock || '') : '',
+        targetPath: relPlanPath,
+        itemLabel: `Chapter ${chapterNum} Beat ${targetNum} Plan`,
+        allowPause: false,
+        allowCreativityChange: false,
+        preferredEditor: config.editor,
+        quotaManager: groqClient?.quotaManager,
         config,
-        creativityMessage: `Select new Planning Creativity for Beat ${targetNum}:`,
-        ui: activeUi
+        model: largeModel
       });
 
       if (review.action === 'accept') {
-        finalBeatPlan = upsertBeatCreativityComment(review.content.trim(), selectedPlanningCreativity);
+        const rawAccepted = review.content.trim();
+        const acceptedContent = stripCreativityComments(rawAccepted);
+        const hasOrigInAccepted = /\*\*Author's Original Notes:\*\*/i.test(acceptedContent);
+        finalBeatPlan = hasOrigInAccepted
+          ? acceptedContent
+          : upsertBeatOriginalNotes(acceptedContent, effectiveBeatOriginalNotes);
+        if (rawAccepted !== draftForReview.trim()) {
+          const tasteRes = await learnFromAuthorChange({
+            cwd,
+            groqClient,
+            vectorStore,
+            embedder,
+            config,
+            sourcePath: relPlanPath,
+            changeKind: 'plan_beat_review_edit',
+            scope: 'planning',
+            beforeContent: draftForReview,
+            afterContent: rawAccepted,
+            contextLabel: `Chapter ${chapterNum} Beat ${targetNum} Plan`
+          });
+          if (tasteRes.learned) {
+            activeUi.emitMeta('files_changed', { paths: [tasteRes.path] });
+          }
+        }
         accepted = true;
-      } else if (review.action === 'change_creativity') {
-        selectedPlanningCreativity = nextCreativity;
       } else if (review.action === 'retry') {
+        if (review.feedback && review.feedback.trim()) {
+          const tasteRes = await learnFromAuthorChange({
+            cwd,
+            groqClient,
+            vectorStore,
+            embedder,
+            config,
+            sourcePath: relPlanPath,
+            changeKind: 'plan_beat_retry_feedback',
+            scope: 'planning',
+            feedbackText: review.feedback,
+            contextLabel: `Chapter ${chapterNum} Beat ${targetNum} Plan`
+          });
+          if (tasteRes.learned) {
+            activeUi.emitMeta('files_changed', { paths: [tasteRes.path] });
+          }
+        }
         currentFeedback = review.feedback || 'Please refine the action and goal/hook.';
       } else if (review.action === 'back') {
         activeUi.notify('warn', `\nBeat ${targetNum} plan draft discarded.`);
@@ -743,11 +869,18 @@ Generate the streamlined planning blueprint for Beat ${targetNum} matching:
     await fs.mkdir(chapterDir, { recursive: true });
     await createBackup(planFile, cwd);
 
-    const updatedPlan = updateBeatInPlan(existingPlan, targetNum, finalBeatPlan);
-    await fs.writeFile(planFile, updatedPlan, 'utf8');
-
+    let updatedPlan = updateBeatInPlan(existingPlan, targetNum, finalBeatPlan);
     const updatedBeats = parseBeatsFromPlan(updatedPlan);
     const matched = updatedBeats.find((b) => b.num === targetNum) || { num: targetNum, title: `Beat ${targetNum}`, rawBlock: finalBeatPlan };
+    if (singleBeatClarifyRes.answeredItems.length > 0) {
+      updatedPlan = upsertBeatClarificationsInPlan(
+        updatedPlan,
+        targetNum,
+        matched.title,
+        singleBeatClarifyRes.answeredItems
+      );
+    }
+    await fs.writeFile(planFile, updatedPlan, 'utf8');
     const condenseSpinner = activeUi.spinner(`Condensing Beat ${targetNum} plan with 20B model...`).start();
     try {
       await saveCondensedBeatPlan({
@@ -779,6 +912,151 @@ Generate the streamlined planning blueprint for Beat ${targetNum} matching:
   }
 }
 
+export async function runClarificationsStep({
+  chapterNum,
+  finalPlan,
+  planFilePath = '',
+  groqClient,
+  config,
+  activeUi,
+  onProgress = null
+}) {
+  if (!config?.groqApiKey || !finalPlan || finalPlan.includes('## Author Clarifications & Beat Directives')) {
+    return finalPlan;
+  }
+
+  onProgress?.({ phase: 'generating_clarifications', chapterNum });
+  activeUi.notify('cyan', '\n  Formulating beat clarifying questions (120B model)...');
+  const questionsProfile = getExecutionProfile('PLAN_BEAT_QUESTIONS', config);
+
+  let beatQuestionsDraft = '';
+  const qSpinner = activeUi.spinner('Generating open clarifying questions per beat...').start();
+  try {
+    await enforceWorkflowCooldown({
+      groqClient,
+      config,
+      activeUi,
+      modelKey: 'large',
+      estimatedTokens: 1500
+    });
+
+    const qPrompt = `Project Title: ${config.projectTitle || 'Novel'}
+Target: Chapter ${chapterNum} Plan
+
+${stripCreativityComments(finalPlan)}`;
+
+    beatQuestionsDraft = await groqClient.chatCompletion({
+      model: 'large',
+      messages: [
+        { role: 'system', content: GENERATE_BEAT_QUESTIONS_SYSTEM_PROMPT },
+        { role: 'user', content: qPrompt }
+      ],
+      temperature: questionsProfile.temperaturePlan,
+      maxTokens: questionsProfile.maxTokens,
+      reasoningEffort: questionsProfile.reasoningEffort,
+      sessionId: `plan_questions_chapter_${chapterNum}`,
+      workflow: 'PLAN_BEAT_QUESTIONS'
+    });
+    qSpinner.succeed('Beat clarifying questions generated.');
+    groqClient?.quotaManager?.recordGenerationEnd?.();
+  } catch (err) {
+    qSpinner.warn(`Skipping beat questions generation: ${err.message}`);
+    return finalPlan;
+  }
+
+  if (!beatQuestionsDraft || !beatQuestionsDraft.trim()) {
+    return finalPlan;
+  }
+
+  const parsed = parseClarificationQuestions(beatQuestionsDraft);
+  if (
+    parsed.items.length > 0 &&
+    activeUi.isInteractive &&
+    typeof activeUi.promptClarificationStep === 'function'
+  ) {
+    onProgress?.({ phase: 'clarifications_input', chapterNum, totalQuestions: parsed.items.length });
+    let openedInEditor = false;
+
+    for (let i = 0; i < parsed.items.length; i++) {
+      const item = parsed.items[i];
+      const stepRes = await activeUi.promptClarificationStep({
+        index: i,
+        total: parsed.items.length,
+        beatNum: item.beatNum,
+        beatTitle: item.beatTitle,
+        qLabel: item.qLabel,
+        question: item.question
+      });
+
+      if (stepRes?.openInEditor) {
+        openedInEditor = true;
+        const prefilledMarkdown = serializeClarificationQuestions(
+          parsed.items,
+          parsed.header || `# Chapter Plan Clarifications: Chapter ${chapterNum}\nAnswer the questions for each beat below to guide prose generation. Save and close when finished.`
+        );
+        try {
+          const editRes = await activeUi.editDocument({
+            kind: 'clarifications',
+            title: `Chapter ${chapterNum} Beat Clarifications`,
+            content: prefilledMarkdown,
+            targetPath: planFilePath,
+            preferredEditor: config.editor,
+            helpText: 'Answer below **Answer:** for any beat, then click Submit & Continue (or Skip).'
+          });
+          if (editRes.submitted && editRes.content && editRes.content.trim() && editRes.content.trim() !== beatQuestionsDraft.trim()) {
+            const nextPlan = `${finalPlan.trim()}\n\n## Author Clarifications & Beat Directives\n\n${editRes.content.trim()}\n`;
+            activeUi.notify('success', '✓ Author beat clarifications appended to chapter plan.');
+            return nextPlan;
+          }
+        } catch (err) {
+          activeUi.notify('warn', `Could not open editor (${err.message}). Continuing without beat clarifications.`);
+        }
+        break;
+      }
+
+      if (stepRes?.skipAll) {
+        break;
+      }
+      if (!stepRes?.skip && stepRes?.answer && stepRes.answer.trim()) {
+        parsed.items[i].answer = stepRes.answer.trim();
+      }
+    }
+
+    if (!openedInEditor) {
+      const answeredItems = parsed.items.filter((q) => q.answer && q.answer.trim());
+      if (answeredItems.length > 0) {
+        const serialized = serializeClarificationQuestions(answeredItems);
+        activeUi.notify('success', `✓ Recorded ${answeredItems.length} beat clarification answer(s) into chapter plan.`);
+        return `${finalPlan.trim()}\n\n## Author Clarifications & Beat Directives\n\n${serialized.trim()}\n`;
+      }
+      activeUi.notify('dim', 'No additional beat clarifications entered.');
+    }
+    return finalPlan;
+  }
+
+  activeUi.notify('cyan', activeUi.isCli
+    ? 'Opening questions in your editor. Add your beat-specific directives/answers, then save and close.'
+    : 'Beat clarifying questions opened in the Center Editor. Add your directives and click Submit (or Skip).');
+  try {
+    const editRes = await activeUi.editDocument({
+      kind: 'clarifications',
+      title: `Chapter ${chapterNum} Beat Clarifications`,
+      content: beatQuestionsDraft,
+      targetPath: planFilePath,
+      preferredEditor: config.editor,
+      helpText: 'Answer below **Answer:** for any beat, then click Submit & Continue (or Skip).'
+    });
+    if (editRes.submitted && editRes.content && editRes.content.trim() && editRes.content.trim() !== beatQuestionsDraft.trim()) {
+      activeUi.notify('success', '✓ Author beat clarifications appended to chapter plan.');
+      return `${finalPlan.trim()}\n\n## Author Clarifications & Beat Directives\n\n${editRes.content.trim()}\n`;
+    }
+    activeUi.notify('dim', 'No additional beat clarifications entered.');
+  } catch (err) {
+    activeUi.notify('warn', `Could not open editor (${err.message}). Continuing without beat clarifications.`);
+  }
+  return finalPlan;
+}
+
 export async function runPlanChapterWorkflow({
   chapterArg,
   cwd = process.cwd(),
@@ -788,12 +1066,18 @@ export async function runPlanChapterWorkflow({
   reranker,
   conversationMgr,
   config,
-  ui = null
+  ui = null,
+  oneShotAutonomous = false,
+  autonomousGuidance = '',
+  autofill = null,
+  autoStartWrite = false,
+  deferWriteToCaller = false,
+  onProgress = null
 }) {
   const activeUi = resolveUiAdapter(ui);
   let chapterNum = NaN;
   let targetBeatNum = null;
-  let userGuidance = '';
+  let userGuidance = String(autonomousGuidance || '').trim();
   let explicitCreativity = null;
 
   if (typeof chapterArg === 'number') {
@@ -822,7 +1106,9 @@ export async function runPlanChapterWorkflow({
       userGuidance = (twoNumMatch[3] || '').trim();
     } else if (singleNumMatch) {
       chapterNum = parseInt(singleNumMatch[1], 10);
-      userGuidance = (singleNumMatch[2] || '').trim();
+      if (!userGuidance) {
+        userGuidance = (singleNumMatch[2] || '').trim();
+      }
     }
   }
 
@@ -866,7 +1152,7 @@ export async function runPlanChapterWorkflow({
   let startWritingAfterPlan = false;
 
   if (targetBeatNum !== null) {
-    await runEditSingleBeatPlanWorkflow({
+    const res = await runEditSingleBeatPlanWorkflow({
       chapterNum,
       targetBeatNum,
       planFile,
@@ -881,10 +1167,15 @@ export async function runPlanChapterWorkflow({
       conversationMgr,
       config,
       userGuidance,
+      autofillBeat: Array.isArray(autofill?.beats) ? (autofill.beats[0] || null) : null,
       explicitCreativity,
       ui: activeUi
     });
-    return;
+    return {
+      completed: res !== '__back__',
+      chapterNum,
+      planPath: relPlanPath
+    };
   }
 
   let isEditingFullPlan = false;
@@ -1052,7 +1343,8 @@ export async function runPlanChapterWorkflow({
 
     await fs.mkdir(chapterDir, { recursive: true });
     await createBackup(planFile, cwd);
-    await fs.writeFile(planFile, review.content.trim() + '\n', 'utf8');
+    const editedFullPlan = stripCreativityComments(review.content.trim()) + '\n';
+    await fs.writeFile(planFile, editedFullPlan, 'utf8');
 
     const parsedBeats = parseBeatsFromPlan(review.content);
     if (parsedBeats.length > 0) {
@@ -1093,9 +1385,9 @@ export async function runPlanChapterWorkflow({
   }
 
   let guidance = userGuidance;
-  let chEvents = '';
-  let chNotes = '';
-  if (!guidance && activeUi.isInteractive) {
+  let chEvents = autofill?.chapterEvents || '';
+  let chNotes = autofill?.chapterNotes || '';
+  if ((!guidance || autofill) && activeUi.isInteractive) {
     let inputStep = 0;
     while (inputStep >= 0 && inputStep <= 1) {
       if (inputStep === 0) {
@@ -1103,12 +1395,12 @@ export async function runPlanChapterWorkflow({
           message: isEditingFullPlan
             ? `What changes or improvements would you like to make to Chapter ${chapterNum} plan? (Press Enter for structural polish):`
             : `What happens in Chapter ${chapterNum}? (Brief ideas, plot action, or press Enter for AI direction):`,
-          defaultValue: chEvents,
-          prefill: chEvents ? 'editable' : 'tab',
+          defaultValue: chEvents || (!isEditingFullPlan ? guidance : ''),
+          prefill: (chEvents || guidance) ? 'editable' : 'tab',
           multiline: true
         });
         if (isEscapeBack(ans)) {
-          return;
+          return { completed: false, cancelled: true };
         }
         chEvents = ans || '';
         inputStep = 1;
@@ -1127,10 +1419,13 @@ export async function runPlanChapterWorkflow({
         break;
       }
     }
-    guidance = [
+    const combinedPromptGuidance = [
       chEvents?.trim() ? `Chapter Events & Plot Direction:\n${chEvents.trim()}` : '',
       chNotes?.trim() ? `Author's Notes & Chapter Instructions:\n${chNotes.trim()}` : ''
     ].filter(Boolean).join('\n\n');
+    if (combinedPromptGuidance) {
+      guidance = combinedPromptGuidance;
+    }
   }
 
   const spinner = activeUi.spinner('Gathering story continuity & canonical sources...').start();
@@ -1155,6 +1450,16 @@ export async function runPlanChapterWorkflow({
     reranker,
     isPaid
   });
+  const chapterTasteCtx = await retrieveAuthorTasteContext({
+    queryText: searchQuery,
+    cwd,
+    vectorStore,
+    embedder,
+    reranker,
+    config,
+    topK: 3,
+    scope: 'planning'
+  });
 
   spinner.succeed('Context assembled.');
 
@@ -1167,23 +1472,23 @@ export async function runPlanChapterWorkflow({
     rollingSummary: conversationMgr?.getRollingSummary ? conversationMgr.getRollingSummary() : ''
   });
 
-  const configDefaultCreativity = config?.generation?.planningCreativity || config?.defaultPlanningCreativity || config?.planningCreativity || 'balanced';
-  const defaultChapterCreativity = explicitCreativity || (isEditingFullPlan ? existingHeader.planningCreativity : '') || configDefaultCreativity;
-  let selectedPlanningCreativity = explicitCreativity || await promptPlanningCreativity(config, {
-    defaultLevel: defaultChapterCreativity,
-    message: `Select Chapter ${chapterNum} Planning Creativity [default: ${defaultChapterCreativity}]:`,
-    ui: activeUi
+  const effectiveChapterOriginalNotes = mergeOriginalNotes(
+    isEditingFullPlan ? existingHeader.authorOriginalNotes : '',
+    chNotes?.trim() || ''
+  );
+  const chapterOriginalXml = buildAuthorOriginalInstructionsContext({
+    globalStyle: config?.writingStyle || '',
+    chapterOriginalNotes: effectiveChapterOriginalNotes
   });
-  if (isEscapeBack(selectedPlanningCreativity)) {
-    return;
-  }
 
   let finalPlan = '';
   const condensedBeatNums = new Set();
   const largeModel = config.models?.large || 'openai/gpt-oss-120b';
+  let clarificationsAskedPerBeat = false;
 
   if (!isEditingFullPlan) {
     activeUi.notify('cyan', `\n  Step 1: Planning Chapter ${chapterNum} Foundation (Summary & Instructions)...`);
+    onProgress?.({ phase: 'generating_header', chapterNum });
 
     const chapterAuthorOutline = guidance.trim();
 
@@ -1193,17 +1498,17 @@ export async function runPlanChapterWorkflow({
     let chapterHeaderContent = '';
 
     while (!headerAccepted) {
-      const headerProfile = getExecutionProfile('PLAN_CHAPTER_HEADER', config, selectedPlanningCreativity);
-      const headerCreativityDirective = buildPlanningCreativityDirective(selectedPlanningCreativity, 'header');
+      const headerProfile = getExecutionProfile('PLAN_CHAPTER_HEADER', config);
+      const headerCreativityDirective = buildPlanningCreativityDirective('balanced', 'header');
       const headerTemp = headerProfile.temperaturePlan;
       const headerReasoning = headerProfile.reasoningEffort;
       const headerMaxTokens = headerProfile.maxTokens;
 
-      const headerSpinner = activeUi.spinner(`Drafting Chapter ${chapterNum} Summary & Chapter Instructions (${selectedPlanningCreativity}, temp ${headerTemp})...`).start();
+      const headerSpinner = activeUi.spinner(`Drafting Chapter ${chapterNum} Summary & Chapter Instructions (balanced, temp ${headerTemp})...`).start();
       try {
         const headerPrompt = `${hierarchyXml}
 
-Target: Chapter ${chapterNum}
+${chapterOriginalXml ? `${chapterOriginalXml}\n\n` : ''}${chapterTasteCtx.xml ? `${chapterTasteCtx.xml}\n\n` : ''}Target: Chapter ${chapterNum}
 Author Guidance / Core Conflict:
 ${guidance.trim() || '(Rely on Story Bible and previous chapter arc)'}
 
@@ -1212,15 +1517,13 @@ ${headerFeedback ? `\nRevision Feedback:\n${headerFeedback}` : ''}
 
 Draft the Chapter Title, Chapter Summary (1-2 paragraphs), and Chapter Instructions (under 50 words) adhering strictly to the schema.`;
 
-        if (groqClient?.quotaManager) {
-          const cd = config?.cooldownSeconds !== undefined ? config.cooldownSeconds : (activeUi.isInteractive ? 45 : 0);
-          await groqClient.quotaManager.enforceGenerationCooldown({
-            cooldownSeconds: cd,
-            isPaid,
-            onWait: activeUi.createCooldownHandler?.({ isPaid, model: largeModel, reason: 'cooldown' }),
-            signal: activeUi.signal
-          });
-        }
+        await enforceWorkflowCooldown({
+          groqClient,
+          config,
+          activeUi,
+          modelKey: 'large',
+          estimatedTokens: 1600
+        });
 
         chapterHeaderContent = await groqClient.chatCompletion({
           model: 'large',
@@ -1235,7 +1538,7 @@ Draft the Chapter Title, Chapter Summary (1-2 paragraphs), and Chapter Instructi
           workflow: 'PLAN_CHAPTER_HEADER'
         });
 
-        headerSpinner.succeed(`Drafted Chapter ${chapterNum} Foundation (${selectedPlanningCreativity}, temp ${headerTemp}).`);
+        headerSpinner.succeed(`Drafted Chapter ${chapterNum} Foundation (balanced, temp ${headerTemp}).`);
         if (groqClient?.quotaManager) {
           groqClient.quotaManager.recordGenerationEnd();
         }
@@ -1244,31 +1547,68 @@ Draft the Chapter Title, Chapter Summary (1-2 paragraphs), and Chapter Instructi
         return;
       }
 
-      activeUi.printPreview(`--- Chapter ${chapterNum} Foundation Preview ---`, chapterHeaderContent);
+      const headerForReview = upsertChapterOriginalNotes(
+        stripCreativityComments(chapterHeaderContent),
+        effectiveChapterOriginalNotes
+      );
 
-      const { review, nextCreativity } = await reviewWithCreativitySupport({
-        reviewArgs: {
-          draftContent: chapterHeaderContent,
-          targetPath: relPlanPath,
-          itemLabel: `Chapter ${chapterNum} Foundation`,
-          allowPause: false,
-          preferredEditor: config.editor,
-          quotaManager: groqClient?.quotaManager,
-          config,
-          model: largeModel
-        },
-        currentCreativity: selectedPlanningCreativity,
+      activeUi.printPreview(`--- Chapter ${chapterNum} Foundation Preview ---`, headerForReview);
+
+      const review = await activeUi.reviewDraft({
+        draftContent: headerForReview,
+        targetPath: relPlanPath,
+        itemLabel: `Chapter ${chapterNum} Foundation`,
+        allowPause: false,
+        allowCreativityChange: false,
+        preferredEditor: config.editor,
+        quotaManager: groqClient?.quotaManager,
         config,
-        creativityMessage: `Select new Chapter ${chapterNum} Planning Creativity:`,
-        ui: activeUi
+        model: largeModel
       });
 
       if (review.action === 'accept') {
-        chapterHeaderContent = upsertChapterCreativityComment(review.content.trim(), selectedPlanningCreativity);
+        const rawAccepted = review.content.trim();
+        const acceptedHeader = stripCreativityComments(rawAccepted);
+        chapterHeaderContent = /##\s+Author's Original Notes/i.test(acceptedHeader)
+          ? acceptedHeader
+          : upsertChapterOriginalNotes(acceptedHeader, effectiveChapterOriginalNotes);
+        if (rawAccepted !== headerForReview.trim()) {
+          const tasteRes = await learnFromAuthorChange({
+            cwd,
+            groqClient,
+            vectorStore,
+            embedder,
+            config,
+            sourcePath: relPlanPath,
+            changeKind: 'plan_header_review_edit',
+            scope: 'planning',
+            beforeContent: headerForReview,
+            afterContent: rawAccepted,
+            contextLabel: `Chapter ${chapterNum} Foundation Plan`
+          });
+          if (tasteRes.learned) {
+            activeUi.emitMeta('files_changed', { paths: [tasteRes.path] });
+          }
+        }
         headerAccepted = true;
-      } else if (review.action === 'change_creativity') {
-        selectedPlanningCreativity = nextCreativity;
       } else if (review.action === 'retry') {
+        if (review.feedback && review.feedback.trim()) {
+          const tasteRes = await learnFromAuthorChange({
+            cwd,
+            groqClient,
+            vectorStore,
+            embedder,
+            config,
+            sourcePath: relPlanPath,
+            changeKind: 'plan_header_retry_feedback',
+            scope: 'planning',
+            feedbackText: review.feedback,
+            contextLabel: `Chapter ${chapterNum} Foundation Plan`
+          });
+          if (tasteRes.learned) {
+            activeUi.emitMeta('files_changed', { paths: [tasteRes.path] });
+          }
+        }
         headerFeedback = review.feedback || 'Please refine the chapter summary and tone instructions.';
       } else if (review.action === 'back') {
         activeUi.notify('warn', `\nChapter ${chapterNum} foundation draft discarded.`);
@@ -1281,7 +1621,7 @@ Draft the Chapter Title, Chapter Summary (1-2 paragraphs), and Chapter Instructi
     await fs.writeFile(planFile, currentPlanMarkdown, 'utf8');
     activeUi.emitMeta('files_changed', { paths: [relPlanPath] });
 
-    const { title: chTitle, chapterSummary: chSummary, chapterInstructions: chInstructions } = parseChapterPlanHeader(currentPlanMarkdown);
+    const { title: chTitle, chapterSummary: chSummary, chapterInstructions: chInstructions, authorOriginalNotes: chOriginalNotes } = parseChapterPlanHeader(currentPlanMarkdown);
 
     // 2. Plan Beats sequentially over multiple requests (Beats 1, 2, 3...)
     let currentBeatNum = 1;
@@ -1290,16 +1630,15 @@ Draft the Chapter Title, Chapter Summary (1-2 paragraphs), and Chapter Instructi
 
     while (continuePlanningBeats) {
       activeUi.notify('cyan', `\n  Step 2.${currentBeatNum}: Planning Beat ${currentBeatNum} for Chapter ${chapterNum}`);
+      onProgress?.({ phase: 'planning_beat', chapterNum, beatNum: currentBeatNum });
       const prevInputs = savedInputsByBeat.get(currentBeatNum) || {};
+      const beatAutofill = Array.isArray(autofill?.beats) ? autofill.beats[currentBeatNum - 1] : null;
 
-      const inputRes = await promptBeatInputsWithCreativity({
+      const inputRes = await promptBeatInputs({
         beatNum: currentBeatNum,
         isEditingExisting: false,
-        initialEvents: prevInputs.beatEvents || '',
-        initialNotes: prevInputs.beatNotes || '',
-        defaultCreativity: selectedPlanningCreativity,
-        explicitCreativity,
-        config,
+        initialEvents: prevInputs.beatEvents || beatAutofill?.events || '',
+        initialNotes: prevInputs.beatNotes || beatAutofill?.notes || '',
         ui: activeUi
       });
 
@@ -1322,7 +1661,7 @@ Draft the Chapter Title, Chapter Summary (1-2 paragraphs), and Chapter Instructi
         inputRes.beatEvents?.trim() ? `Beat Events & Plot Outline:\n${inputRes.beatEvents.trim()}` : '',
         inputRes.beatNotes?.trim() ? `Author's Notes & Beat Instructions:\n${inputRes.beatNotes.trim()}` : ''
       ].filter(Boolean).join('\n\n');
-      let beatCreativity = inputRes.beatCreativity;
+      const beatOriginalNotes = (inputRes.beatNotes || '').trim();
 
       const existingPlanSoFar = await fs.readFile(planFile, 'utf8');
       const beatsSoFar = parseBeatsFromPlan(existingPlanSoFar);
@@ -1357,19 +1696,50 @@ Draft the Chapter Title, Chapter Summary (1-2 paragraphs), and Chapter Instructi
           beatTier1 = [...beatRag.tier1, ...tier1.filter((c) => !seenIds.has(c.id))].slice(0, 5);
         }
       }
+      const beatTasteCtx = await retrieveAuthorTasteContext({
+        queryText: perBeatQuery || searchQuery,
+        cwd,
+        vectorStore,
+        embedder,
+        reranker,
+        config,
+        topK: 3,
+        scope: 'planning'
+      });
+
+      const storyBibleXmlForBeatQ = beatTier1.length > 0 ? buildStoryBibleContext(beatTier1) : '';
+      const beatClarifyRes = await runSingleBeatClarificationsStep({
+        chapterNum,
+        beatNum: currentBeatNum,
+        beatTitle: `Beat ${currentBeatNum}`,
+        beatGuidance,
+        chapterSummary: chSummary,
+        chapterInstructions: chInstructions,
+        previousBeatPlan,
+        storyBibleXml: storyBibleXmlForBeatQ,
+        planFilePath: relPlanPath,
+        groqClient,
+        config,
+        activeUi,
+        onProgress
+      });
+      clarificationsAskedPerBeat = true;
+      const beatClarificationBlock = beatClarifyRes.clarificationsText
+        ? `\n<beat_author_clarifications>\n${beatClarifyRes.clarificationsText}\n</beat_author_clarifications>\n`
+        : '';
 
       let beatPlanDraft = '';
       let beatAccepted = false;
       let beatFeedback = '';
 
       while (!beatAccepted) {
-        const beatProfile = getExecutionProfile('PLAN_CHAPTER_BEAT', config, beatCreativity);
-        const beatCreativityDirective = buildPlanningCreativityDirective(beatCreativity, 'beat');
+        const beatProfile = getExecutionProfile('PLAN_CHAPTER_BEAT', config);
+        const beatCreativityDirective = buildPlanningCreativityDirective('balanced', 'beat');
         const beatTemp = beatProfile.temperaturePlan;
         const beatReasoning = beatProfile.reasoningEffort;
         const beatMaxTokens = beatProfile.maxTokens;
 
-        const beatSpinner = activeUi.spinner(`Drafting Beat ${currentBeatNum} Plan (${beatCreativity}, temp ${beatTemp})...`).start();
+        const beatSpinner = activeUi.spinner(`Drafting Beat ${currentBeatNum} Plan (balanced, temp ${beatTemp})...`).start();
         try {
           const storyBibleXml = beatTier1.length > 0 ? buildStoryBibleContext(beatTier1) : '';
           const sysInstrXml = instructions && instructions.trim()
@@ -1387,7 +1757,13 @@ Draft the Chapter Title, Chapter Summary (1-2 paragraphs), and Chapter Instructi
             previousBeatPlan ? `### Immediate Preceding Beat Plan (Beat ${currentBeatNum - 1} Full Plan):\n${previousBeatPlan}` : ''
           ].filter(Boolean).join('\n\n') || '(First beat of this chapter)';
 
-          const beatUserPrompt = `${sysInstrXml}${storyBibleXml ? `${storyBibleXml}\n\n` : ''}${macroContinuityBlock ? `<macro_story_continuity>\n${macroContinuityBlock}\n</macro_story_continuity>\n\n` : ''}${chapterAuthorOutline ? `<chapter_author_outline>\nFull Chapter Arc & Milestones specified by Author:\n${chapterAuthorOutline}\n</chapter_author_outline>\n\n` : ''}<chapter_foundation>
+          const beatOriginalXml = buildAuthorOriginalInstructionsContext({
+            globalStyle: config?.writingStyle || '',
+            chapterOriginalNotes: chOriginalNotes || effectiveChapterOriginalNotes,
+            beatOriginalNotes
+          });
+
+          const beatUserPrompt = `${sysInstrXml}${storyBibleXml ? `${storyBibleXml}\n\n` : ''}${macroContinuityBlock ? `<macro_story_continuity>\n${macroContinuityBlock}\n</macro_story_continuity>\n\n` : ''}${beatOriginalXml ? `${beatOriginalXml}\n\n` : ''}${beatTasteCtx.xml ? `${beatTasteCtx.xml}\n\n` : ''}${chapterAuthorOutline ? `<chapter_author_outline>\nFull Chapter Arc & Milestones specified by Author:\n${chapterAuthorOutline}\n</chapter_author_outline>\n\n` : ''}<chapter_foundation>
 Chapter Title: ${chTitle || `Chapter ${chapterNum}`}
 Chapter Summary: ${chSummary}
 ${chInstructions ? `Chapter Instructions: ${chInstructions}` : ''}
@@ -1401,28 +1777,26 @@ ${beatCreativityDirective}
 
 ### OBJECTIVE FOR BEAT ${currentBeatNum}:
 ${beatGuidance.trim() || (chapterAuthorOutline ? `Execute Beat ${currentBeatNum} precisely as specified in <chapter_author_outline>. Obey the exact sequence, verbatim dialogue, and intentional silences.` : 'Advance the chapter narrative arc with concrete character tension and pacing.')}
-${beatFeedback ? `\nRevision Feedback from previous attempt:\n${beatFeedback}` : ''}
+${beatClarificationBlock}${beatFeedback ? `\nRevision Feedback from previous attempt:\n${beatFeedback}` : ''}
 
-Generate the streamlined planning blueprint for Beat ${currentBeatNum} matching:
+Generate the deterministic, complete scene blueprint for Beat ${currentBeatNum} defining the entire scene chronologically from start to end (numbered list of every event and dialogue turn as it occurs and how it occurs, matching the author's intent with zero invented details):
 ### Beat ${currentBeatNum}: [Short Beat Title]
 - **Characters:** [Comma-separated character names matching Story Bible]
 - **Setting:** [Location and time/environment]
 - **Beat Outline:**
-1. [Concrete physical action and level-appropriate grounded details]
-2. Speaker to Listener (how): "Verbatim line"
-3. [Physical reaction, non-verbal interaction, or subsequent step]
+1. [Exact chronological physical action / movement and how it occurs]
+2. Speaker to Listener (how): "Verbatim or author-intended line"
+3. [Exact physical reaction, non-verbal interaction, or subsequent step as it occurs]
 - **Author's Notes:** [Captures how and what the author wants to achieve: the emotional texture, subtext, and creative vision for this specific beat.]
 - **Beat Instructions:** [Concise beat-level prose directives: pacing, tone, and emotional distance. NO camera/screenplay jargon.]`;
 
-          if (groqClient?.quotaManager) {
-            const cd = config?.cooldownSeconds !== undefined ? config.cooldownSeconds : (activeUi.isInteractive ? 45 : 0);
-            await groqClient.quotaManager.enforceGenerationCooldown({
-              cooldownSeconds: cd,
-              isPaid,
-              onWait: activeUi.createCooldownHandler?.({ isPaid, model: largeModel, reason: 'cooldown' }),
-              signal: activeUi.signal
-            });
-          }
+          await enforceWorkflowCooldown({
+            groqClient,
+            config,
+            activeUi,
+            modelKey: 'large',
+            estimatedTokens: 1600
+          });
 
           beatPlanDraft = await groqClient.chatCompletion({
             model: 'large',
@@ -1437,7 +1811,7 @@ Generate the streamlined planning blueprint for Beat ${currentBeatNum} matching:
             workflow: 'PLAN_CHAPTER_BEAT'
           });
 
-          beatSpinner.succeed(`Drafted Beat ${currentBeatNum} Plan (${beatCreativity}, temp ${beatTemp}).`);
+          beatSpinner.succeed(`Drafted Beat ${currentBeatNum} Plan (balanced, temp ${beatTemp}).`);
           if (groqClient?.quotaManager) {
             groqClient.quotaManager.recordGenerationEnd();
           }
@@ -1446,34 +1820,63 @@ Generate the streamlined planning blueprint for Beat ${currentBeatNum} matching:
           return;
         }
 
-        activeUi.printPreview(`--- Beat ${currentBeatNum} Plan Preview ---`, beatPlanDraft);
+        const beatDraftForReview = upsertBeatOriginalNotes(
+          stripCreativityComments(beatPlanDraft),
+          beatOriginalNotes
+        );
 
-        const { review: beatReview, nextCreativity } = await reviewWithCreativitySupport({
-          reviewArgs: {
-            draftContent: beatPlanDraft,
-            targetPath: relPlanPath,
-            itemLabel: `Chapter ${chapterNum} Beat ${currentBeatNum} Plan`,
-            allowPause: true,
-            preferredEditor: config.editor,
-            quotaManager: groqClient?.quotaManager,
-            config,
-            model: largeModel
-          },
-          currentCreativity: beatCreativity,
+        activeUi.printPreview(`--- Beat ${currentBeatNum} Plan Preview ---`, beatDraftForReview);
+
+        const beatReview = await activeUi.reviewDraft({
+          draftContent: beatDraftForReview,
+          targetPath: relPlanPath,
+          itemLabel: `Chapter ${chapterNum} Beat ${currentBeatNum} Plan`,
+          allowPause: true,
+          allowCreativityChange: false,
+          preferredEditor: config.editor,
+          quotaManager: groqClient?.quotaManager,
           config,
-          creativityMessage: `Select new Planning Creativity for Beat ${currentBeatNum}:`,
-          ui: activeUi
+          model: largeModel
         });
 
         if (beatReview.action === 'accept') {
-          beatPlanDraft = upsertBeatCreativityComment(beatReview.content.trim(), beatCreativity);
+          const rawAccepted = beatReview.content.trim();
+          const acceptedBeat = stripCreativityComments(rawAccepted);
+          beatPlanDraft = /\*\*Author's Original Notes:\*\*/i.test(acceptedBeat)
+            ? acceptedBeat
+            : upsertBeatOriginalNotes(acceptedBeat, beatOriginalNotes);
+          if (rawAccepted !== beatDraftForReview.trim()) {
+            const tasteRes = await learnFromAuthorChange({
+              cwd,
+              groqClient,
+              vectorStore,
+              embedder,
+              config,
+              sourcePath: relPlanPath,
+              changeKind: 'plan_chapter_beat_review_edit',
+              scope: 'planning',
+              beforeContent: beatDraftForReview,
+              afterContent: rawAccepted,
+              contextLabel: `Chapter ${chapterNum} Beat ${currentBeatNum} Plan`
+            });
+            if (tasteRes.learned) {
+              activeUi.emitMeta('files_changed', { paths: [tasteRes.path] });
+            }
+          }
           beatAccepted = true;
 
           currentPlanMarkdown = updateBeatInPlan(currentPlanMarkdown, currentBeatNum, beatPlanDraft);
-          await fs.writeFile(planFile, currentPlanMarkdown, 'utf8');
-
           const allBeats = parseBeatsFromPlan(currentPlanMarkdown);
           const currentBeatObj = allBeats.find((b) => b.num === currentBeatNum) || { num: currentBeatNum, title: `Beat ${currentBeatNum}`, rawBlock: beatPlanDraft };
+          if (beatClarifyRes.answeredItems.length > 0) {
+            currentPlanMarkdown = upsertBeatClarificationsInPlan(
+              currentPlanMarkdown,
+              currentBeatNum,
+              currentBeatObj.title,
+              beatClarifyRes.answeredItems
+            );
+          }
+          await fs.writeFile(planFile, currentPlanMarkdown, 'utf8');
           const condenseSpinner = activeUi.spinner(`Condensing Beat ${currentBeatNum} plan with 20B model...`).start();
           try {
             await saveCondensedBeatPlan({
@@ -1506,6 +1909,9 @@ Generate the streamlined planning blueprint for Beat ${currentBeatNum} matching:
                 ]
               });
               if (isEscapeBack(nextChoice) || nextChoice === 'finish') {
+                if (autoStartWrite) {
+                  startWritingAfterPlan = true;
+                }
                 continuePlanningBeats = false;
               } else if (nextChoice === 'write') {
                 startWritingAfterPlan = true;
@@ -1532,20 +1938,36 @@ Generate the streamlined planning blueprint for Beat ${currentBeatNum} matching:
 
           if (currentBeatNum >= 1 && process.stdin.isTTY) {
             const menuStatus = await handlePostBeatMenu();
-            if (menuStatus === 'paused') return;
+            if (menuStatus === 'paused') return { completed: false, paused: true };
           } else if (currentBeatNum >= 1 && !activeUi.isCli && activeUi.isInteractive) {
             const menuStatus = await handlePostBeatMenu();
-            if (menuStatus === 'paused') return;
+            if (menuStatus === 'paused') return { completed: false, paused: true };
           } else {
             if (currentBeatNum >= 3 && !activeUi.isInteractive) {
+              if (autoStartWrite) startWritingAfterPlan = true;
               continuePlanningBeats = false;
             } else {
               currentBeatNum++;
             }
           }
-        } else if (beatReview.action === 'change_creativity') {
-          beatCreativity = nextCreativity;
         } else if (beatReview.action === 'retry') {
+          if (beatReview.feedback && beatReview.feedback.trim()) {
+            const tasteRes = await learnFromAuthorChange({
+              cwd,
+              groqClient,
+              vectorStore,
+              embedder,
+              config,
+              sourcePath: relPlanPath,
+              changeKind: 'plan_chapter_beat_retry_feedback',
+              scope: 'planning',
+              feedbackText: beatReview.feedback,
+              contextLabel: `Chapter ${chapterNum} Beat ${currentBeatNum} Plan`
+            });
+            if (tasteRes.learned) {
+              activeUi.emitMeta('files_changed', { paths: [tasteRes.path] });
+            }
+          }
           beatFeedback = beatReview.feedback || 'Please refine the action, character motivation, and scene instructions.';
         } else if (beatReview.action === 'back') {
           activeUi.notify('warn', `\nBeat ${currentBeatNum} plan draft discarded.`);
@@ -1566,20 +1988,20 @@ Generate the streamlined planning blueprint for Beat ${currentBeatNum} matching:
     let accepted = false;
 
     while (!accepted) {
-      const profile = getExecutionProfile('PLAN_CHAPTER', config, selectedPlanningCreativity);
-      const creativityDirective = buildPlanningCreativityDirective(selectedPlanningCreativity, 'beat');
+      const profile = getExecutionProfile('PLAN_CHAPTER', config);
+      const creativityDirective = buildPlanningCreativityDirective('balanced', 'beat');
       const planTemp = profile.temperaturePlan;
       const reasoningEffort = profile.reasoningEffort;
       const maxTokens = profile.maxTokens;
 
-      const planSpinner = activeUi.spinner(`Revising Beat Plan for Chapter ${chapterNum} (${selectedPlanningCreativity}, temp ${planTemp})...`).start();
+      const planSpinner = activeUi.spinner(`Revising Beat Plan for Chapter ${chapterNum} (balanced, temp ${planTemp})...`).start();
 
       try {
         const activeStyle = assemblePlanningStyle(config);
 
         const userPrompt = `${hierarchyXml}
 
-<writing_style_and_pacing_rules>
+${chapterOriginalXml ? `${chapterOriginalXml}\n\n` : ''}${chapterTasteCtx.xml ? `${chapterTasteCtx.xml}\n\n` : ''}<writing_style_and_pacing_rules>
 Author's Writing Style & Tone Specification:
 ${activeStyle || '(Standard literary prose guidelines)'}
 
@@ -1603,15 +2025,13 @@ You are editing and improving the existing Chapter ${chapterNum} plan above acco
 - Address the author's revision guidance.
 - Output the complete, revised Chapter ${chapterNum} plan matching the streamlined Beat blueprint schema (Characters, Setting, Beat Outline, Author's Notes, Beat Instructions).`;
 
-        if (groqClient?.quotaManager) {
-          const cd = config?.cooldownSeconds !== undefined ? config.cooldownSeconds : (activeUi.isInteractive ? 45 : 0);
-          await groqClient.quotaManager.enforceGenerationCooldown({
-            cooldownSeconds: cd,
-            isPaid,
-            onWait: activeUi.createCooldownHandler?.({ isPaid, model: largeModel, reason: 'cooldown' }),
-            signal: activeUi.signal
-          });
-        }
+        await enforceWorkflowCooldown({
+          groqClient,
+          config,
+          activeUi,
+          modelKey: 'large',
+          estimatedTokens: 1600
+        });
 
         finalPlan = await groqClient.chatCompletion({
           model: 'large',
@@ -1626,7 +2046,7 @@ You are editing and improving the existing Chapter ${chapterNum} plan above acco
           workflow: 'PLAN_CHAPTER'
         });
 
-        planSpinner.succeed(`Revised Chapter ${chapterNum} plan (${selectedPlanningCreativity}, temp ${planTemp}).`);
+        planSpinner.succeed(`Revised Chapter ${chapterNum} plan (balanced, temp ${planTemp}).`);
         if (groqClient?.quotaManager) {
           groqClient.quotaManager.recordGenerationEnd();
         }
@@ -1635,39 +2055,87 @@ You are editing and improving the existing Chapter ${chapterNum} plan above acco
         return;
       }
 
-      activeUi.printPreview(`--- Chapter ${chapterNum} Plan Preview ---`, finalPlan);
+      // Preserve chapter-level and per-beat Author's Original Notes deterministically
+      let planForReview = stripCreativityComments(finalPlan);
+      if (!/##\s+Author's Original Notes/i.test(planForReview) && effectiveChapterOriginalNotes) {
+        planForReview = upsertChapterOriginalNotes(planForReview, effectiveChapterOriginalNotes);
+      }
+      for (const oldBeat of existingBeats) {
+        if (oldBeat.authorOriginalNotes) {
+          const revisedBeats = parseBeatsFromPlan(planForReview);
+          const matchedRevised = revisedBeats.find((b) => b.num === oldBeat.num);
+          if (matchedRevised && !matchedRevised.authorOriginalNotes) {
+            const withNotes = upsertBeatOriginalNotes(matchedRevised.rawBlock, oldBeat.authorOriginalNotes);
+            planForReview = updateBeatInPlan(planForReview, oldBeat.num, withNotes);
+          }
+        }
+      }
 
-      const validation = validatePlanFormat(finalPlan);
+      activeUi.printPreview(`--- Chapter ${chapterNum} Plan Preview ---`, planForReview);
+
+      const validation = validatePlanFormat(planForReview);
       if (!validation.valid) {
         activeUi.notify('warn', `\nWarning: Could not detect standard "### Beat N:" headings. Please review or edit.`);
       } else {
         activeUi.notify('dim', `Detected ${validation.beatCount} structured beats.\n`);
       }
 
-      const { review, nextCreativity } = await reviewWithCreativitySupport({
-        reviewArgs: {
-          draftContent: finalPlan,
-          previousContent: existingPlan,
-          targetPath: relPlanPath,
-          itemLabel: `Chapter ${chapterNum} Plan`,
-          allowPause: false,
-          preferredEditor: config.editor,
-          quotaManager: groqClient?.quotaManager,
-          config,
-          model: largeModel
-        },
-        currentCreativity: selectedPlanningCreativity,
+      const review = await activeUi.reviewDraft({
+        draftContent: planForReview,
+        previousContent: existingPlan,
+        targetPath: relPlanPath,
+        itemLabel: `Chapter ${chapterNum} Plan`,
+        allowPause: false,
+        allowCreativityChange: false,
+        preferredEditor: config.editor,
+        quotaManager: groqClient?.quotaManager,
         config,
-        creativityMessage: `Select new Chapter ${chapterNum} Planning Creativity:`,
-        ui: activeUi
+        model: largeModel
       });
 
       if (review.action === 'accept') {
-        finalPlan = upsertChapterCreativityComment(review.content, selectedPlanningCreativity);
+        const rawAccepted = review.content.trim();
+        finalPlan = stripCreativityComments(review.content);
+        if (!/##\s+Author's Original Notes/i.test(finalPlan) && effectiveChapterOriginalNotes) {
+          finalPlan = upsertChapterOriginalNotes(finalPlan, effectiveChapterOriginalNotes);
+        }
+        if (rawAccepted !== planForReview.trim()) {
+          const tasteRes = await learnFromAuthorChange({
+            cwd,
+            groqClient,
+            vectorStore,
+            embedder,
+            config,
+            sourcePath: relPlanPath,
+            changeKind: 'plan_chapter_review_edit',
+            scope: 'planning',
+            beforeContent: planForReview,
+            afterContent: rawAccepted,
+            contextLabel: `Chapter ${chapterNum} Plan`
+          });
+          if (tasteRes.learned) {
+            activeUi.emitMeta('files_changed', { paths: [tasteRes.path] });
+          }
+        }
         accepted = true;
-      } else if (review.action === 'change_creativity') {
-        selectedPlanningCreativity = nextCreativity;
       } else if (review.action === 'retry') {
+        if (review.feedback && review.feedback.trim()) {
+          const tasteRes = await learnFromAuthorChange({
+            cwd,
+            groqClient,
+            vectorStore,
+            embedder,
+            config,
+            sourcePath: relPlanPath,
+            changeKind: 'plan_chapter_retry_feedback',
+            scope: 'planning',
+            feedbackText: review.feedback,
+            contextLabel: `Chapter ${chapterNum} Plan`
+          });
+          if (tasteRes.learned) {
+            activeUi.emitMeta('files_changed', { paths: [tasteRes.path] });
+          }
+        }
         currentFeedback = review.feedback || 'Please refine beat pacing and dramatic turns.';
       } else if (review.action === 'back') {
         activeUi.notify('warn', `\nChapter ${chapterNum} plan draft discarded.`);
@@ -1676,60 +2144,19 @@ You are editing and improving the existing Chapter ${chapterNum} plan above acco
     }
   }
 
-  // Ensure chapter-level planning creativity comment is present on finalPlan
-  finalPlan = upsertChapterCreativityComment(finalPlan, selectedPlanningCreativity);
+  finalPlan = stripCreativityComments(finalPlan);
 
-  // Requirement: 120B Open Questions at high reasoning upon finishing chapter plan
-  if (config.groqApiKey && !finalPlan.includes('## Author Clarifications & Beat Directives')) {
-    activeUi.notify('cyan', '\n  Formulating beat clarifying questions (120B model)...');
-    const questionsProfile = getExecutionProfile('PLAN_BEAT_QUESTIONS', config);
-    const qSpinner = activeUi.spinner('Generating open clarifying questions per beat...').start();
-    let beatQuestionsDraft = '';
-    try {
-      const qPrompt = `Project Title: ${config.projectTitle || 'Novel'}
-Target: Chapter ${chapterNum} Plan
-
-${stripCreativityComments(finalPlan)}`;
-
-      beatQuestionsDraft = await groqClient.chatCompletion({
-        model: 'large',
-        messages: [
-          { role: 'system', content: GENERATE_BEAT_QUESTIONS_SYSTEM_PROMPT },
-          { role: 'user', content: qPrompt }
-        ],
-        temperature: questionsProfile.temperaturePlan,
-        maxTokens: questionsProfile.maxTokens,
-        reasoningEffort: questionsProfile.reasoningEffort,
-        sessionId: `plan_questions_chapter_${chapterNum}`,
-        workflow: 'PLAN_BEAT_QUESTIONS'
-      });
-      qSpinner.succeed('Beat clarifying questions generated.');
-    } catch (err) {
-      qSpinner.warn(`Skipping beat questions generation: ${err.message}`);
-    }
-
-    if (beatQuestionsDraft && beatQuestionsDraft.trim()) {
-      activeUi.notify('cyan', activeUi.isCli
-        ? 'Opening questions in your editor. Add your beat-specific directives/answers, then save and close.'
-        : 'Beat clarifying questions opened in the Center Editor. Add your directives and click Submit (or Skip).');
-      try {
-        const editRes = await activeUi.editDocument({
-          kind: 'clarifications',
-          title: `Chapter ${chapterNum} Beat Clarifications`,
-          content: beatQuestionsDraft,
-          preferredEditor: config.editor,
-          helpText: 'Answer below **Answer:** for any beat, then click Submit & Continue (or Skip).'
-        });
-        if (editRes.submitted && editRes.content && editRes.content.trim() && editRes.content.trim() !== beatQuestionsDraft.trim()) {
-          finalPlan = `${finalPlan.trim()}\n\n## Author Clarifications & Beat Directives\n\n${editRes.content.trim()}\n`;
-          activeUi.notify('success', '✓ Author beat clarifications appended to chapter plan.');
-        } else {
-          activeUi.notify('dim', 'No additional beat clarifications entered.');
-        }
-      } catch (err) {
-        activeUi.notify('warn', `Could not open editor (${err.message}). Continuing without beat clarifications.`);
-      }
-    }
+  // Ask targeted end-of-chapter beat clarifying questions only if per-beat clarifications were not already asked
+  if (!clarificationsAskedPerBeat) {
+    finalPlan = await runClarificationsStep({
+      chapterNum,
+      finalPlan,
+      planFilePath: relPlanPath,
+      groqClient,
+      config,
+      activeUi,
+      onProgress
+    });
   }
 
   await fs.mkdir(chapterDir, { recursive: true });
@@ -1775,7 +2202,7 @@ ${stripCreativityComments(finalPlan)}`;
     syncSpinner.fail(`Indexing failed: ${err.message}`);
   }
 
-  if (startWritingAfterPlan) {
+  if (startWritingAfterPlan && !deferWriteToCaller) {
     activeUi.notify('success', `\nTransitioning to write Chapter ${chapterNum} Beat 1...`);
     const { runWriteChapterWorkflow } = await import('./writeChapter.js');
     await runWriteChapterWorkflow({
@@ -1790,4 +2217,12 @@ ${stripCreativityComments(finalPlan)}`;
       ui: activeUi
     });
   }
+
+  return {
+    completed: true,
+    chapterNum,
+    planPath: relPlanPath,
+    beatCount: finalBeats.length,
+    shouldStartWriting: startWritingAfterPlan
+  };
 }

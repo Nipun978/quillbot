@@ -1,0 +1,340 @@
+# Quillbot — AI Novel-Writing CLI & Local 3-Pane Web IDE
+
+> **Write long-form fiction with Story Bible canon, 100% local Hybrid RAG, deterministic beat-by-beat drafting, and an agent that learns your exact prose taste — from your terminal or a local Obsidian-style 3-pane Web IDE.**
+
+![Quillbot Web IDE in Vesper Dark](docs/media/ide-vesper-dark.png)
+
+---
+
+## 20-Second Product Intro (With Voiceover & Music)
+
+Click the animated preview below to watch/play the **20-second 1080p product-launch video** ([`docs/media/quillbot-intro.mp4`](docs/media/quillbot-intro.mp4)) with energetic narration and an upbeat 124 BPM synth-pop score:
+
+[![Watch the 20-second Quillbot Intro Video (with voice & music)](docs/media/quillbot-intro-preview.gif)](docs/media/quillbot-intro.mp4)
+
+> **Tip:** On GitHub, clicking the preview opens [`docs/media/quillbot-intro.mp4`](docs/media/quillbot-intro.mp4) directly. Locally, open [`docs/media/quillbot-intro.mp4`](docs/media/quillbot-intro.mp4) in any media player for full 1080p audio + video.
+
+---
+
+## Why Quillbot?
+
+Most AI writing tools either hallucinate plot twists mid-chapter, forget established character details after 10,000 words, or upload your manuscript to third-party vector clouds. **Quillbot** treats novel writing as an architectural craft:
+
+- **Dual Interface — One Shared Brain:** Work in the distraction-free **Terminal CLI REPL** (`quillbot`) or launch the **3-Pane Web IDE** (`quillbot ui`). Both run the exact same workflows, Story Bible, and local RAG index.
+- **100% Local Hybrid RAG (Zero Cloud Vector Lock-In):** Your manuscript, Story Bible, and notes are chunked locally, embedded via **Ollama** (`embeddinggemma`, with automatic dimension probing), searched via **LanceDB** (Vector + BM25 Full-Text with Reciprocal Rank Fusion), and reranked on your CPU by a local ONNX cross-encoder (`Xenova/ms-marco-MiniLM-L-6-v2`).
+- **Permanent Zero-Invention Engine:** Planning runs deterministically (`balanced`, temp `0.1`) and prose generation is locked to `0.3` temperature under a strict zero-hallucination directive — Quillbot never invents unrequested characters, props, or plot twists.
+- **4-Tier Hierarchy of Truth:** Established manuscript chapters & `.condensed/` progress override earlier baseline lore, while **Author's Original Notes** override learned taste and AI instructions.
+- **Dual-Scope Author Taste Learning:** Every substantial prose edit (`chapter.md`), review `[E]dit`, or `[R]etry` feedback updates `.quillbot/author-taste.md` under isolated `Writing Taste` and `Planning Taste` profiles — complete with your last 3 categorized `Before -> After` craft lessons.
+- **Pre-Review Continuity Critic:** Every drafted beat is audited before you see it against a 4-point checklist (`Plan Followed`, `Author Vision`, `Instructions`, `Grammar & Spelling`) with targeted `[F]ix` selection.
+- **Free & Paid Groq Tier Friendly:** Works seamlessly on Groq's Free Tier (with automatic rate-limit probing, live daily usage percentage bar, and countdown backoff) or Paid/Developer tiers (zero cooldowns, `high` reasoning effort, and `story-bible/references/` ingestion).
+
+---
+
+## Visual Tour
+
+### 1. 3-Pane Web IDE & Obsidian-Style Inline Live Preview (`Vesper Dark`)
+Write directly in CodeMirror 6 with **Inline** live preview (formatting syntax hides off your cursor line, `<!-- BEAT N -->` markers become clean pills), a Markdown toolbar, Focus Mode, Beat Jump Pills, live RAG status indicators, and `@file` / `/` chat context.
+
+![3-Pane Web IDE in Vesper Dark](docs/media/ide-vesper-dark.png)
+
+### 2. Split Plan View & Beat Blueprints
+Inspect raw Markdown beat blueprints side-by-side with rendered previews, `## Author's Original Notes`, and explicit inline dialogue tags (`Maren to Vance (low, steady): "..."`).
+
+![Split Plan View](docs/media/ide-split-plan.png)
+
+### 3. Notion Light Theme & Dual-Scope Author Taste Profile
+Switch effortlessly between **8 built-in themes** (4 Dark: `Vesper Dark`, `GitHub Dark`, `Obsidian Dark`, `Nord Night`; 4 Light: `Daylight`, `Warm Paper`, `GitHub Light`, `Notion Light`) and inspect what Quillbot has learned in `.quillbot/author-taste.md`.
+
+![Notion Light Theme and Author Taste Profile](docs/media/ide-notion-light.png)
+
+### 4. Terminal CLI REPL & Continuity Critic Review Gate
+Prefer pure terminal speed? Run `quillbot` in any novel folder for `/` fuzzy command menus, `2-stage Esc` step-back navigation, Windows TTY freeze protection, and single-keystroke `[A/R/E/F/P]` beat review gates.
+
+![Terminal CLI REPL with Continuity Critic](docs/media/cli-terminal.png)
+
+### 5. Workspace Settings & One-Click Clean Manuscript Export
+Tune models, Groq tier, reasoning effort, Continuity Critic, and Author Taste Learning in Settings (`/config`), and compile clean `.md` or `.txt` manuscripts (single chapter, range like `1-3`, or full novel with optional `* * *` scene breaks) in Export (`/export`).
+
+| Settings (`/config`) | Export (`/export`) |
+| :---: | :---: |
+| ![Workspace Settings Modal](docs/media/ide-settings-modal.png) | ![Export Manuscript Modal](docs/media/ide-export-modal.png) |
+
+---
+
+## Prerequisites & Quickstart
+
+### Prerequisites
+1. **Node.js `>= 20.0.0`**
+2. **Ollama** installed locally ([ollama.com](https://ollama.com)) — Quillbot auto-starts Ollama and pulls `embeddinggemma` if missing (or run `ollama pull embeddinggemma` beforehand).
+3. **Groq API Key** — free or pay-as-you-go from [console.groq.com](https://console.groq.com).
+
+### Installation
+```bash
+# 1. Clone the repository
+git clone <repo-url> quillbot
+cd quillbot
+
+# 2. Install backend, CLI & Web IDE dependencies and build the frontend
+npm run setup
+
+# (Or step-by-step:)
+# npm install
+# npm run ui:install
+# npm run ui:build
+
+# 3. Link `quillbot` globally
+npm link
+```
+
+### Launch in Any Novel Directory
+```bash
+mkdir my-novel && cd my-novel
+
+# Option A: Launch the 3-Pane Web IDE (opens http://127.0.0.1:4173)
+quillbot ui
+
+# Option B: Launch the Interactive Terminal CLI REPL
+quillbot
+```
+
+> **Tip:** You can also point the Web IDE at another folder without `cd`:
+> ```bash
+> quillbot ui --dir /path/to/my-novel --port 4173 --no-open
+> ```
+
+---
+
+## Step-by-Step Novel Walkthrough (With Examples)
+
+### Step 1: Configure Your Studio (`/config`)
+On first launch, Quillbot's onboarding wizard probes your Groq API key to detect your plan tier (`Free` vs. `Paid/Developer`), saves your preferred models (`openai/gpt-oss-120b` for planning/prose, `openai/gpt-oss-20b` for critic/condensing/taste), and generates an AI-sharpened prose guide under 100 words in `.quillbot/instructions.md`.
+
+Example `.quillbot/instructions.md`:
+```markdown
+# The Salt Cartographer — Literary Prose & Pacing Instructions
+
+## Author Writing Style Preferences & Enhanced Prose Guide
+### Author Stated Preferences (Original Instructions — Higher Precedence):
+Close third-person limited, tactile maritime realism, restrained dialogue with physical subtext.
+
+### AI-Enhanced Literary Prose Specification (Global Stylized Instructions < 100 words):
+Write in close third-person limited, past tense. Ground tension in physical action,
+maritime textures, and clipped dialogue. Ban melodramatic adjectives and explicit exposition.
+```
+
+---
+
+### Step 2: Seed Your Story Bible (`/init`)
+Run `/init` and paste your story synopsis. Quillbot asks clarifying questions so it never guesses missing lore, and scaffolds **4 Tier 1 canon files** inside `story-bible/`:
+- `story-bible/plot-overview.md`
+- `story-bible/characters.md`
+- `story-bible/locations.md`
+- `story-bible/world-and-lore.md`
+
+Paid-tier users can also ingest research notes and worldbuilding documents directly into `story-bible/references/`.
+
+Example `story-bible/characters.md`:
+```markdown
+## Maren Solis
+- **Role:** Harbour cartographer for the Outer Shoals Guild.
+- **Traits:** Left-handed; ink-stained knuckles; carries a brass-hinged sounding lead.
+- **Motivation:** Recover her brother's hydrographic ledger from Black Reef Beacon.
+```
+
+---
+
+### Step 3: Plan Chapter 1 Beat-by-Beat (`/plan 1`)
+Run `/plan 1` (or `/plan 1 2` to edit Beat 2, or `/plan 1 add` to append a new beat).
+
+Quillbot asks for your **Chapter Events / Outline** and **Author Instructions**, then builds sequential numbered beats in `project/chapter-01/plan.md`. Your original instructions are preserved untouched in `Author's Original Notes` so they always outrank AI phrasing:
+
+```markdown
+# Chapter 1: The Sounding Line
+
+## Chapter Summary
+Maren meets Captain Vance at Lowhaven Quay before dawn to cast off before Warden Pell's tally.
+
+## Author's Original Notes
+Keep Maren's brother's name unspoken in Beat 1; let the stamped brass case carry the history.
+
+## Beats
+
+### Beat 1: Low Tide at Pier Four
+- **Characters:** Maren Solis, Captain Tarek Vance
+- **Setting:** Lowhaven Quay, Pier Four, before sunrise
+- **Beat Outline:**
+1. Maren kneels beside the mooring bollard and checks the splice on the bowline before Vance boards.
+2. Vance sets a tin oilskin satchel on the gunwale and tests the wind with a wet thumb.
+3. Maren to Vance (low, steady): "Slack water won't hold past six bells."
+4. Vance to Maren (curt): "Then stow the vellum below before the excise bell rings."
+- **Author's Notes:** Establish their working rhythm through physical tasks.
+- **Beat Instructions:** Focus on cold basalt, creaking hemp, and muted lantern light.
+```
+
+> **Dialogue Tag Tip:** Writing `Speaker to Listener (delivery cue): "Line"` in your plan tells Quillbot *who* speaks *to whom* and with *what subtext*, while the **Anti-Bracket Prose Rule** guarantees raw tags never leak into your manuscript.
+
+---
+
+### Step 4: Write & Audit Prose Beat-by-Beat (`/write 1`)
+Run `/write 1` (or target a specific beat with `/write 1 2`). For each beat, Quillbot assembles:
+1. Your **Style & Original Notes** + **Learned Author Taste**
+2. Relevant **Story Bible** & **Condensed Horizon** chunks from Local Hybrid RAG
+3. The **last 350 words** of Beat `N-1` (plus the **first 150 words** of Beat `N+1` as a downstream anchor when rewriting an earlier beat!)
+
+Before showing the draft, the **Continuity Critic** runs a 4-point check. You then review via single-keystroke hotkeys (CLI) or interactive cards (Web IDE):
+- **`[A]ccept`** — Commits the beat to `project/chapter-01/chapter.md` under `<!-- BEAT N -->` and condenses facts, dialogue, and sensory anchors into `.condensed/`.
+- **`[R]etry`** — Regenerates the beat with your revision notes (and teaches `.quillbot/author-taste.md`).
+- **`[F]ix`** — Lets you select specific Continuity Critic issue numbers (e.g. `1 3` or `all`) to repair automatically.
+- **`[E]dit`** — Opens the draft in the Web IDE Center Editor (with **Compare Diff**!) or your CLI `$EDITOR` / Notepad.
+- **`[P]ause`** — Saves progress safely and returns to the prompt.
+
+---
+
+### Step 5: Let Quillbot Learn Your Craft (`.quillbot/author-taste.md`)
+Whenever you make a substantial edit to `chapter.md` in the Web IDE (`>= 12` changed words, debounced 20s after saving), edit a draft at a review gate, or give `[R]etry` feedback, Quillbot distills *why* you changed it into `.quillbot/author-taste.md`:
+
+```markdown
+## Writing Taste
+### Learned Taste Profile
+#### Prose, Diction & Dialogue Taste
+- Keep dialogue spare and unsentimental; omit adverbial speech tags in favor of physical beats.
+
+### Edit Lessons Log
+#### [2026-12-10] project/chapter-01/chapter.md
+- **Trying to Achieve:** Sharpen opening dock tension without melodrama.
+- **Taste Lesson:** Anchor unease in tactile handwork and clipped verbal exchanges.
+- **Exact Changes:**
+  - **[Imagery]** Before: The ominous gray sea whispered dark secrets against the rotting pier. -> After: Cold brine slapped the green pilings, leaving salt rime along the iron cleats.
+  - **[Dialogue]** Before: "I don't think we should go out tonight," Mira said nervously. -> After: "Tide's wrong." Mira kept her thumb on the brass clasp.
+```
+
+Your **Planning Taste** (`## Planning Taste`) and **Writing Taste** (`## Writing Taste`) stay strictly isolated so prose phrasing rules never pollute scene outlines, and only your **last 3 diff-backed exact changes** are injected into active writing prompts alongside semantic RAG recall of older lessons.
+
+---
+
+### Step 6: Export Your Manuscript (`/export`)
+Compile publication-ready manuscripts into `exports/` with all `<!-- BEAT N -->` comments and placeholder headers stripped:
+
+```bash
+/export all                     # Full novel -> exports/<title>-manuscript.md
+/export 1-3                     # Chapters 1 to 3 -> exports/<title>-ch1-3.md
+/export 2 txt                   # Single chapter plain text -> exports/<title>-chapter-02.txt
+/export all --scene-breaks      # Insert `* * *` dividers between beats
+```
+
+---
+
+## Use Cases
+
+| Use Case | How Quillbot Solves It |
+| :--- | :--- |
+| **1. Multi-Book & Long-Form Novelists (50k–150k+ words)** | Prevents mid-book amnesia without blowing context limits using `.condensed/story-so-far.md`, per-chapter `.condensed/chapters/chapter-XX/` 3-facet memory (Facts, Dialogue, Sensory Anchors), and 350-word tail + 150-word downstream anchors. |
+| **2. Disciplined Outliners Who Hate Plot Drift** | Locks planning to `0.1` (`balanced`) and prose to `0.3` with a Permanent Zero-Invention Directive. You approve every beat blueprint (`plan.md`) before a single word of prose is drafted. |
+| **3. Voice-Driven Authors Polishing Prose** | Write and revise directly in Obsidian-style **Inline** Live Preview or `DiffMergeView`. Quillbot learns your exact vocabulary, rhythm, and dialogue habits into `.quillbot/author-taste.md` (`Dialogue`, `Imagery`, `Prose`, `Pacing`, `Action`). |
+| **4. Worldbuilders & Historical / Sci-Fi Writers (Paid Tier)** | Drop technical manuals, historical timelines, or deep lore dossiers into `story-bible/references/`. Hybrid RAG (Vector + BM25 + ONNX Reranker) cites exact files directly in chat with one-click file opening. |
+| **5. Mid-Draft Continuity Auditing & Brainstorming** | Highlight lines in the Web IDE editor (`Sel L12-L24`), `@mention` a Story Bible file, or ask `/bible` or `/chat` questions like *"Does Beat 2 contradict Warden Pell's motive?"* — answered strictly from indexed canon. |
+| **6. Privacy-First & Free-Tier Authors** | Embeddings, LanceDB indices, cross-encoder reranking, and backups all stay 100% on your disk. Works smoothly on a free Groq key with automatic cooldown timers and a live `Daily Usage Left` meter. |
+
+---
+
+## Web IDE Features & Keyboard Shortcuts
+
+- **4 Editor View Modes + Diff:** `Source` (syntax-highlighted Markdown), `Inline` (Obsidian-style live preview + formatting toolbar + Focus Mode), `Preview` (clean rendered prose), `Split` (side-by-side Markdown + Preview), and `Diff` (side-by-side merge view for review edits & external disk conflicts).
+- **Beat Jump Pills (`BeatBar`):** One-click navigation to any beat inside `plan.md` or `chapter.md` with per-beat word counts.
+- **Context-Aware Chat Composer:** Toggle `Active: <file>`, auto-attach editor text selections (`Sel L10-L22`), `@mention` any workspace file, or type `/` for instant command autocomplete.
+- **Session Management:** Create `/new` sessions (auto-archived to RAG-indexed Markdown), `/archive`, or `/load` past brainstorming sessions from the header dropdown.
+- **Safety Backups:** Every file save or deletion creates a timestamped snapshot in `.quillbot/backups/`.
+
+### Keyboard Shortcuts
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl/Cmd + P` | Quick Open fuzzy file finder |
+| `Ctrl/Cmd + S` | Save active file (creates backup, syncs RAG, triggers debounced taste learning) |
+| `Ctrl/Cmd + B` | Toggle left Novel Explorer sidebar |
+| `Ctrl/Cmd + J` | Toggle right Quillbot Agent sidebar |
+| `Space` | Skip active cooldown timer (Paid tier, outside text inputs) |
+| `Esc` (CLI) | Stage 1 clears current input line; Stage 2 steps back cleanly |
+
+---
+
+## Complete Command Reference
+
+### Terminal Entrypoint (`bin/quillbot.js`)
+```bash
+quillbot                          # Launch interactive terminal REPL in current directory
+quillbot ui                       # Launch 3-Pane Web IDE on http://127.0.0.1:4173
+quillbot ui --port 4200           # Custom port
+quillbot ui --dir ./my-novel      # Target a specific novel directory
+quillbot ui --no-open             # Start server without auto-opening browser
+quillbot --web                    # Alias for `quillbot ui`
+quillbot --version | --help       # Print version or CLI usage
+```
+
+### Slash Commands (REPL & Web IDE Chat)
+| Command | Syntax | Purpose |
+| :--- | :--- | :--- |
+| `/init` | `/init [synopsis]` | Seed `story-bible/` canon files from a synopsis |
+| `/bible` | `/bible [query \| save \| create \| edit \| list]` | Query or manage Story Bible lore |
+| `/plan` | `/plan [chapter] [beat \| add] [guidance]` | Plan full chapter, revise one beat, or add a beat |
+| `/write` | `/write [chapter] [beat] [notes]` | Draft or edit prose beat-by-beat with Continuity Critic |
+| `/export` | `/export [chapter \| range \| all] [txt] [--scene-breaks]` | Compile clean `.md` or `.txt` manuscripts |
+| `/sync` | `/sync` | Incremental SHA-256 sync to LanceDB + BM25 rebuild |
+| `/status` | `/status` | View active chapter/beat, tracked files, chunk count & quota |
+| `/config` | `/config` | Run configuration wizard (CLI) or open Settings modal (Web IDE) |
+| `/new` | `/new` | Archive active chat and start a fresh session |
+| `/load` | `/load` | Restore an archived session |
+| `/archive` | `/archive` | Explicitly archive current session |
+| `/help` | `/help` | Show command reference |
+| `/exit` | `/exit` | Cleanly close watchers, LanceDB, and exit CLI |
+
+*(Typing any plain message without `/` queries your entire novel workspace via Hybrid RAG.)*
+
+---
+
+## Novel Workspace Directory Structure
+
+```text
+my-novel/
+├── .quillbot/
+│   ├── config.json             # Groq API key, tier, models, Ollama settings, critic & taste toggles
+│   ├── instructions.md         # Global POV, tense, and AI-enhanced style guide
+│   ├── author-taste.md         # [Tier 4] Learned Writing & Planning Taste + exact edit diffs
+│   ├── state.json              # File SHA-256 hashes, active chapter/beat, daily usage
+│   ├── backups/                # Automatic timestamped backups
+│   └── index/                  # Local LanceDB vector & BM25 tables
+├── story-bible/                # [Tier 1] characters.md, locations.md, world-and-lore.md, plot-overview.md, references/
+├── .condensed/                 # [Tier 2] story-so-far.md + per-chapter 3-facet summaries
+├── project/                    # [Tier 2] chapter-XX/{plan.md, chapter.md, summary.md}
+├── conversations/              # [Tier 3] current.json + archive/
+├── exports/                    # Clean compiled manuscripts (.md / .txt)
+└── logs/                       # conversations.log audit trail
+```
+
+### Free Tier vs. Paid / Developer Tier
+| Capability | Free Tier | Paid / Developer Tier |
+| :--- | :--- | :--- |
+| **Core Story Bible (`characters`, `locations`, `world-and-lore`, `plot-overview`)** | Indexed (Tier 1) | Indexed (Tier 1) |
+| **Custom Subfolders & `story-bible/references/`** | Omitted from RAG (badged `Paid` in Explorer) | Fully indexed & uploaded via UI/CLI |
+| **Reasoning Effort** | `low` / `medium` (`high` for clarifying Qs) | `low` / `medium` / `high` |
+| **Generation Cooldown** | 45s default cooldown (live timer) | `0s` (or skippable with `Space`) |
+
+---
+
+## Development & Troubleshooting
+
+### NPM Scripts
+```bash
+npm start       # Launch CLI REPL
+npm run ui      # Launch built Web IDE server
+npm run ui:dev  # Concurrent backend + Vite HMR dev server (port 5173)
+npm run ui:install# Install Web IDE frontend dependencies (`web/node_modules`)
+npm run ui:build# Type-check & build `web/dist/`
+npm run setup   # One-step install (backend + Web IDE) and frontend build
+npm test        # Run all 27 Node test files (189 tests)
+```
+
+### Common Troubleshooting
+- **Web IDE shows "Quillbot Web IDE bundle not built yet":** Run `npm run ui:build` from the repository root, then restart `quillbot ui`.
+- **Ollama connection warning or slow first retrieval:** Ensure Ollama is installed and running (`ollama serve`). On first retrieval, the local ONNX reranker (`Xenova/ms-marco-MiniLM-L-6-v2`, ~23 MB) caches locally; subsequent queries run immediately on CPU.
+- **Changed Ollama embedding model:** Quillbot auto-detects vector dimensions on startup and resets/re-indexes LanceDB cleanly if dimensions change. You can also run `/sync` anytime.
+- **Want to verify architecture internals?** See [`project.md`](project.md) for the complete technical specification, Mermaid data-flow diagrams, and subsystem analysis.

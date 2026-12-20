@@ -9,8 +9,8 @@ lerna-debug.log*
 
 # Environment and local configs
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 *.local
 
 # Quillbot runtime, secrets, RAG index, and generated workspace data
@@ -35,14 +35,25 @@ Desktop.ini
 .idea/
 *.swp
 *.swo
+*.sw?
 *~
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
 
 # Temporary / build / cache
 .sf/
+.vite/
+web/.vite/
 dist/
 build/
 coverage/
 .nyc_output/
+.eslintcache
+*.tsbuildinfo
+playwright-report/
+test-results/
 tmp/
 temp/
 *.tmp

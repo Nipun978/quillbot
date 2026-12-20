@@ -145,7 +145,7 @@ export async function startWebServer({
     }
   });
 
-  // Lightweight UI file watcher (covers exports & .quillbot/instructions.md too)
+  // Lightweight UI file watcher (covers exports, instructions.md, and author-taste.md)
   let uiDebounce = null;
   const changedBatch = new Set();
   const uiWatcher = chokidar.watch(
@@ -154,7 +154,8 @@ export async function startWebServer({
       path.join(resolvedCwd, 'project'),
       path.join(resolvedCwd, '.condensed'),
       path.join(resolvedCwd, 'exports'),
-      path.join(resolvedCwd, '.quillbot', 'instructions.md')
+      path.join(resolvedCwd, '.quillbot', 'instructions.md'),
+      path.join(resolvedCwd, '.quillbot', 'author-taste.md')
     ],
     {
       ignoreInitial: true,

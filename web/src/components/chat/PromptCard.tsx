@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, Check, FileUp, Plus, SkipForward, Trash2, X } from 'lucide-react';
+import { ArrowLeft, Check, FileEdit, FileUp, Plus, SkipForward, Trash2, X } from 'lucide-react';
 import type { PromptRequestData } from '../../types/ide';
 
 interface PromptCardProps {
@@ -26,7 +26,7 @@ export function PromptCard({ prompt, onRespond }: PromptCardProps) {
   }, [prompt.requestId, prompt.defaultValue]);
 
   useEffect(() => {
-    if (prompt.kind !== 'text') return;
+    if (prompt.kind !== 'text' && prompt.kind !== 'clarification_step') return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
@@ -36,6 +36,102 @@ export function PromptCard({ prompt, onRespond }: PromptCardProps) {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [prompt.kind, prompt.requestId, textVal, onRespond]);
+
+  if (prompt.kind === 'clarification_step') {
+    const stepNum = (prompt.index ?? 0) + 1;
+    const totalNum = prompt.total ?? 1;
+    return (
+      <div
+        className="rounded-lg border p-3 space-y-2.5 text-xs shadow-sm"
+        style={{ background: 'var(--bg-elevated)', borderColor: 'var(--accent)' }}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span
+            className="text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded border"
+            style={{ background: 'var(--accent-soft)', borderColor: 'var(--accent)', color: 'var(--accent-hover)' }}
+          >
+            Beat {prompt.beatNum ?? 1} · {prompt.qLabel || 'Q1'} ({stepNum}/{totalNum})
+          </span>
+          <button
+            type="button"
+            onClick={() => submitOnce({ openInEditor: true })}
+            className="flex items-center gap-1 px-2 py-1 rounded border text-[11px] hover:bg-[var(--bg-hover)]"
+            style={{ borderColor: 'var(--border-strong)', color: 'var(--cyan)' }}
+            title="Open all clarification questions in the Center Editor"
+          >
+            <FileEdit className="w-3 h-3" />
+            <span>Open All in Editor</span>
+          </button>
+        </div>
+
+        {prompt.beatTitle && (
+          <div className="text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+            {prompt.beatTitle}
+          </div>
+        )}
+
+        <div className="font-semibold text-[var(--text-primary)] leading-relaxed">
+          {prompt.question || prompt.message}
+        </div>
+
+        <textarea
+          autoFocus
+          rows={2}
+          value={textVal}
+          onChange={(e) => setTextVal(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+              e.preventDefault();
+              e.stopPropagation();
+              e.nativeEvent?.stopPropagation?.();
+              submitOnce({ value: textVal });
+            }
+          }}
+          placeholder="Answer inline in chat (Ctrl+Enter to submit)…"
+          className="w-full px-2.5 py-1.5 rounded border text-xs outline-none resize-y"
+          style={{
+            background: 'var(--bg-input)',
+            borderColor: 'var(--border)',
+            color: 'var(--text-primary)'
+          }}
+        />
+
+        <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => submitOnce({ skip: true })}
+              className="flex items-center gap-1 px-2 py-1 rounded border hover:bg-[var(--bg-hover)]"
+              style={{ borderColor: 'var(--border)', color: 'var(--text-secondary)' }}
+            >
+              <SkipForward className="w-3 h-3" />
+              Skip
+            </button>
+            {totalNum > 1 && (
+              <button
+                type="button"
+                onClick={() => submitOnce({ skipAll: true })}
+                className="px-2 py-1 rounded border hover:bg-[var(--bg-hover)]"
+                style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+              >
+                Skip All
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => submitOnce({ value: textVal })}
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded font-medium"
+            style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
+          >
+            <Check className="w-3 h-3" />
+            <span>Submit Answer</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   if (prompt.kind === 'select') {
     return (

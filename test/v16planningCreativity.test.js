@@ -18,49 +18,42 @@ import {
 } from '../src/llm/prompts.js';
 import { parseBeatsFromPlan, runContinuityCritic } from '../src/workflows/writeChapter.js';
 
-test('1. Planning Creativity Tiers: Schema, levels, and temperature resolution (0.1 to 0.9)', () => {
-  assert.deepEqual(PLANNING_CREATIVITY_LEVELS, ['off', 'low', 'balanced', 'expressive', 'highly expressive']);
+test('1. Planning Mode Locked to Deterministic Balanced: Schema, single level, and fixed temperature resolution (0.1)', () => {
+  assert.deepEqual(PLANNING_CREATIVITY_LEVELS, ['balanced']);
 
   assert.equal(resolvePlanningTemperature('off'), 0.1);
-  assert.equal(resolvePlanningTemperature('low'), 0.3);
-  assert.equal(resolvePlanningTemperature('balanced'), 0.5);
-  assert.equal(resolvePlanningTemperature('expressive'), 0.7);
-  assert.equal(resolvePlanningTemperature('highly expressive'), 0.9);
+  assert.equal(resolvePlanningTemperature('low'), 0.1);
+  assert.equal(resolvePlanningTemperature('balanced'), 0.1);
+  assert.equal(resolvePlanningTemperature('expressive'), 0.1);
+  assert.equal(resolvePlanningTemperature('highly expressive'), 0.1);
+  assert.equal(resolvePlanningTemperature('unknown_level'), 0.1);
 
-  // Case-insensitive and whitespace handling
-  assert.equal(resolvePlanningTemperature('  BALANCED  '), 0.5);
-  assert.equal(resolvePlanningTemperature('EXPRESSIVE'), 0.7);
-  assert.equal(resolvePlanningTemperature('unknown_level'), 0.5);
-
-  // Verify labels
-  assert.ok(PLANNING_CREATIVITY_TIERS.balanced.label.includes('Recommended'));
-  assert.ok(PLANNING_CREATIVITY_TIERS.off.label.includes('Literal'));
+  assert.ok(PLANNING_CREATIVITY_TIERS.balanced);
+  assert.equal(PLANNING_CREATIVITY_TIERS.balanced.temperature, 0.1);
 });
 
-test('2. getExecutionProfile resolves planning temperature dynamically while keeping write temperature at 0.3', () => {
-  // Free tier user with 'balanced' planning creativity
+test('2. getExecutionProfile locks planning temperature to deterministic balanced (0.1) while keeping write temperature at 0.3', () => {
   const freeBalanced = getExecutionProfile('PLAN_BEAT', {
     apiTier: 'free',
     generation: { planningCreativity: 'balanced' }
   });
-  assert.equal(freeBalanced.temperaturePlan, 0.5);
+  assert.equal(freeBalanced.temperaturePlan, 0.1);
   assert.equal(freeBalanced.temperatureWrite, 0.3);
 
-  // Free tier user with 'highly expressive' (accessible to all users)
-  const freeExpressive = getExecutionProfile('PLAN_BEAT', {
+  // Legacy config overrides are normalized to deterministic balanced (0.1)
+  const legacyExpressive = getExecutionProfile('PLAN_BEAT', {
     apiTier: 'free',
     generation: { planningCreativity: 'highly expressive' }
   });
-  assert.equal(freeExpressive.temperaturePlan, 0.9);
+  assert.equal(legacyExpressive.temperaturePlan, 0.1);
 
-  // Explicit override passed to getExecutionProfile
   const overridden = getExecutionProfile('PLAN_CHAPTER', {
     apiTier: 'free',
     generation: { planningCreativity: 'low' }
   }, 'expressive');
-  assert.equal(overridden.temperaturePlan, 0.7);
+  assert.equal(overridden.temperaturePlan, 0.1);
 
-  // Writing workflow: temperatureWrite is ALWAYS 0.3 and does not take planning creativity
+  // Writing workflow: temperatureWrite is ALWAYS 0.3
   const writeProfile = getExecutionProfile('WRITE_BEAT', {
     apiTier: 'free',
     generation: { planningCreativity: 'highly expressive' }
@@ -68,30 +61,22 @@ test('2. getExecutionProfile resolves planning temperature dynamically while kee
   assert.equal(writeProfile.temperatureWrite, 0.3);
 });
 
-test('3. buildPlanningCreativityDirective guides purposeful sensory grounding and forbids unprompted hallucinations', () => {
+test('3. buildPlanningCreativityDirective enforces deterministic complete scene blueprint and forbids hallucinations', () => {
   const balancedDirective = buildPlanningCreativityDirective('balanced');
-  assert.match(balancedDirective, /PURPOSEFUL ENRICHMENT DIRECTIVE/i);
-  assert.match(balancedDirective, /subtle, evocative sensory micro-details/i);
-  assert.match(balancedDirective, /ZERO PLOT & CHARACTER HALLUCINATION/i);
-  assert.match(balancedDirective, /PURPOSEFUL SENSORY DETAILS ONLY/i);
-  assert.match(balancedDirective, /structured in sequential numbered points \(1\., 2\., 3\.\.\.\)/i);
+  assert.match(balancedDirective, /PLANNING MODE: DETERMINISTIC BALANCED \(0\.1/i);
+  assert.match(balancedDirective, /Complete Scene Coverage/i);
+  assert.match(balancedDirective, /Events & Dialogues As & How They Occur/i);
+  assert.match(balancedDirective, /Strict Zero-Invention \/ Zero Hallucination/i);
+  assert.match(balancedDirective, /sequential numbered steps \(1\., 2\., 3\.\.\.\)/i);
 
-  const offDirective = buildPlanningCreativityDirective('off');
-  assert.match(offDirective, /Strict \/ Literal Execution/i);
-  assert.match(offDirective, /Zero embellishment/i);
+  // Legacy arguments still emit deterministic balanced directive
+  const legacyOff = buildPlanningCreativityDirective('off');
+  assert.match(legacyOff, /PLANNING MODE: DETERMINISTIC BALANCED \(0\.1/i);
 
-  const expressiveDirective = buildPlanningCreativityDirective('expressive');
-  assert.match(expressiveDirective, /Rich Atmospheric Cadence/i);
-
-  const highlyExpressiveDirective = buildPlanningCreativityDirective('highly expressive');
-  assert.match(highlyExpressiveDirective, /Vivid Atmospheric & Sensory Immersion/i);
-  assert.match(highlyExpressiveDirective, /Dramatic Tension & Micro-Turns/i);
-  assert.match(highlyExpressiveDirective, /Dialogue & Silence/i);
-
-  // Header scope omits Beat Outline step instructions and provides chapter-level framing
+  // Header scope omits Beat Outline step instructions and provides deterministic chapter-level framing
   const headerDirective = buildPlanningCreativityDirective('expressive', 'header');
-  assert.match(headerDirective, /CHAPTER FOUNDATION CREATIVITY DIRECTIVE/i);
-  assert.doesNotMatch(headerDirective, /sequential numbered points/i);
+  assert.match(headerDirective, /CHAPTER FOUNDATION MODE: DETERMINISTIC BALANCED \(0\.1/i);
+  assert.doesNotMatch(headerDirective, /sequential numbered steps/i);
 });
 
 test('4. buildCreativityDirective enforces strict plan-bound prose and bans ungrounded physical inventions', () => {
@@ -104,10 +89,10 @@ test('4. buildCreativityDirective enforces strict plan-bound prose and bans ungr
 
 test('5. Prompts enforce sequential numbered Beat Outlines and strict plan fidelity', () => {
   // Plan Chapter & Plan Single Beat
-  assert.match(PLAN_CHAPTER_SYSTEM_PROMPT, /DETERMINISTIC BEAT OUTLINE \(SEQUENTIAL NUMBERED STEPS & PURPOSEFUL CREATIVITY\)/);
-  assert.match(PLAN_CHAPTER_SYSTEM_PROMPT, /structured as sequential numbered steps \(1\., 2\., 3\.\.\.\)/);
-  assert.match(PLAN_SINGLE_BEAT_SYSTEM_PROMPT, /DETERMINISTIC BEAT OUTLINE \(SEQUENTIAL NUMBERED STEPS & PURPOSEFUL CREATIVITY\)/);
-  assert.match(PLAN_SINGLE_BEAT_SYSTEM_PROMPT, /structured as sequential numbered steps \(1\., 2\., 3\.\.\.\)/);
+  assert.match(PLAN_CHAPTER_SYSTEM_PROMPT, /DETERMINISTIC BEAT OUTLINE \(COMPLETE SCENE BLUEPRINT, ZERO HALLUCINATION\)/);
+  assert.match(PLAN_CHAPTER_SYSTEM_PROMPT, /sequential numbered steps \(1\., 2\., 3\.\.\.\)/);
+  assert.match(PLAN_SINGLE_BEAT_SYSTEM_PROMPT, /DETERMINISTIC BEAT OUTLINE \(COMPLETE SCENE BLUEPRINT, ZERO HALLUCINATION\)/);
+  assert.match(PLAN_SINGLE_BEAT_SYSTEM_PROMPT, /sequential numbered steps \(1\., 2\., 3\.\.\.\)/);
 
   // Write Beat
   assert.match(WRITE_BEAT_SYSTEM_PROMPT, /execute EVERY numbered step of the Beat Outline in sequence/);

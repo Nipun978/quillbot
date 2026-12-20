@@ -4,7 +4,6 @@ import remarkGfm from 'remark-gfm';
 import {
   AlertTriangle,
   Check,
-  Code2,
   Columns2,
   Eye,
   FileText,
@@ -20,12 +19,18 @@ import { CodeMirrorEditor, type CodeMirrorEditorHandle } from './CodeMirrorEdito
 import { DiffMergeView } from './DiffMergeView';
 import { MarkdownToolbar } from './MarkdownToolbar';
 
+export function isMarkdownFilePath(filePath = ''): boolean {
+  return /\.(md|markdown)$/i.test(String(filePath || '').trim());
+}
+
 interface EditorPaneProps {
   tabs: OpenTab[];
   activeTabId: string | null;
   activeBeat: number;
   theme: ThemeMode;
   focusMode?: boolean;
+  autosaveEnabled?: boolean;
+  onToggleAutosave?: () => void;
   onToggleFocusMode?: () => void;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
@@ -46,6 +51,8 @@ export function EditorPane({
   activeBeat,
   theme,
   focusMode = false,
+  autosaveEnabled = false,
+  onToggleAutosave,
   onToggleFocusMode,
   onSelectTab,
   onCloseTab,
@@ -170,6 +177,10 @@ export function EditorPane({
   }
 
   const isDirty = !activeTab.specialKind && activeTab.content !== activeTab.savedContent;
+  const isMarkdownTab = Boolean(activeTab.specialKind || isMarkdownFilePath(activeTab.path));
+  const effectiveViewMode: EditorViewMode = isMarkdownTab
+    ? (activeTab.viewMode === 'source' ? 'inline' : activeTab.viewMode)
+    : (activeTab.viewMode === 'diff' ? 'diff' : 'source');
 
   return (
     <main className="h-full flex flex-col min-w-0" style={{ background: 'var(--bg-panel)' }}>
@@ -295,11 +306,11 @@ export function EditorPane({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => onChangeTabViewMode(activeTab.id, activeTab.viewMode === 'diff' ? 'source' : 'diff')}
+              onClick={() => onChangeTabViewMode(activeTab.id, effectiveViewMode === 'diff' ? (isMarkdownTab ? 'inline' : 'source') : 'diff')}
               className="px-2 py-0.5 rounded border"
               style={{ borderColor: 'var(--warn-border)' }}
             >
-              {activeTab.viewMode === 'diff' ? 'Back to Editor' : 'Inspect Diff'}
+              {effectiveViewMode === 'diff' ? 'Back to Editor' : 'Inspect Diff'}
             </button>
             <button
               type="button"
@@ -343,34 +354,55 @@ export function EditorPane({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            <div
-              className="flex items-center rounded border p-0.5"
-              style={{ borderColor: 'var(--border)', background: 'var(--bg-panel)' }}
-            >
-              {(
-                [
-                  ['source', Code2, 'Source'],
-                  ['inline', PencilLine, 'Inline'],
-                  ['preview', Eye, 'Preview'],
-                  ['split', Columns2, 'Split']
-                ] as const
-              ).map(([mode, Icon, label]) => (
-                <button
-                  key={mode}
-                  type="button"
-                  onClick={() => onChangeTabViewMode(activeTab.id, mode)}
-                  title={label}
-                  className="px-1.5 py-0.5 rounded text-[11px] flex items-center gap-1"
-                  style={{
-                    background: activeTab.viewMode === mode ? 'var(--accent-soft)' : 'transparent',
-                    color: activeTab.viewMode === mode ? 'var(--accent-hover)' : 'var(--text-muted)'
-                  }}
-                >
-                  <Icon className="w-3 h-3" />
-                  <span className="hidden sm:inline">{label}</span>
-                </button>
-              ))}
-            </div>
+            {isMarkdownTab && (
+              <div
+                className="flex items-center rounded border p-0.5"
+                style={{ borderColor: 'var(--border)', background: 'var(--bg-panel)' }}
+              >
+                {(
+                  [
+                    ['inline', PencilLine, 'Inline'],
+                    ['preview', Eye, 'Preview'],
+                    ['split', Columns2, 'Split']
+                  ] as const
+                ).map(([mode, Icon, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => onChangeTabViewMode(activeTab.id, mode)}
+                    title={label}
+                    className="px-1.5 py-0.5 rounded text-[11px] flex items-center gap-1"
+                    style={{
+                      background: effectiveViewMode === mode ? 'var(--accent-soft)' : 'transparent',
+                      color: effectiveViewMode === mode ? 'var(--accent-hover)' : 'var(--text-muted)'
+                    }}
+                  >
+                    <Icon className="w-3 h-3" />
+                    <span className="hidden sm:inline">{label}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {onToggleAutosave && (
+              <button
+                type="button"
+                onClick={onToggleAutosave}
+                title={autosaveEnabled ? 'Autosave is ON (saves 2s after typing stops)' : 'Autosave is OFF (manual save only)'}
+                className="flex items-center gap-1 px-2 py-1 rounded border text-[11px] transition-colors"
+                style={{
+                  background: autosaveEnabled ? 'var(--success-bg)' : 'var(--bg-panel)',
+                  borderColor: autosaveEnabled ? 'var(--success-border)' : 'var(--border)',
+                  color: autosaveEnabled ? 'var(--success-text)' : 'var(--text-muted)'
+                }}
+              >
+                <span
+                  className="w-1.5 h-1.5 rounded-full"
+                  style={{ background: autosaveEnabled ? 'var(--success)' : 'var(--text-muted)' }}
+                />
+                <span>Autosave: {autosaveEnabled ? 'On' : 'Off'}</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -392,7 +424,7 @@ export function EditorPane({
       )}
 
       {/* Obsidian-style Markdown Formatting Toolbar for Inline Mode */}
-      {!activeTab.specialKind && activeTab.viewMode === 'inline' && (
+      {!activeTab.specialKind && isMarkdownTab && effectiveViewMode === 'inline' && (
         <MarkdownToolbar
           editorRef={cmRef}
           focusMode={focusMode}
@@ -411,7 +443,7 @@ export function EditorPane({
             editableModified={true}
             onChangeModified={(next) => onChangeTabContent(activeTab.id, next)}
           />
-        ) : activeTab.viewMode === 'diff' && activeTab.externalConflict ? (
+        ) : effectiveViewMode === 'diff' && activeTab.externalConflict ? (
           <DiffMergeView
             key={`conflict-diff:${activeTab.id}`}
             original={activeTab.externalConflict.diskContent}
@@ -420,11 +452,11 @@ export function EditorPane({
             editableModified={true}
             onChangeModified={(next) => onChangeTabContent(activeTab.id, next)}
           />
-        ) : activeTab.viewMode === 'preview' ? (
+        ) : isMarkdownTab && effectiveViewMode === 'preview' ? (
           <div className="flex-1 overflow-y-auto px-8 py-6 max-w-3xl mx-auto quill-markdown">
             <ReactMarkdown remarkPlugins={[remarkGfm]}>{activeTab.content}</ReactMarkdown>
           </div>
-        ) : activeTab.viewMode === 'split' ? (
+        ) : isMarkdownTab && effectiveViewMode === 'split' ? (
           <div className="flex-1 grid grid-cols-2 min-h-0">
             <div className="h-full border-r overflow-hidden" style={{ borderColor: 'var(--border)' }}>
               <CodeMirrorEditor
@@ -433,7 +465,7 @@ export function EditorPane({
                 value={activeTab.content}
                 filePath={activeTab.path}
                 theme={theme}
-                inlineMode={false}
+                inlineMode={true}
                 onChange={(next) => onChangeTabContent(activeTab.id, next)}
                 onSelectionChange={onSelectionChange}
                 onSave={() => handleSave(activeTab)}
@@ -451,7 +483,7 @@ export function EditorPane({
               value={activeTab.content}
               filePath={activeTab.path}
               theme={theme}
-              inlineMode={activeTab.viewMode === 'inline'}
+              inlineMode={isMarkdownTab && effectiveViewMode === 'inline'}
               onChange={(next) => onChangeTabContent(activeTab.id, next)}
               onSelectionChange={onSelectionChange}
               onSave={() => handleSave(activeTab)}

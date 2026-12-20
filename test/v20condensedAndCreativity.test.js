@@ -273,47 +273,43 @@ test('3. Smart context injection: Beat K+1 Facts-only foresight, story-so-far in
   }
 });
 
-test('4. Multi-axis planning creativity prompts, header scope, base prompt deference, and metadata helpers', () => {
-  const off = buildPlanningCreativityDirective('off', 'beat');
-  assert.match(off, /Zero embellishment or atmospheric padding/i);
-  assert.match(off, /never invent lines/i);
+test('4. Deterministic balanced planning directive, base prompt deference, and legacy metadata stripping', () => {
+  const balanced = buildPlanningCreativityDirective('balanced', 'beat');
+  assert.match(balanced, /PLANNING MODE: DETERMINISTIC BALANCED \(0\.1/i);
+  assert.match(balanced, /Complete Scene Coverage/i);
 
-  const expressive = buildPlanningCreativityDirective('expressive', 'beat');
-  assert.match(expressive, /Proactively introduce nuanced interpersonal friction/i);
-  assert.match(expressive, /propose sharp, character-authentic dialogue/i);
-
-  const highly = buildPlanningCreativityDirective('highly expressive', 'beat');
-  assert.match(highly, /Exercise bold creative initiative/i);
+  const legacyOff = buildPlanningCreativityDirective('off', 'beat');
+  assert.match(legacyOff, /PLANNING MODE: DETERMINISTIC BALANCED \(0\.1/i);
 
   const header = buildPlanningCreativityDirective('off', 'header');
-  assert.match(header, /CHAPTER FOUNDATION CREATIVITY DIRECTIVE/i);
+  assert.match(header, /CHAPTER FOUNDATION MODE: DETERMINISTIC BALANCED \(0\.1/i);
   assert.doesNotMatch(header, /Beat Outline/);
 
   assert.match(PLAN_CHAPTER_SYSTEM_PROMPT, /Strictly obey <planning_creativity_directive>/);
   assert.match(PLAN_SINGLE_BEAT_SYSTEM_PROMPT, /Strictly obey <planning_creativity_directive>/);
 
-  // Metadata helpers & parsers
-  const chWithMeta = upsertChapterCreativityComment('# Chapter 4: The Flood\n\n## Chapter Summary\nRising tide.', 'expressive');
-  const beatWithMeta = upsertBeatCreativityComment('### Beat 1: Sandbagging\n- **Characters:** Debu\n- **Setting:** Embankment\n- **Beat Outline:**\n1. Stack sacks.', 'off');
-  const fullPlan = `${chWithMeta}\n\n## Beats\n\n${beatWithMeta}\n`;
+  // Legacy creativity comments are stripped and normalized to balanced
+  const chStripped = upsertChapterCreativityComment('<!-- planning-creativity: expressive -->\n# Chapter 4: The Flood\n\n## Chapter Summary\nRising tide.', 'expressive');
+  const beatStripped = upsertBeatCreativityComment('<!-- beat-creativity: off -->\n### Beat 1: Sandbagging\n- **Characters:** Debu\n- **Setting:** Embankment\n- **Beat Outline:**\n1. Stack sacks.', 'off');
+  const fullPlan = `${chStripped}\n\n## Beats\n\n${beatStripped}\n`;
 
   const parsedHeader = parseChapterPlanHeader(fullPlan);
   assert.equal(parsedHeader.title, 'The Flood');
-  assert.equal(parsedHeader.planningCreativity, 'expressive');
-  assert.ok(!parsedHeader.chapterSummary.includes('planning-creativity'));
+  assert.equal(parsedHeader.planningCreativity, 'balanced');
+  assert.ok(!fullPlan.includes('planning-creativity'));
+  assert.ok(!fullPlan.includes('beat-creativity'));
 
   const parsedBeats = parseBeatsFromPlan(fullPlan);
   assert.equal(parsedBeats.length, 1);
-  assert.equal(parsedBeats[0].planningCreativity, 'off');
+  assert.equal(parsedBeats[0].planningCreativity, 'balanced');
   assert.equal(parsedBeats[0].characters, 'Debu');
-  assert.ok(!parsedBeats[0].beatOutline.includes('beat-creativity'));
 
   const flagParsed = parseCreativityFlagFromArg('2 --creativity "highly expressive" Focus on the storm');
-  assert.equal(flagParsed.creativityArg, 'highly expressive');
+  assert.equal(flagParsed.creativityArg, null);
   assert.equal(flagParsed.cleanArg, '2 Focus on the storm');
 });
 
-test('5. Interactive TTY chapter + per-beat creativity selection, [C]reativity review hotkey, and Esc step-back', async () => {
+test('5. Interactive TTY chapter + per-beat planning locks to balanced (0.5) without creativity prompts', async () => {
   const origIsTTY = process.stdin.isTTY;
   process.stdin.isTTY = true;
 
@@ -339,31 +335,24 @@ test('5. Interactive TTY chapter + per-beat creativity selection, [C]reativity r
       }
     };
 
-    // Scripted TTY walkthrough for /plan 1:
+    // Scripted TTY walkthrough for /plan 1 (no creativity select prompts!):
     // 1. Chapter events (''), Enter -> Chapter notes (''), Enter
-    // 2. Chapter creativity navSelect -> '4' (expressive, 0.7), Enter
-    // 3. Header review -> 'a' (accept)
-    // 4. Beat 1 events (''), Enter -> Beat 1 notes (''), Enter -> Beat 1 creativity '3' (off, 0.1), Enter
-    // 5. Beat 1 review -> 'a' (accept) -> Post-beat menu Enter (Plan Beat 2)
-    // 6. Beat 2 events (''), Enter -> Beat 2 notes (''), Enter -> Beat 2 creativity '5' (highly expressive, 0.9), Enter
-    // 7. Beat 2 review -> 'c' (change_creativity!) -> '2' (low, 0.3), Enter -> Beat 2 review -> 'a' (accept)
-    // 8. Post-beat menu -> '3' (Finish Chapter) -> Enter
+    // 2. Header review -> 'a' (accept)
+    // 3. Beat 1 events (''), Enter -> Beat 1 notes (''), Enter
+    // 4. Beat 1 review -> 'a' (accept) -> Post-beat menu Enter (Plan Beat 2)
+    // 5. Beat 2 events (''), Enter -> Beat 2 notes (''), Enter
+    // 6. Beat 2 review -> 'a' (accept) -> Post-beat menu '3' (Finish Chapter) -> Enter
     const keySteps = [
       '\r', // chEvents
       '\r', // chNotes
-      { seq: '4', enter: true }, // chapter creativity: expressive (item 4)
       'a', // accept header
       '\r', // beat 1 events
       '\r', // beat 1 notes
-      { seq: '3', enter: true }, // beat 1 creativity: off (item 3)
       'a', // accept beat 1
       '\r', // post-beat menu: Plan Beat 2
       '\r', // beat 2 events
       '\r', // beat 2 notes
-      { seq: '5', enter: true }, // beat 2 creativity: highly expressive (item 5)
-      'c', // [C]reativity hotkey on Beat 2 review
-      { seq: '2', enter: true }, // switch Beat 2 creativity to low (item 2)
-      'a', // accept regenerated Beat 2
+      'a', // accept Beat 2
       { seq: '3', enter: true } // finish chapter plan
     ];
 
@@ -393,31 +382,25 @@ test('5. Interactive TTY chapter + per-beat creativity selection, [C]reativity r
         vectorStore: { hybridSearch: async () => [], deleteBySourcePath: async () => {}, addChunks: async () => {}, rebuildFtsIndex: async () => {} },
         embedder: { embedQuery: async () => [0.1], embedTexts: async () => [[0.1]] },
         reranker: { rerank: async () => [] },
-        config: { editor: 'none', cooldownSeconds: 0, generation: { planningCreativity: 'balanced' }, models: { large: 'openai/gpt-oss-120b', small: 'openai/gpt-oss-20b' } }
+        config: { editor: 'none', cooldownSeconds: 0, generation: { planningCreativity: 'expressive' }, models: { large: 'openai/gpt-oss-120b', small: 'openai/gpt-oss-20b' } }
       });
     } finally {
       clearInterval(timer);
     }
 
     const headerCall = calls.find((c) => c.workflow === 'PLAN_CHAPTER_HEADER');
-    assert.equal(headerCall.temperature, 0.7);
-    assert.match(headerCall.userContent, /Level: EXPRESSIVE/);
+    assert.equal(headerCall.temperature, 0.1);
+    assert.match(headerCall.userContent, /CHAPTER FOUNDATION MODE: DETERMINISTIC BALANCED/);
 
     const beatCalls = calls.filter((c) => c.workflow === 'PLAN_CHAPTER_BEAT');
-    assert.equal(beatCalls.length, 3, 'Beat 1 (off) + Beat 2 initial (highly expressive) + Beat 2 regenerated via [C] (low)');
+    assert.equal(beatCalls.length, 2);
     assert.equal(beatCalls[0].temperature, 0.1);
-    assert.match(beatCalls[0].userContent, /Level: OFF/);
-    assert.equal(beatCalls[1].temperature, 0.9);
-    assert.match(beatCalls[1].userContent, /Level: HIGHLY EXPRESSIVE/);
-    assert.equal(beatCalls[2].temperature, 0.3);
-    assert.match(beatCalls[2].userContent, /Level: LOW/);
+    assert.equal(beatCalls[1].temperature, 0.1);
+    assert.match(beatCalls[0].userContent, /PLANNING MODE: DETERMINISTIC BALANCED/);
 
     const savedPlan = await fs.readFile(path.join(tmpDir, 'project', 'chapter-01', 'plan.md'), 'utf8');
-    const savedHeader = parseChapterPlanHeader(savedPlan);
-    const savedBeats = parseBeatsFromPlan(savedPlan);
-    assert.equal(savedHeader.planningCreativity, 'expressive');
-    assert.equal(savedBeats[0].planningCreativity, 'off');
-    assert.equal(savedBeats[1].planningCreativity, 'low');
+    assert.ok(!savedPlan.includes('planning-creativity'));
+    assert.ok(!savedPlan.includes('beat-creativity'));
   } finally {
     process.stdin.isTTY = origIsTTY;
     await fs.rm(tmpDir, { recursive: true, force: true });
@@ -433,7 +416,7 @@ test('6. RAG metadata & free-tier allowlist support .condensed/chapters/chapter-
   assert.equal(isIntendedFreeTierFile('.condensed/chapters/chapter-04/chapter-so-far.md'), true);
 });
 
-test('7. Single-beat edit & add in TTY inherit saved creativity and Esc steps back from Beat Creativity to Beat Notes', async () => {
+test('7. Single-beat edit & add in TTY always use balanced (0.5) and ignore legacy creativity comments', async () => {
   const origIsTTY = process.stdin.isTTY;
   process.stdin.isTTY = true;
 
@@ -489,21 +472,10 @@ Taut.
       }
     };
 
-    // Edit Beat 2:
-    // 1. Choose '1. Generate with additional prompt' (Enter)
-    // 2. Beat events -> Enter
-    // 3. Beat notes -> Enter
-    // 4. Beat creativity (default: low) -> press Esc (step back to Beat notes!)
-    // 5. Beat notes -> Enter
-    // 6. Beat creativity (default: low) -> Enter (accept inherited 'low' -> temp 0.3)
-    // 7. Review -> 'a' (accept)
     const editSteps = [
       '\r', // edit mode 1
       '\r', // events
       '\r', // notes
-      '\x1b', // Esc from beat creativity -> back to notes
-      '\r', // notes again
-      '\r', // beat creativity -> accept inherited default ('low' -> 0.3)
       'a' // accept review
     ];
 
@@ -513,8 +485,6 @@ Taut.
       const step = editSteps[idx++];
       if (step === '\r') {
         process.stdin.emit('keypress', '\r', { sequence: '\r', name: 'return' });
-      } else if (step === '\x1b') {
-        process.stdin.emit('keypress', '\x1b', { sequence: '\x1b', name: 'escape' });
       } else {
         process.stdin.emit('keypress', step, { sequence: step, name: step });
       }
@@ -534,13 +504,11 @@ Taut.
       clearInterval(timer);
     }
 
-    assert.deepEqual(seenTemps, [0.3], 'Editing Beat 2 must inherit Beat 2 saved creativity (low -> 0.3)');
+    assert.deepEqual(seenTemps, [0.1], 'Editing Beat 2 must use deterministic balanced (0.1)');
 
-    // Now test /plan 1 add inheriting Chapter 1's saved planningCreativity ('expressive' -> 0.7)
     const addSteps = [
       '\r', // events
       '\r', // notes
-      '\r', // beat creativity -> accept inherited chapter default ('expressive' -> 0.7)
       'a' // accept review
     ];
     let addIdx = 0;
@@ -568,7 +536,7 @@ Taut.
       clearInterval(addTimer);
     }
 
-    assert.deepEqual(seenTemps, [0.3, 0.7], '/plan 1 add must inherit Chapter 1 saved creativity (expressive -> 0.7)');
+    assert.deepEqual(seenTemps, [0.1, 0.1], '/plan 1 add must use deterministic balanced (0.1)');
   } finally {
     process.stdin.isTTY = origIsTTY;
     await fs.rm(tmpDir, { recursive: true, force: true });

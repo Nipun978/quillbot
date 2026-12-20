@@ -10,7 +10,6 @@ import {
   Edit3,
   Pause,
   RotateCcw,
-  Sparkles,
   Wrench,
   XCircle
 } from 'lucide-react';
@@ -315,23 +314,6 @@ export function ReviewCard({
           >
             <Wrench className="w-3.5 h-3.5" />
             Fix Selected ({selectedIssues.length})
-          </button>
-        )}
-
-        {review.allowCreativityChange && (
-          <button
-            type="button"
-            onClick={() =>
-              onRespond(review.requestId, {
-                action: 'change_creativity',
-                content: activeContent
-              })
-            }
-            className="flex items-center gap-1 px-2 py-1.5 rounded border hover:bg-[var(--bg-hover)]"
-            style={{ borderColor: 'var(--border)', color: 'var(--cyan)' }}
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            Creativity
           </button>
         )}
 

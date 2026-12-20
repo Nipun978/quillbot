@@ -71,6 +71,14 @@ export function determineSourceMetadata(relativePath) {
     };
   }
 
+  if (normalized === '.quillbot/author-taste.md') {
+    return {
+      source_type: 'author-taste',
+      authority_tier: 4,
+      chapter_num: 0
+    };
+  }
+
   if (normalized.startsWith('conversations/')) {
     return {
       source_type: 'conversation',
@@ -103,6 +111,20 @@ export function chunkDocument({
   const sections = [];
   let currentTitle = path.basename(relativePath, path.extname(relativePath));
   let currentBuffer = [];
+  const isAuthorTasteFile = relativePath.replace(/\\/g, '/') === '.quillbot/author-taste.md';
+  let activeTasteScope = '';
+
+  const formatSectionTitle = (rawTitle) => {
+    if (
+      isAuthorTasteFile &&
+      activeTasteScope &&
+      rawTitle.toLowerCase() !== activeTasteScope.toLowerCase() &&
+      !rawTitle.startsWith(`${activeTasteScope} >`)
+    ) {
+      return `${activeTasteScope} > ${rawTitle}`;
+    }
+    return rawTitle;
+  };
 
   for (const line of lines) {
     const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
@@ -111,13 +133,18 @@ export function chunkDocument({
         const cleanSectionText = currentBuffer.join('\n').replace(/^\s*---\s*$/gm, '').trim();
         if (cleanSectionText) {
           sections.push({
-            title: currentTitle,
+            title: formatSectionTitle(currentTitle),
             text: cleanSectionText
           });
         }
         currentBuffer = [];
       }
-      currentTitle = headingMatch[2].trim();
+      const nextTitle = headingMatch[2].trim();
+      if (isAuthorTasteFile && headingMatch[1] === '##') {
+        if (/^writing taste$/i.test(nextTitle)) activeTasteScope = 'Writing Taste';
+        else if (/^planning taste$/i.test(nextTitle)) activeTasteScope = 'Planning Taste';
+      }
+      currentTitle = nextTitle;
       currentBuffer.push(line);
     } else {
       currentBuffer.push(line);
@@ -128,7 +155,7 @@ export function chunkDocument({
     const cleanSectionText = currentBuffer.join('\n').replace(/^\s*---\s*$/gm, '').trim();
     if (cleanSectionText) {
       sections.push({
-        title: currentTitle,
+        title: formatSectionTitle(currentTitle),
         text: cleanSectionText
       });
     }

@@ -23,11 +23,28 @@ export class ConversationManager {
     try {
       const raw = await fs.readFile(this.currentFile, 'utf8');
       this.current = JSON.parse(raw);
+      if (!Array.isArray(this.current.turns)) {
+        this.current.turns = [];
+      }
+      if (!Array.isArray(this.current.timeline)) {
+        this.current.timeline = this._turnsToTimelineEntries(this.current.turns);
+      }
     } catch {
       this.current = this._createNewSession();
       await this.saveCurrent();
     }
     return this;
+  }
+
+  _turnsToTimelineEntries(turns = []) {
+    return (Array.isArray(turns) ? turns : [])
+      .filter((t) => t && (t.role === 'user' || t.role === 'assistant'))
+      .map((t, idx) => ({
+        id: `hist-${idx}-${t.timestamp || ''}`,
+        kind: t.role === 'user' ? 'user' : 'assistant',
+        content: t.content || '',
+        timestamp: t.timestamp || new Date().toISOString()
+      }));
   }
 
   _createNewSession() {
@@ -40,7 +57,8 @@ export class ConversationManager {
       createdAt: now.toISOString(),
       updatedAt: now.toISOString(),
       rollingSummary: '',
-      turns: []
+      turns: [],
+      timeline: []
     };
   }
 
@@ -63,8 +81,52 @@ export class ConversationManager {
   hasUnarchivedContent() {
     if (!this.current) return false;
     const hasTurns = Array.isArray(this.current.turns) && this.current.turns.length > 0;
+    const hasTimeline = Array.isArray(this.current.timeline) && this.current.timeline.length > 0;
     const hasSummary = typeof this.current.rollingSummary === 'string' && this.current.rollingSummary.trim().length > 0;
-    return hasTurns || hasSummary;
+    return hasTurns || hasTimeline || hasSummary;
+  }
+
+  async appendTimelineEntry(entry, { persist = true } = {}) {
+    if (!this.current) await this.init();
+    if (!Array.isArray(this.current.timeline)) {
+      this.current.timeline = this._turnsToTimelineEntries(this.current.turns);
+    }
+    const normalized = {
+      ...entry,
+      id: entry.id || `tl-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      timestamp: entry.timestamp || new Date().toISOString()
+    };
+    const existingIdx = this.current.timeline.findIndex((item) => item.id === normalized.id);
+    if (existingIdx !== -1) {
+      this.current.timeline[existingIdx] = {
+        ...this.current.timeline[existingIdx],
+        ...normalized
+      };
+    } else {
+      this.current.timeline.push(normalized);
+    }
+    if (persist) {
+      await this.saveCurrent();
+    }
+    return normalized;
+  }
+
+  async updateTimelineEntry(id, patchOrFn, { persist = true } = {}) {
+    if (!this.current) await this.init();
+    if (!Array.isArray(this.current.timeline)) {
+      this.current.timeline = this._turnsToTimelineEntries(this.current.turns);
+    }
+    const idx = this.current.timeline.findIndex((item) => item.id === id);
+    if (idx === -1) return null;
+    const curr = this.current.timeline[idx];
+    const next = typeof patchOrFn === 'function'
+      ? patchOrFn(curr)
+      : { ...curr, ...patchOrFn };
+    this.current.timeline[idx] = next;
+    if (persist) {
+      await this.saveCurrent();
+    }
+    return next;
   }
 
   async addTurn(role, content) {
@@ -246,6 +308,12 @@ export class ConversationManager {
       }
 
       this.current = loaded;
+      if (!Array.isArray(this.current.turns)) {
+        this.current.turns = [];
+      }
+      if (!Array.isArray(this.current.timeline)) {
+        this.current.timeline = this._turnsToTimelineEntries(this.current.turns);
+      }
       await this.saveCurrent();
       console.log(chalk.green(`Loaded session [${loaded.id || chosen}] into active conversation.`));
       return true;
@@ -320,19 +388,30 @@ export class ConversationManager {
       await this.archiveCurrent();
     }
 
-    this.current = loaded;
-    await this.saveCurrent();
-    return this.getCurrentSessionState();
+      this.current = loaded;
+      if (!Array.isArray(this.current.turns)) {
+        this.current.turns = [];
+      }
+      if (!Array.isArray(this.current.timeline)) {
+        this.current.timeline = this._turnsToTimelineEntries(this.current.turns);
+      }
+      await this.saveCurrent();
+      return this.getCurrentSessionState();
   }
 
   getCurrentSessionState() {
     if (!this.current) return null;
+    const turns = Array.isArray(this.current.turns) ? this.current.turns : [];
+    const timeline = Array.isArray(this.current.timeline)
+      ? this.current.timeline
+      : this._turnsToTimelineEntries(turns);
     return {
       id: this.current.id,
       createdAt: this.current.createdAt,
       updatedAt: this.current.updatedAt,
       rollingSummary: this.current.rollingSummary || '',
-      turns: Array.isArray(this.current.turns) ? this.current.turns : []
+      turns,
+      timeline
     };
   }
 }

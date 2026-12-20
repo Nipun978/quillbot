@@ -13,7 +13,9 @@ const UTILITY_REASONING_WORKFLOWS = new Set([
   'CONTINUITY_CRITIC',
   'COMPRESS_CONVERSATION_TURNS',
   'BIBLE_SAVE_EXTRACT',
-  'CHAPTER_SUMMARY'
+  'CHAPTER_SUMMARY',
+  'LEARN_AUTHOR_TASTE',
+  'AGENT_INTENT_ROUTER'
 ]);
 
 function isReasoningModel(modelId = '') {
@@ -39,6 +41,58 @@ function isTransientNetworkError(err) {
     msg.includes('socket hang up') ||
     msg.includes('fetch failed')
   );
+}
+
+function extractJsonFromText(rawText = '') {
+  let clean = String(rawText || '').trim();
+  if (!clean) return null;
+  if (clean.includes('</think>')) {
+    clean = clean.slice(clean.indexOf('</think>') + 8).trim();
+  }
+  const fenceMatch = clean.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch) {
+    clean = fenceMatch[1].trim();
+  }
+  try {
+    return JSON.parse(clean);
+  } catch {
+    const firstBrace = clean.indexOf('{');
+    const lastBrace = clean.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      return JSON.parse(clean.slice(firstBrace, lastBrace + 1));
+    }
+    throw new SyntaxError('Unable to parse JSON object from model response');
+  }
+}
+
+function extractJsonValidateFailed(err) {
+  const errCode = err?.error?.error?.code || err?.error?.code || err?.code || '';
+  const msg = String(err?.message || '');
+  const isValidateErr =
+    errCode === 'json_validate_failed' ||
+    msg.includes('json_validate_failed') ||
+    msg.includes('Failed to validate JSON');
+
+  if (!isValidateErr) {
+    return { matched: false, failedGeneration: '' };
+  }
+
+  let failedGeneration =
+    err?.error?.error?.failed_generation ??
+    err?.error?.failed_generation ??
+    '';
+
+  if (!failedGeneration && msg.includes('{')) {
+    try {
+      const parsedBody = JSON.parse(msg.slice(msg.indexOf('{')));
+      failedGeneration = parsedBody?.error?.failed_generation ?? parsedBody?.failed_generation ?? '';
+    } catch {}
+  }
+
+  return {
+    matched: true,
+    failedGeneration: typeof failedGeneration === 'string' ? failedGeneration : ''
+  };
 }
 
 export class GroqClient {
@@ -115,6 +169,21 @@ export class GroqClient {
       return 'low';
     }
     return undefined;
+  }
+
+  async _waitForTpmIfNeeded(resolvedModel, messages = [], maxTokens = 4096, signal = this.activeSignal) {
+    if (!this.quotaManager || typeof this.quotaManager.getTpmWaitSeconds !== 'function') return;
+    if (this.quotaManager.isPaidTier?.()) return;
+    const promptEst = messages.reduce((acc, m) => acc + Math.ceil((String(m?.content || '').length) / 4), 0);
+    const estimatedTokens = Math.min(3000, Math.max(400, promptEst + Math.min(Number(maxTokens) || 1024, 1500)));
+    const tpmWait = this.quotaManager.getTpmWaitSeconds(resolvedModel, estimatedTokens);
+    if (tpmWait <= 0) return;
+
+    if (typeof this.onRetryWait === 'function') {
+      await this.onRetryWait(tpmWait, resolvedModel, tpmWait, 0, signal);
+    } else {
+      await this._countdownWait(tpmWait, resolvedModel, tpmWait, signal);
+    }
   }
 
   async _executeWithRetry(fn, { model, workflow, maxRetries = 3, signal = this.activeSignal }) {
@@ -201,6 +270,7 @@ export class GroqClient {
     const effectiveSignal = signal || this.activeSignal;
 
     try {
+      await this._waitForTpmIfNeeded(resolvedModel, messages, effectiveMaxTokens, effectiveSignal);
       return await this._executeWithRetry(async () => {
         while (true) {
           const payload = {
@@ -295,30 +365,77 @@ export class GroqClient {
     let effectiveMaxTokens = maxTokens;
     let effectiveEffort = this._resolveReasoningEffort(resolvedModel, reasoningEffort, workflow);
     let boostedAfterLength = false;
+    let useResponseFormat = true;
+    let retriedWithoutJsonMode = false;
     const effectiveSignal = signal || this.activeSignal;
 
     try {
+      await this._waitForTpmIfNeeded(resolvedModel, messages, effectiveMaxTokens, effectiveSignal);
       return await this._executeWithRetry(async () => {
         while (true) {
           const reqOpts = effectiveSignal ? { signal: effectiveSignal } : undefined;
-          const createPromise = this.client.chat.completions.create({
-            model: resolvedModel,
-            messages,
-            temperature,
-            max_tokens: effectiveMaxTokens,
-            response_format: { type: 'json_object' },
-            ...(effectiveEffort ? { reasoning_effort: effectiveEffort } : {})
-          }, reqOpts);
+          const requestMessages = useResponseFormat
+            ? messages
+            : [
+                ...messages,
+                {
+                  role: 'user',
+                  content: 'Output ONLY a valid raw JSON object matching the required schema. Do not wrap in markdown fences or add any text outside the JSON.'
+                }
+              ];
 
           let response;
           let headers;
-          if (typeof createPromise.withResponse === 'function') {
-            const withRes = await createPromise.withResponse();
-            response = withRes.data;
-            headers = withRes.response?.headers;
-          } else {
-            response = await createPromise;
-            headers = response?.headers || response?.response?.headers;
+          try {
+            const createPromise = this.client.chat.completions.create({
+              model: resolvedModel,
+              messages: requestMessages,
+              temperature,
+              max_tokens: effectiveMaxTokens,
+              ...(useResponseFormat ? { response_format: { type: 'json_object' } } : {}),
+              ...(effectiveEffort ? { reasoning_effort: effectiveEffort } : {})
+            }, reqOpts);
+
+            if (typeof createPromise.withResponse === 'function') {
+              const withRes = await createPromise.withResponse();
+              response = withRes.data;
+              headers = withRes.response?.headers;
+            } else {
+              response = await createPromise;
+              headers = response?.headers || response?.response?.headers;
+            }
+          } catch (apiErr) {
+            const validateInfo = extractJsonValidateFailed(apiErr);
+            if (validateInfo.matched) {
+              if (validateInfo.failedGeneration.trim()) {
+                try {
+                  const salvaged = extractJsonFromText(validateInfo.failedGeneration);
+                  if (salvaged && typeof salvaged === 'object') {
+                    await logLlmPayload({
+                      cwd: this.cwd,
+                      sessionId,
+                      workflow,
+                      model: resolvedModel,
+                      temperature,
+                      maxTokens: effectiveMaxTokens,
+                      messages: requestMessages,
+                      response: salvaged
+                    });
+                    return salvaged;
+                  }
+                } catch {}
+              }
+              if (!retriedWithoutJsonMode) {
+                retriedWithoutJsonMode = true;
+                useResponseFormat = false;
+                effectiveMaxTokens = Math.max(effectiveMaxTokens * 2, 4096);
+                if (isReasoningModel(resolvedModel)) {
+                  effectiveEffort = 'low';
+                }
+                continue;
+              }
+            }
+            throw apiErr;
           }
 
           const usage = response?.usage;
@@ -336,7 +453,7 @@ export class GroqClient {
           if (!content.trim()) {
             if (finishReason === 'length' && !boostedAfterLength) {
               boostedAfterLength = true;
-              effectiveMaxTokens = Math.max(effectiveMaxTokens * 2, 2048);
+              effectiveMaxTokens = Math.max(effectiveMaxTokens * 2, 4096);
               if (isReasoningModel(resolvedModel)) {
                 effectiveEffort = 'low';
               }
@@ -347,22 +464,17 @@ export class GroqClient {
 
           let parsed;
           try {
-            parsed = JSON.parse(content);
+            parsed = extractJsonFromText(content);
           } catch (jsonErr) {
-            // Fallback: attempt to parse JSON from markdown code block
-            const match = content.match(/```json\s*([\s\S]*?)\s*```/) || content.match(/{[\s\S]*}/);
-            if (match) {
-              parsed = JSON.parse(match[1] || match[0]);
-            } else if (finishReason === 'length' && !boostedAfterLength) {
+            if (finishReason === 'length' && !boostedAfterLength) {
               boostedAfterLength = true;
-              effectiveMaxTokens = Math.max(effectiveMaxTokens * 2, 2048);
+              effectiveMaxTokens = Math.max(effectiveMaxTokens * 2, 4096);
               if (isReasoningModel(resolvedModel)) {
                 effectiveEffort = 'low';
               }
               continue;
-            } else {
-              throw jsonErr;
             }
+            throw jsonErr;
           }
 
           await logLlmPayload({
@@ -372,7 +484,7 @@ export class GroqClient {
             model: resolvedModel,
             temperature,
             maxTokens: effectiveMaxTokens,
-            messages,
+            messages: requestMessages,
             response: parsed
           });
           return parsed;
@@ -411,6 +523,7 @@ export class GroqClient {
     const effectiveSignal = signal || this.activeSignal;
 
     try {
+      await this._waitForTpmIfNeeded(resolvedModel, messages, effectiveMaxTokens, effectiveSignal);
       return await this._executeWithRetry(async () => {
         while (true) {
           const reqOpts = effectiveSignal ? { signal: effectiveSignal } : undefined;

@@ -16,11 +16,17 @@ import { loadState } from '../config/stateManager.js';
 import { probeApiKey } from '../llm/quotaManager.js';
 import { syncAllFiles, getTrackedFiles } from '../rag/fileSync.js';
 import { runInitProjectWorkflow } from '../workflows/initProject.js';
-import { runBibleQuery, runGeneralQuery } from '../workflows/chatBible.js';
+import { runBibleQuery } from '../workflows/chatBible.js';
 import { runPlanChapterWorkflow } from '../workflows/planChapter.js';
 import { runWriteChapterWorkflow } from '../workflows/writeChapter.js';
 import { runExportWorkflow } from '../workflows/exportManuscript.js';
+import { runAutonomousAgent } from '../workflows/autonomousAgent.js';
 import { WebUiAdapter } from './webUiAdapter.js';
+import {
+  ensureAuthorTasteFile,
+  learnFromAuthorChange,
+  AUTHOR_TASTE_REL_PATH
+} from '../config/tasteManager.js';
 import {
   getWorkspaceTree,
   readWorkspaceFile,
@@ -29,7 +35,8 @@ import {
   createChapterScaffold,
   renameWorkspaceEntry,
   deleteWorkspaceEntry,
-  uploadReferenceFile
+  uploadReferenceFile,
+  resolveSafeWorkspacePath
 } from './workspaceService.js';
 
 function asyncRoute(fn) {
@@ -69,7 +76,10 @@ export function createIdeServer({
   conversationMgr,
   ollamaStatus: initialOllamaStatus = { ok: false, error: 'Not checked yet' },
   webDistPath = path.resolve(__serverDir, '../../web/dist'),
-  runSync = syncAllFiles
+  runSync = syncAllFiles,
+  tasteDebounceMs = 20000,
+  standalone = true,
+  sharedClients = null
 } = {}) {
   let activeConfig = initialConfig;
   let ollamaStatus = initialOllamaStatus;
@@ -77,6 +87,61 @@ export function createIdeServer({
   let isSyncing = false;
   let cachedTrackedFilesCount = null;
   let cachedHasStoryBible = null;
+  const lastAnalyzedContentMap = new Map();
+  const tasteDebounceTimers = new Map();
+  const lastAutosaveBackupMap = new Map();
+
+  function isTasteEligiblePath(relPath = '') {
+    const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+    if (!norm || norm === AUTHOR_TASTE_REL_PATH) return false;
+    return /^project\/chapter-\d+\/chapter\.(md|txt)$/i.test(norm);
+  }
+
+  function scheduleTasteLearningForFile(relPath) {
+    if (!isTasteEligiblePath(relPath)) return;
+    if (activeConfig?.generation?.enableTasteLearning === false) return;
+    if (!groqClient || typeof groqClient.chatCompletion !== 'function') return;
+
+    const existingTimer = tasteDebounceTimers.get(relPath);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+    }
+
+    const timer = setTimeout(async () => {
+      tasteDebounceTimers.delete(relPath);
+      try {
+        const { fullPath } = resolveSafeWorkspacePath(cwd, relPath);
+        const latestContent = await fs.readFile(fullPath, 'utf8');
+        const baselineContent = lastAnalyzedContentMap.get(relPath) ?? '';
+        const res = await learnFromAuthorChange({
+          cwd,
+          groqClient,
+          vectorStore,
+          embedder,
+          config: activeConfig,
+          sourcePath: relPath,
+          changeKind: 'ide_save',
+          scope: 'writing',
+          beforeContent: baselineContent,
+          afterContent: latestContent,
+          contextLabel: relPath
+        });
+        if (res.learned) {
+          lastAnalyzedContentMap.set(relPath, latestContent);
+          broadcast('workspace:filesChanged', { paths: [res.path], source: 'taste' });
+          broadcast('taste:updated', {
+            path: res.path,
+            intent: res.intent,
+            tasteLesson: res.tasteLesson
+          });
+        }
+      } catch {
+        // Non-fatal background taste learning error
+      }
+    }, Math.max(0, Number(tasteDebounceMs) || 0));
+
+    tasteDebounceTimers.set(relPath, timer);
+  }
 
   const app = express();
   app.use(express.json({ limit: '10mb' }));
@@ -92,9 +157,9 @@ export function createIdeServer({
     next();
   });
 
-  const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
-  const clients = new Set();
+  const server = standalone ? http.createServer(app) : null;
+  const wss = standalone ? new WebSocketServer({ server, path: '/ws' }) : null;
+  const clients = sharedClients || new Set();
 
   function broadcast(event, data = {}) {
     const packet = JSON.stringify({ event, data });
@@ -143,7 +208,7 @@ export function createIdeServer({
       writingStyle: activeConfig?.writingStyle || '',
       enhancedWritingStyle: activeConfig?.enhancedWritingStyle || '',
       reasoningEffort: activeConfig?.generation?.defaultReasoningEffort || 'medium',
-      planningCreativity: activeConfig?.generation?.planningCreativity || activeConfig?.defaultPlanningCreativity || 'balanced',
+      planningCreativity: 'balanced',
       activeChapter: state.activeChapter || 1,
       activeBeat: state.activeBeat || 1,
       activeSessionId: conversationMgr?.current?.id || 'none',
@@ -268,6 +333,9 @@ export function createIdeServer({
   }));
 
   app.get('/api/tree', asyncRoute(async (_req, res) => {
+    if (await hasConfig(cwd)) {
+      await ensureAuthorTasteFile(cwd).catch(() => {});
+    }
     const tree = await getWorkspaceTree(cwd, activeConfig);
     res.json(tree);
   }));
@@ -275,16 +343,36 @@ export function createIdeServer({
   app.get('/api/file', asyncRoute(async (req, res) => {
     const relPath = req.query.path;
     const data = await readWorkspaceFile(cwd, String(relPath || ''));
+    if (isTasteEligiblePath(data.path) && !lastAnalyzedContentMap.has(data.path)) {
+      lastAnalyzedContentMap.set(data.path, data.content);
+    }
     res.json(data);
   }));
 
   app.put('/api/file', asyncRoute(async (req, res) => {
-    const { path: relPath, content, sync = true } = req.body || {};
-    const saved = await writeWorkspaceFile(cwd, relPath, content);
+    const { path: relPath, content, sync = true, reason = 'manual' } = req.body || {};
+    let skipBackup = false;
+    try {
+      const { normalized, fullPath } = resolveSafeWorkspacePath(cwd, relPath, { forWrite: true });
+      if (isTasteEligiblePath(normalized) && !lastAnalyzedContentMap.has(normalized)) {
+        const prev = await fs.readFile(fullPath, 'utf8').catch(() => '');
+        lastAnalyzedContentMap.set(normalized, prev);
+      }
+      if (reason === 'autosave') {
+        const lastBk = lastAutosaveBackupMap.get(normalized) || 0;
+        if (Date.now() - lastBk < 60000) {
+          skipBackup = true;
+        } else {
+          lastAutosaveBackupMap.set(normalized, Date.now());
+        }
+      }
+    } catch {}
+    const saved = await writeWorkspaceFile(cwd, relPath, content, { skipBackup });
     broadcast('workspace:filesChanged', { paths: [saved.path], source: 'editor' });
     if (sync && /\.(md|txt)$/i.test(saved.path)) {
       performSync('save').catch(() => {});
     }
+    scheduleTasteLearningForFile(saved.path);
     res.json(saved);
   }));
 
@@ -422,10 +510,144 @@ export function createIdeServer({
     const trimmed = String(commandText || '').trim();
     if (!trimmed) return;
 
+    const lowerCmd = trimmed.toLowerCase();
+    const isSessionSwitchCmd = lowerCmd === '/new' || lowerCmd === '/archive' || lowerCmd === '/load';
+    let timelineQueue = Promise.resolve();
+    const enqueueTimelineOp = (fn) => {
+      if (!conversationMgr || typeof conversationMgr.appendTimelineEntry !== 'function') return;
+      timelineQueue = timelineQueue.then(() => fn()).catch(() => {});
+    };
+
+    const streamContentMap = new Map();
+    let lastTimelineAssistantId = null;
+    let pendingTimelineCitations = null;
+
+    const recordServerEvent = (evt, payload = {}) => {
+      if (isSessionSwitchCmd && evt !== 'workflow:log') return;
+
+      if (evt === 'stream:start') {
+        const mode = payload.mode || 'raw';
+        const label =
+          payload.label ||
+          (mode === 'chat'
+            ? 'Quillbot Response'
+            : mode === 'plan'
+              ? 'Generating Chapter Plan'
+              : mode === 'prose'
+                ? 'Writing Chapter Prose'
+                : 'Generating...');
+        const entryId = `stream-${payload.streamId}`;
+        lastTimelineAssistantId = entryId;
+        const cit = pendingTimelineCitations;
+        pendingTimelineCitations = null;
+        streamContentMap.set(payload.streamId, {
+          id: entryId,
+          kind: mode === 'chat' ? 'assistant' : 'stream',
+          streamLabel: mode === 'chat' ? undefined : label,
+          citations: cit?.citedFiles,
+          improvisedQuery: cit?.improvisedQuery
+        });
+      } else if (evt === 'stream:end') {
+        const meta = streamContentMap.get(payload.streamId) || {
+          id: `stream-${payload.streamId}`,
+          kind: 'assistant'
+        };
+        streamContentMap.delete(payload.streamId);
+        enqueueTimelineOp(() =>
+          conversationMgr.appendTimelineEntry({
+            ...meta,
+            content: payload.fullText || '',
+            isStreaming: false
+          })
+        );
+      } else if (evt === 'workflow:log') {
+        enqueueTimelineOp(() =>
+          conversationMgr.appendTimelineEntry({
+            kind: 'log',
+            level: payload.level || 'info',
+            content: payload.message || ''
+          })
+        );
+      } else if (evt === 'meta:event') {
+        const { type, payload: metaPayload = {} } = payload;
+        if (type === 'citations') {
+          const citedFiles = Array.isArray(metaPayload.sources)
+            ? metaPayload.sources
+            : Array.isArray(metaPayload.citedFiles)
+              ? metaPayload.citedFiles
+              : [];
+          const improvisedQuery = metaPayload.improvisedQuery;
+          if (lastTimelineAssistantId) {
+            const targetId = lastTimelineAssistantId;
+            enqueueTimelineOp(() =>
+              conversationMgr.updateTimelineEntry(targetId, {
+                citations: citedFiles,
+                ...(improvisedQuery ? { improvisedQuery } : {})
+              })
+            );
+          } else {
+            pendingTimelineCitations = { citedFiles, improvisedQuery };
+          }
+        } else if (type === 'agent_plan' && metaPayload.planId) {
+          enqueueTimelineOp(() =>
+            conversationMgr.appendTimelineEntry({
+              id: `agent-plan:${metaPayload.planId}`,
+              kind: 'agent-plan',
+              content: '',
+              agentPlan: metaPayload
+            })
+          );
+        } else if (type === 'critic_report') {
+          const statusWord = metaPayload.skipped
+            ? `Critic skipped (${metaPayload.skipReason || 'unavailable'})`
+            : metaPayload.passed
+              ? 'PASSED'
+              : `${String(metaPayload.severity || 'issues').toUpperCase()} (${metaPayload.issues?.length || 0} issue(s))`;
+          enqueueTimelineOp(() =>
+            conversationMgr.appendTimelineEntry({
+              kind: 'log',
+              level: metaPayload.passed || metaPayload.skipped ? 'info' : 'warn',
+              content: `Continuity Critic [Ch ${metaPayload.chapterNum} Beat ${metaPayload.beatNum}]: **${statusWord}**`
+            })
+          );
+        } else if (type === 'export_result' && metaPayload.relativePath) {
+          enqueueTimelineOp(() =>
+            conversationMgr.appendTimelineEntry({
+              kind: 'log',
+              level: 'success',
+              content: `Exported ${metaPayload.chaptersExported} chapter(s) (${metaPayload.totalWords?.toLocaleString() || 0} words) -> \`${metaPayload.relativePath}\``
+            })
+          );
+        }
+      }
+    };
+
+    if (!isSessionSwitchCmd && lowerCmd !== '/config') {
+      const badges = [];
+      if (editorContext?.activeFile?.path) badges.push(`File: ${editorContext.activeFile.path}`);
+      if (editorContext?.selection?.text?.trim()) {
+        const src = editorContext.selection.filePath || editorContext.activeFile?.path || 'editor';
+        badges.push(`Sel: ${src} L${editorContext.selection.startLine}-${editorContext.selection.endLine}`);
+      }
+      for (const m of (editorContext?.mentionedFiles || [])) {
+        badges.push(`@${m}`);
+      }
+      enqueueTimelineOp(() =>
+        conversationMgr.appendTimelineEntry({
+          kind: 'user',
+          content: trimmed,
+          ...(badges.length > 0 ? { contextBadges: badges } : {})
+        })
+      );
+    }
+
     const sessionId = crypto.randomUUID();
     const adapter = new WebUiAdapter({
       sessionId,
-      emit: (evt, payload) => broadcast(evt, payload),
+      emit: (evt, payload) => {
+        recordServerEvent(evt, payload);
+        broadcast(evt, payload);
+      },
       config: activeConfig,
       cwd
     });
@@ -566,7 +788,7 @@ export function createIdeServer({
         adapter.emitMeta('status_snapshot', st);
         adapter.notify(
           'info',
-          `**${st.projectTitle}** — Active: Chapter ${st.activeChapter}, Beat ${st.activeBeat} | Tracked Files: ${st.trackedFilesCount} | LanceDB Chunks: ${st.lanceDbChunks} | Creativity: ${st.planningCreativity} | Tier: ${activeConfig?.apiTier || 'free'}`
+          `**${st.projectTitle}** — Active: Chapter ${st.activeChapter}, Beat ${st.activeBeat} | Tracked Files: ${st.trackedFilesCount} | LanceDB Chunks: ${st.lanceDbChunks} | Planning Mode: balanced | Tier: ${activeConfig?.apiTier || 'free'}`
         );
       } else if (lower === '/help') {
         adapter.notify(
@@ -576,8 +798,8 @@ export function createIdeServer({
       } else if (lower === '/config') {
         adapter.emitMeta('open_modal', { modal: 'settings' });
       } else {
-        await runGeneralQuery({
-          query: trimmed,
+        await runAutonomousAgent({
+          message: trimmed,
           cwd,
           groqClient,
           vectorStore,
@@ -591,9 +813,16 @@ export function createIdeServer({
       }
     } catch (err) {
       if (err?.name === 'AbortError') {
+        enqueueTimelineOp(() =>
+          conversationMgr.appendTimelineEntry({ kind: 'log', level: 'warn', content: 'Workflow cancelled.' })
+        );
         broadcast('workflow:cancelled', { sessionId });
       } else {
-        broadcast('workflow:error', { sessionId, error: err?.message || String(err) });
+        const errMsg = err?.message || String(err);
+        enqueueTimelineOp(() =>
+          conversationMgr.appendTimelineEntry({ kind: 'log', level: 'error', content: `Workflow error: ${errMsg}` })
+        );
+        broadcast('workflow:error', { sessionId, error: errMsg });
       }
     } finally {
       if (groqClient && groqClient.activeSignal === adapter.signal) {
@@ -604,6 +833,7 @@ export function createIdeServer({
       if (activeWorkflow?.sessionId === sessionId) {
         activeWorkflow = null;
       }
+      await timelineQueue;
       const status = await buildStatusPayload().catch(() => null);
       const current = conversationMgr?.getCurrentSessionState ? conversationMgr.getCurrentSessionState() : null;
       broadcast('workflow:ended', { sessionId, status, conversation: current });
@@ -614,13 +844,7 @@ export function createIdeServer({
     await runPromise;
   }
 
-  wss.on('connection', (ws, req) => {
-    if (req?.headers?.origin && !isLoopbackAddress(req.headers.origin)) {
-      ws.close(1008, 'Forbidden cross-origin WebSocket connection.');
-      return;
-    }
-    clients.add(ws);
-
+  function syncWsClient(ws) {
     if (activeWorkflow) {
       try {
         ws.send(JSON.stringify({
@@ -636,49 +860,68 @@ export function createIdeServer({
         }
       } catch {}
     }
+  }
 
-    ws.on('message', (rawMsg) => {
-      let msg;
-      try {
-        msg = JSON.parse(rawMsg.toString('utf8'));
-      } catch {
+  function handleWsMessage(rawMsg) {
+    let msg;
+    try {
+      msg = typeof rawMsg === 'string' || Buffer.isBuffer(rawMsg)
+        ? JSON.parse(rawMsg.toString('utf8'))
+        : rawMsg;
+    } catch {
+      return;
+    }
+    const { event, data = {} } = msg || {};
+
+    if (event === 'prompt:respond') {
+      activeWorkflow?.adapter?.resolveRequest(data.requestId, data.payload);
+    } else if (event === 'cooldown:skip') {
+      activeWorkflow?.adapter?.skipCooldown(data.requestId);
+    } else if (event === 'workflow:cancel') {
+      activeWorkflow?.adapter?.abort();
+    } else if (event === 'chat:send') {
+      executeInteractiveCommand({
+        commandText: data.text,
+        editorContext: data.editorContext || null
+      });
+    } else if (event === 'workflow:start') {
+      const fullCommand = data.arg ? `${data.command} ${data.arg}` : data.command;
+      executeInteractiveCommand({
+        commandText: fullCommand,
+        editorContext: data.editorContext || null
+      });
+    }
+  }
+
+  if (wss) {
+    wss.on('connection', (ws, req) => {
+      if (req?.headers?.origin && !isLoopbackAddress(req.headers.origin)) {
+        ws.close(1008, 'Forbidden cross-origin WebSocket connection.');
         return;
       }
-      const { event, data = {} } = msg || {};
+      clients.add(ws);
+      syncWsClient(ws);
 
-      if (event === 'prompt:respond') {
-        activeWorkflow?.adapter?.resolveRequest(data.requestId, data.payload);
-      } else if (event === 'cooldown:skip') {
-        activeWorkflow?.adapter?.skipCooldown(data.requestId);
-      } else if (event === 'workflow:cancel') {
-        activeWorkflow?.adapter?.abort();
-      } else if (event === 'chat:send') {
-        executeInteractiveCommand({
-          commandText: data.text,
-          editorContext: data.editorContext || null
-        });
-      } else if (event === 'workflow:start') {
-        const fullCommand = data.arg ? `${data.command} ${data.arg}` : data.command;
-        executeInteractiveCommand({
-          commandText: fullCommand,
-          editorContext: data.editorContext || null
-        });
-      }
+      ws.on('message', (rawMsg) => {
+        handleWsMessage(rawMsg);
+      });
+
+      ws.on('close', () => {
+        clients.delete(ws);
+      });
     });
+  }
 
-    ws.on('close', () => {
-      clients.delete(ws);
+  if (standalone) {
+    app.use('/api', (req, res) => {
+      res.status(404).json({ error: `API route not found: ${req.method} ${req.originalUrl}` });
     });
-  });
-
-  app.use('/api', (req, res) => {
-    res.status(404).json({ error: `API route not found: ${req.method} ${req.originalUrl}` });
-  });
+  }
 
   // ----------------------------
   // Static Frontend Serving (web/dist)
   // ----------------------------
-  if (webDistPath) {
+  if (standalone && webDistPath) {
     app.use(express.static(webDistPath));
     app.get('*', async (req, res, next) => {
       if (req.path.startsWith('/api/') || req.path === '/ws') {
@@ -716,18 +959,28 @@ export function createIdeServer({
     wss,
     broadcast,
     performSync,
+    syncWsClient,
+    handleWsMessage,
     setOllamaStatus: (next) => {
       ollamaStatus = next;
       broadcast('ollama:status', next);
     },
     getConfig: () => activeConfig,
     close: async () => {
-      activeWorkflow?.adapter?.abort();
-      for (const ws of clients) {
-        try { ws.terminate(); } catch {}
+      for (const timer of tasteDebounceTimers.values()) {
+        clearTimeout(timer);
       }
-      await new Promise((resolve) => wss.close(() => resolve()));
-      await new Promise((resolve) => server.close(() => resolve()));
+      tasteDebounceTimers.clear();
+      activeWorkflow?.adapter?.abort();
+      if (wss) {
+        for (const ws of clients) {
+          try { ws.terminate(); } catch {}
+        }
+        await new Promise((resolve) => wss.close(() => resolve()));
+      }
+      if (server) {
+        await new Promise((resolve) => server.close(() => resolve()));
+      }
     }
   };
 }

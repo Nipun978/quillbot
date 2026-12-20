@@ -1,6 +1,34 @@
 import { spawn } from 'node:child_process';
+import fsSync from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import chalk from 'chalk';
 import { createSpinner } from '../ui/renderer.js';
+
+function resolveOllamaExecutable() {
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+    const candidates = [
+      path.join(localAppData, 'Programs', 'Ollama', 'ollama.exe'),
+      path.join(programFiles, 'Ollama', 'ollama.exe')
+    ];
+    for (const candidate of candidates) {
+      if (fsSync.existsSync(candidate)) return candidate;
+    }
+  } else {
+    const candidates = [
+      '/usr/local/bin/ollama',
+      '/opt/homebrew/bin/ollama',
+      '/usr/bin/ollama',
+      '/Applications/Ollama.app/Contents/Resources/ollama'
+    ];
+    for (const candidate of candidates) {
+      if (fsSync.existsSync(candidate)) return candidate;
+    }
+  }
+  return 'ollama';
+}
 
 /**
  * Checks whether the given base URL points to a local Ollama instance
@@ -45,11 +73,12 @@ export async function probeOllama(baseUrl = 'http://127.0.0.1:11434', timeoutMs 
  */
 export function startOllamaProcess() {
   try {
-    const child = spawn('ollama', ['serve'], {
+    const exe = resolveOllamaExecutable();
+    const child = spawn(exe, ['serve'], {
       detached: true,
       stdio: 'ignore',
       windowsHide: true,
-      shell: process.platform === 'win32'
+      shell: exe === 'ollama' && process.platform === 'win32'
     });
     child.unref();
     return true;

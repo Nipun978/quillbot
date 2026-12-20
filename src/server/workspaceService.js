@@ -67,6 +67,14 @@ async function computeSha256(fullPath) {
 function getRagStatusForFile(relPath, currentHash, config = {}, state = {}) {
   const norm = normalizeRelPath(relPath);
   const ext = path.extname(norm).toLowerCase();
+  if (norm === '.quillbot/author-taste.md') {
+    const savedHash = state?.fileHashes?.[norm];
+    if (savedHash && currentHash && savedHash === currentHash) {
+      return { ragStatus: 'indexed', authorityTier: 4 };
+    }
+    return { ragStatus: 'stale', authorityTier: 4 };
+  }
+
   const isTrackableRoot =
     norm.startsWith('story-bible/') ||
     /^project\/chapter-\d+\/[^/]+$/i.test(norm) ||
@@ -246,12 +254,32 @@ export async function getWorkspaceTree(cwd, config = {}) {
     };
   } catch {}
 
+  const authorTastePath = path.join(cwd, '.quillbot', 'author-taste.md');
+  let authorTasteFile = null;
+  try {
+    const stat = await fs.stat(authorTastePath);
+    const text = await fs.readFile(authorTastePath, 'utf8');
+    const hash = crypto.createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex');
+    const { ragStatus, authorityTier } = getRagStatusForFile('.quillbot/author-taste.md', hash, config, state);
+    authorTasteFile = {
+      type: 'file',
+      name: 'author-taste.md',
+      path: '.quillbot/author-taste.md',
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+      wordCount: countWords(text),
+      ragStatus,
+      authorityTier
+    };
+  } catch {}
+
   return {
     storyBible,
     chapters,
     condensed,
     exports: exportsList,
     instructionsFile,
+    authorTasteFile,
     rawTree,
     activeChapter: state.activeChapter || 1,
     activeBeat: state.activeBeat || 1
@@ -310,10 +338,10 @@ export async function readWorkspaceFile(cwd, relPath) {
 /**
  * Saves content to a workspace file after creating a timestamped backup in .quillbot/backups/.
  */
-export async function writeWorkspaceFile(cwd, relPath, content = '') {
+export async function writeWorkspaceFile(cwd, relPath, content = '', { skipBackup = false } = {}) {
   const { normalized, fullPath } = resolveSafeWorkspacePath(cwd, relPath, { forWrite: true });
   await fs.mkdir(path.dirname(fullPath), { recursive: true });
-  const backupPath = await createBackup(fullPath, cwd);
+  const backupPath = skipBackup ? null : await createBackup(fullPath, cwd);
   await fs.writeFile(fullPath, String(content ?? ''), 'utf8');
   const stat = await fs.stat(fullPath);
 

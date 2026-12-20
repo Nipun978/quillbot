@@ -46,7 +46,9 @@ Source Truth Precedence:
 3. Past Conversations (Brainstorming Notes — exploratory ideation, lowest precedence)
 
 Instruction Precedence:
-Beat-Specific Instructions > Chapter-Level Instructions > Global Writing Style.
+1. Author's Original Writing Notes & Instructions (Beat > Chapter > Global — Highest Precedence over AI instructions)
+2. Learned Author Taste Profile & Edit Lessons (Author's demonstrated craft and intent)
+3. Beat-Specific Instructions > Chapter-Level Instructions > Global Writing Style (Follow AI-enhanced/generated instructions unless overridden by Author's Original Notes)
 </hierarchy_of_truth_rules>
 
 <past_chapters>
@@ -90,77 +92,25 @@ Rules:
 - Keep chapter numbers, scene references, progress intent ("story so far written chapter summary"), character names, and locations explicit only when present in the user query or context.
 - Output ONLY the improvised search query as concise plain text (no quotes, explanations, or markdown).`;
 
-export function buildPlanningCreativityDirective(planningCreativity = 'balanced', scope = 'beat') {
-  const level = String(planningCreativity || 'balanced').toLowerCase().trim();
-
+export function buildPlanningCreativityDirective(_planningCreativity = 'balanced', scope = 'beat') {
   if (scope === 'header') {
-    const headerDescriptions = {
-      off: `Level: OFF (0.1 - Strict / Literal Execution)
-- Arc Framing: Summarize strictly the exact events and milestones explicitly stated by the author. Zero extrapolation or invented subplots.
-- Tone & Texture: Zero embellishment in Chapter Summary; keep Chapter Instructions purely functional (POV, pacing, literal constraints).`,
-      low: `Level: LOW (0.3 - Guided Fidelity)
-- Arc Framing: Stay strictly grounded in the author's outline; only clarify obvious transitions between stated chapter events.
-- Tone & Texture: Concise, restrained mood cues in Chapter Instructions without inventing atmospheric motifs.`,
-      balanced: `Level: BALANCED (0.5 - Purposeful Creative Enrichment — Recommended)
-- Arc Framing: Shape the author's milestones into a cohesive dramatic arc with clear emotional progression, grounded strictly in Story Bible canon.
-- Tone & Texture: Pair concrete chapter events with purposeful sensory priorities and pacing cues in Chapter Instructions.`,
-      expressive: `Level: EXPRESSIVE (0.7 - Rich Atmospheric Cadence)
-- Arc Framing: Deepen emotional stakes, subtextual tension, and thematic resonance across the chapter summary while honoring all stated author milestones.
-- Tone & Texture: Craft evocative atmospheric priorities, rhythmic pacing, and sensory motifs in Chapter Instructions.`,
-      'highly expressive': `Level: HIGHLY EXPRESSIVE (0.9 - Vivid Atmospheric & Sensory Immersion)
-- Arc Framing: Propose bold, canon-faithful dramatic framing, layered interpersonal friction, and strong narrative momentum when the author's chapter outline is brief or open-ended.
-- Tone & Texture: Establish vivid sensory motifs, strong emotional arcs, and distinctive cadence in Chapter Instructions without overriding explicit author mandates.`
-    };
-
-    const headerDesc = headerDescriptions[level] || headerDescriptions.balanced;
     return `<planning_creativity_directive>
-CHAPTER FOUNDATION CREATIVITY DIRECTIVE
-${headerDesc}
+CHAPTER FOUNDATION MODE: DETERMINISTIC BALANCED (0.1 - Zero-Hallucination Fidelity)
+- Arc Framing: Summarize strictly the milestones and progression stated by the author, grounded in Story Bible canon without inventing subplots or unmentioned characters.
+- Tone & Texture: Pair concrete chapter events with concise pacing and tone cues in Chapter Instructions without adding invented motifs.
 
 CRITICAL ARCHITECTURAL BOUNDARIES:
 - ZERO PLOT & CHARACTER HALLUCINATION: Never invent unmentioned major named characters or contradict Story Bible canon and explicit author constraints.
-- AUTHOR MANDATES FIRST: Any specific events, character stances, or boundaries provided by the author remain binding at every creativity level.
+- AUTHOR MANDATES FIRST: Author's Original Notes & Instructions take precedence over AI-generated framing or style suggestions.
 </planning_creativity_directive>`;
   }
 
-  const descriptions = {
-    off: `Level: OFF (0.1 - Strict / Literal Execution)
-- Sensory & Setting: Zero embellishment or atmospheric padding; state only setting facts explicitly mentioned by the author or Story Bible.
-- Physical Blocking & Props: Bare physical actions only; do not add extra transitional gestures, posture filler, or unmentioned props.
-- Dramatic Tension & Micro-Turns: Direct, unadorned 1:1 translation of author-dictated events into structured beats with zero invented subtext or complications.
-- Dialogue & Silence: Preserve author-specified dialogue verbatim; if no dialogue is specified, record silence/non-verbal action or omit dialogue—never invent lines.`,
-    low: `Level: LOW (0.3 - Guided Fidelity)
-- Sensory & Setting: Minimal sensory connective tissue—at most 1-2 brief, concrete setting orientation cues strictly grounded in the Setting or Story Bible.
-- Physical Blocking & Props: Essential spatial transitions only (entering, turning, handling stated items) to keep movement coherent without decorative expansion.
-- Dramatic Tension & Micro-Turns: Restrained, direct scene progression strictly faithful to the author's prompt without extra complications.
-- Dialogue & Silence: Preserve author-specified dialogue verbatim; do not invent new spoken exchanges unless explicitly requested.`,
-    balanced: `Level: BALANCED (0.5 - Purposeful Creative Enrichment — Recommended)
-- Sensory & Setting: Ground the scene with subtle, evocative sensory micro-details (concrete lighting, ambient sounds, physical textures, and authentic cultural anchors) derived from the Setting, Story Bible, and Author's Notes.
-- Physical Blocking & Props: Add purposeful physical micro-actions and non-verbal subtext (gaze, hesitation, posture) that deepen emotional intent without inventing clutter or ungrounded props.
-- Dramatic Tension & Micro-Turns: Sharpen beat pacing and emotional subtext ONLY when it directly serves the author's narrative intent—no unprompted plot twists or new characters.
-- Dialogue & Silence: Preserve author lines verbatim; weave natural non-verbal reactions around them without inventing extra conversational chatter.`,
-    expressive: `Level: EXPRESSIVE (0.7 - Rich Atmospheric Cadence)
-- Sensory & Setting: Vividly ground the scene's emotional atmosphere through layered sensory resonance, atmospheric textures, and tactile environmental cues rooted in canon.
-- Physical Blocking & Props: Craft expressive physical choreography and meaningful interaction with Setting/Story Bible-grounded objects to externalize subtext.
-- Dramatic Tension & Micro-Turns: Proactively introduce nuanced interpersonal friction, subtle scene obstacles, or psychological shifts within the beat that elevate dramatic stakes while staying strictly faithful to story lore and author milestones.
-- Dialogue & Silence: Preserve all author-specified lines verbatim; ONLY where the author left dialogue open or sparse, propose sharp, character-authentic dialogue lines or pointed silences using proper inline tags.`,
-    'highly expressive': `Level: HIGHLY EXPRESSIVE (0.9 - Vivid Atmospheric & Sensory Immersion)
-- Sensory & Setting: Maximum lyrical atmosphere and rich sensory immersion—deeply integrate weather, light, spatial rhythm, and world textures into the sequential beat outline.
-- Physical Blocking & Props: Design evocative, memorable physical staging and symbolic environmental interplay grounded in the Setting and Story Bible.
-- Dramatic Tension & Micro-Turns: Exercise bold creative initiative—propose compelling dramatic angles, unexpected canon-faithful micro-turns, escalating complications, and layered subtext whenever author guidance is brief or open-ended.
-- Dialogue & Silence: Preserve any author-specified lines verbatim; where the author left room, freely craft evocative, tension-filled inline dialogue proposals and charged silences matching each character's established voice.`
-  };
-
-  const levelDesc = descriptions[level] || descriptions.balanced;
-
   return `<planning_creativity_directive>
-PLANNING CREATIVITY & PURPOSEFUL ENRICHMENT DIRECTIVE
-${levelDesc}
-
-CRITICAL ARCHITECTURAL BOUNDARIES FOR PLANNING:
-- ZERO PLOT & CHARACTER HALLUCINATION: You are strictly forbidden from inventing unmentioned major named characters, contradicting established Story Bible rules, or overriding explicit author events and verbatim lines.
-- PURPOSEFUL SENSORY DETAILS ONLY: When sensory, blocking, or creative details are permitted by your active creativity level above, keep them strictly grounded in the Story Bible, retrieved chapter context, author notes, and writing style. NEVER manufacture arbitrary filler or violate the active level's restraint rules.
-- STRUCTURED SEQUENTIAL BLUEPRINT: The Beat Outline must be structured in sequential numbered points (1., 2., 3...) that an author can review and approve, and that the prose engine can execute with absolute fidelity.
+PLANNING MODE: DETERMINISTIC BALANCED (0.1 - Complete Scene Blueprint, Zero Hallucination)
+- Complete Scene Coverage: Define the ENTIRE beat scene clearly from start to end using sequential numbered steps (1., 2., 3...). Never leave gaps or collapse multiple moments into vague summaries.
+- Events & Dialogues As & How They Occur: List every event, physical movement, reaction, silence, and spoken dialogue turn in the exact chronological order they occur and specify HOW they occur (who acts/speaks, to whom, physical manner/delivery), matching the exact way the author intends to write the scene.
+- Strict Zero-Invention / Zero Hallucination: There is ZERO scope to invent or create unmentioned details. Do NOT invent unmentioned physical props, decorative sensory filler, extra micro-actions, unprompted characters, greetings, or invented dialogue lines.
+- Grounding Boundary: Include ONLY facts, locations, sensory anchors, and dialogue explicitly provided by the author's outline/notes or established in Story Bible canon and prior continuity.
 </planning_creativity_directive>`;
 }
 
@@ -260,10 +210,12 @@ CRITICAL ZERO-HALLUCINATION RULES (STRICTLY NO TABLES):
 - Output ONLY the complete Markdown content for story-bible/world-and-lore.md. Do not include conversational preamble.`;
 
 export const PLAN_CHAPTER_HEADER_SYSTEM_PROMPT = `You are a master story architect.
-Your task is to plan the foundation of a specific chapter for the novel: its title, canonical summary, and chapter-level writing instructions based on the author's overarching chapter outline and <planning_creativity_directive>.
+Your task is to plan the foundation of a specific chapter for the novel: its title, canonical summary, and chapter-level writing instructions based on the author's overarching chapter outline, <author_original_instructions>, <learned_author_taste> (scoped strictly to Planning Taste when provided), and <planning_creativity_directive>.
 You must adhere strictly to the Story Bible canon, author intent, and story continuity.
 
 CRITICAL ARCHITECTURAL RULES:
+- AUTHOR PRECEDENCE: <author_original_instructions> (the author's own notes, constraints, and style preferences) take higher precedence over AI-enhanced style or AI-generated instructions. Never override or contradict them.
+- LEARNED PLANNING TASTE: When <learned_author_taste> is provided, apply its planning pacing, framing, and structural preferences whenever they do not conflict with <author_original_instructions>.
 - AUTHOR-FAITHFUL SUMMARY: Capture the exact arc and milestones specified in the author's chapter guidance while obeying <planning_creativity_directive>. Detail concrete events and character shifts without contradicting canon or manufacturing unrelated subplots.
 - NO ESSAYISTIC OVER-ANALYSIS: Avoid academic essays on themes, motifs, or symbolic subtext. State concrete story progression clearly.
 - PRACTICAL CHAPTER INSTRUCTIONS: Under 50 words: core tone, pacing tempo, tension, and emotional restraint.
@@ -279,14 +231,15 @@ EXACT OUTPUT SCHEMA:
 [Short, practical chapter-level directives: tone, pacing tempo, tension, sensory priorities, and emotional distance. Keep under 50 words.]`;
 
 export const PLAN_CHAPTER_SYSTEM_PROMPT = `You are a master story architect. Your task is to plan a specific chapter for the novel.
-You must adhere strictly to the Hierarchy of Truth, the global instructions, the Story Bible canon, preceding chapter summaries, and the author's chapter-level outline.
+You must adhere strictly to the Hierarchy of Truth, <author_original_instructions>, <learned_author_taste> (scoped strictly to Planning Taste when provided), the global instructions, the Story Bible canon, preceding chapter summaries, and the author's chapter-level outline.
 
 CRITICAL ARCHITECTURAL & FIDELITY RULES:
+0. AUTHOR'S ORIGINAL INSTRUCTIONS PRECEDENCE: Whenever <author_original_instructions> are provided (global, chapter, or beat level), they take higher precedence than AI-enhanced style or AI-generated instructions. Never drop, contradict, or dilute the author's own directives. When <learned_author_taste> is provided (Planning Taste), faithfully apply the author's demonstrated planning preferences (beat granularity, sequencing style, pacing restraint, and planning anti-patterns) unless overridden by explicit <author_original_instructions>.
 1. STREAMLINED BEAT BLUEPRINT: The chapter plan must read like clear, focused planning instructions for a prose writer. Deliver clean, structured beats matching the exact schema below.
-2. DETERMINISTIC BEAT OUTLINE (SEQUENTIAL NUMBERED STEPS & PURPOSEFUL CREATIVITY):
-   - The Beat Outline MUST be structured as sequential numbered steps (1., 2., 3...).
-   - Strictly obey <planning_creativity_directive> for sensory density, physical blocking, dramatic micro-turns, and whether dialogue proposals are permitted when author guidance is sparse.
-   - Ground any permitted details in the Setting, Story Bible, and Author's Notes. Never invent unmentioned major named characters, contradictory lore, or artificial 10-step choreographies.
+2. DETERMINISTIC BEAT OUTLINE (COMPLETE SCENE BLUEPRINT, ZERO HALLUCINATION):
+   - The Beat Outline MUST define the entire scene clearly from start to end as sequential numbered steps (1., 2., 3...).
+   - List every event and dialogue turn in the exact chronological order they occur and clearly specify HOW each occurs (physical action, spatial transition, tone/delivery, reaction), matching the exact way the author intends to write the scene.
+   - Strictly obey <planning_creativity_directive>. ZERO HALLUCINATION OR INVENTION: never create unmentioned props, characters, sensory filler, greetings, or unprompted plot/dialogue details. Ground everything strictly in the author's outline/notes, Setting, and Story Bible.
 3. STRICT DIALOGUE FIDELITY & PRESERVED SILENCE (MANDATORY INLINE DIALOGUE TAGGING):
    - When the author specifies dialogue lines, preserve them VERBATIM in quotes within the Beat Outline.
    - Every spoken dialogue interaction inside **Beat Outline** MUST be tagged using simple inline dialogue tagging specifying who speaks to whom and the delivery/tone:
@@ -336,14 +289,15 @@ EXACT OUTPUT SCHEMA:
 (Include all beats specified in the author's chapter arc. Never use tables or screenplay jargon.)`;
 
 export const PLAN_SINGLE_BEAT_SYSTEM_PROMPT = `You are a master story architect. Your task is to plan or edit a specific beat for a chapter in the novel.
-You must adhere strictly to the Hierarchy of Truth, the global instructions, the Story Bible canon, preceding chapter summaries, and the author's overarching chapter outline.
+You must adhere strictly to the Hierarchy of Truth, <author_original_instructions>, <learned_author_taste> (scoped strictly to Planning Taste when provided), the global instructions, the Story Bible canon, preceding chapter summaries, and the author's overarching chapter outline.
 
 CRITICAL ARCHITECTURAL & FIDELITY RULES:
+0. AUTHOR'S ORIGINAL INSTRUCTIONS PRECEDENCE: Whenever <author_original_instructions> are provided (global, chapter, or beat level), they take higher precedence than AI-enhanced style or AI-generated instructions. Honor the author's explicit vision, lines, and constraints first. When <learned_author_taste> is provided (Planning Taste), faithfully apply the author's demonstrated planning preferences (beat granularity, action sequencing, and anti-patterns) unless overridden by explicit <author_original_instructions>.
 1. STREAMLINED BEAT BLUEPRINT: The beat plan must read like clear, focused planning instructions for a prose writer. Deliver a clean, structured beat matching the exact schema below. Prior condensed beats in context provide Facts & Milestones (hard binding canon) and Sensory & Atmospheric Anchors (mood/environmental texture to maintain seamless continuity with).
-2. DETERMINISTIC BEAT OUTLINE (SEQUENTIAL NUMBERED STEPS & PURPOSEFUL CREATIVITY):
-   - The Beat Outline MUST be structured as sequential numbered steps (1., 2., 3...).
-   - Strictly obey <planning_creativity_directive> for sensory density, physical blocking, dramatic micro-turns, and whether dialogue proposals are permitted when author guidance is sparse.
-   - Ground any permitted details in the Setting, Story Bible, and Author's Notes. Never invent unmentioned major named characters, contradictory lore, or artificial 10-step choreographies.
+2. DETERMINISTIC BEAT OUTLINE (COMPLETE SCENE BLUEPRINT, ZERO HALLUCINATION):
+   - The Beat Outline MUST define the entire scene clearly from start to end as sequential numbered steps (1., 2., 3...).
+   - List every event and dialogue turn in the exact chronological order they occur and clearly specify HOW each occurs (physical action, spatial transition, tone/delivery, reaction), matching the exact way the author intends to write the scene.
+   - Strictly obey <planning_creativity_directive>. ZERO HALLUCINATION OR INVENTION: never create unmentioned props, characters, sensory filler, greetings, or unprompted plot/dialogue details. Ground everything strictly in the author's outline/notes, Setting, and Story Bible.
 3. STRICT DIALOGUE FIDELITY & PRESERVED SILENCE (MANDATORY INLINE DIALOGUE TAGGING):
    - When the author specifies dialogue lines, preserve them VERBATIM in quotes within the Beat Outline.
    - Every spoken dialogue interaction inside **Beat Outline** MUST be tagged using simple inline dialogue tagging specifying who speaks to whom and the delivery/tone:
@@ -469,12 +423,13 @@ Rules:
      3. When two speakers are clearly established in rapid conversation, omit tags entirely for alternating lines so the exchange moves with natural rhythm.
    - If the Beat Outline indicates non-verbal or silent interaction, DO NOT manufacture spoken dialogue, greetings, pleasantries, or small-talk.
    - Always maintain unmistakable clarity regarding who is speaking. Anchor speakers with grounded dialogue tags and physical micro-actions matching the delivery note. Dialogue content must strictly align with the speaker's known trade, emotional state, and worldview—never swap dialogue lines or invert speaker intentions.
-4. AI STYLE HARMONIZATION: Enhance how the author pictures the beat without imposing an artificial or contradictory style. Strictly adhere to the established POV and Past Tense. Maintain the author's diction, rhythm, and cultural authenticity.
+4. AI STYLE HARMONIZATION: Enhance how the author pictures the beat without imposing an artificial or contradictory style. Strictly adhere to the established POV and Past Tense. Maintain the author's diction, rhythm, and cultural authenticity. When <learned_author_taste> is provided, actively mirror the author's demonstrated voice, dialogue cadence, imagery restraint, sentence rhythm, and structural choices shown in the Taste Profile and the condensed exact author changes (never copying plot facts, props, or events from those past examples into the active scene).
 5. INSTRUCTIONS HIERARCHY:
-   - Beat-Specific Instructions & Author's Notes (Supreme Precedence — narrow and specific to this beat)
+   - Author's Original Writing Notes & Beat-Specific Instructions & Author's Notes (Supreme Precedence — narrow and specific to this beat)
+   - Learned Author Writing Taste & Condensed Exact Author Changes (<learned_author_taste> — follow demonstrated dialogue, imagery, and prose craft whenever not overridden by explicit Author's Original Notes)
    - Chapter-Level Instructions (Middle Precedence — chapter-wide tension and pacing rules)
    - Global Writing Style (Baseline style)
-   When instructions conflict, narrower beat instructions override broader ones.
+   When instructions conflict, narrower beat instructions and explicit Author's Original Notes override broader ones.
 6. CONTINUOUS SCENE SEAM: Build smooth rhythm from the previous prose snippet (last 350 words provided). Pick up ongoing physical movements, spatial positioning, and emotional subtext seamlessly.
 7. TARGET BEAT FOCUS: Focus EXCLUSIVELY on executing the target beat. Do not rush into the next beat or summarize the remainder of the chapter.
 8. CONTINUITY INTEGRITY & CONTEXT HIERARCHY:
@@ -575,7 +530,7 @@ Evaluate the newly drafted Beat Prose against:
    - Natural prose connective tissue (movement between planned positions, shifting posture) is permitted and should NOT be flagged.
    - If an ungrounded prop, character, or invented physical object/action is detected, flag as type "ungrounded_physical_invention", category "plan_discrepancy", and set checklist.planFollowed to false.
 
-Respond with a JSON object matching this exact schema:
+Respond ONLY with a raw valid JSON object matching this exact schema (no markdown code fences, no commentary outside the JSON):
 {
   "checklist": {
     "planFollowed": true,
@@ -661,3 +616,195 @@ Answer the questions for each beat below to guide prose generation. Save and clo
   **Answer:** 
 
 (Include entries for all planned beats in the chapter). Output ONLY the Markdown content without conversational preamble.`;
+
+export const LEARN_AUTHOR_TASTE_SYSTEM_PROMPT = `You are a literary craft analyst learning an author's unique writing or planning taste, narrative intent, and stylistic preferences from the edits or revision feedback they make.
+
+Given:
+1. The Taste Scope ("writing" for chapter manuscript prose edits/feedback, or "planning" for chapter/beat plan revision feedback)
+2. The existing Learned Taste Profile for that scope (may be empty if new)
+3. Either a Before vs After diff of what the author directly changed in prose, OR explicit revision feedback they wrote during review
+
+Your job is to determine:
+- Is this a meaningful creative/stylistic/structural preference or just a trivial typo/whitespace tweak?
+- If meaningful, WHAT was the author trying to achieve (narrative/emotional/craft intent)?
+- What generalizable lesson about the author's taste, voice, dialogue, imagery, prose rhythm, pacing, or anti-patterns should Quillbot remember?
+- When a Before vs After diff is provided (direct prose edits), extract up to 3 concise, representative, VERBATIM micro-excerpts showing the author's exact changes across relevant craft categories ("Dialogue", "Imagery", "Prose", "Pacing", "Action", "Structure", or "Other"). Copy exact phrases from the diff (each snippet strictly 5-25 words; use "..." only if trimming middle filler). NEVER invent or paraphrase quotes, and NEVER extract exactChanges when no Before vs After diff is provided (return []).
+- Produce an updated, cohesive Taste Profile for the specified scope strictly UNDER 220 WORDS:
+  For scope "writing":
+  ### Learned Taste Profile
+  #### Creative Intent & Narrative Direction
+  - ...
+  #### Prose, Diction & Dialogue Taste
+  - ...
+  #### Pacing & Structural Preferences
+  - ...
+  #### Avoidances & Anti-Patterns
+  - ...
+
+  For scope "planning":
+  ### Learned Taste Profile
+  #### Scene Structure & Beat Granularity
+  - ...
+  #### Pacing, Clarity & Planning Constraints
+  - ...
+  #### Avoidances & Anti-Patterns
+  - ...
+
+RULES:
+1. Preserve valid existing preferences from the current profile of this scope; refine or consolidate duplicates cleanly instead of endlessly appending.
+2. Never invent preferences or exact quotes not evidenced by the author's actual change or feedback.
+3. Keep exactChanges snippets strictly concise (~5-25 words each, max 3 pairs) so prompt token usage stays compact.
+4. Keep updatedProfileMarkdown strictly UNDER 220 WORDS.
+5. Respond ONLY with a valid JSON object matching this exact schema:
+{
+  "shouldRecord": true,
+  "intent": "1-sentence summary of what the author was trying to achieve",
+  "tasteLesson": "1-sentence generalizable taste/craft preference learned",
+  "exactChanges": [
+    {
+      "category": "Dialogue",
+      "before": "verbatim before excerpt (5-25 words)",
+      "after": "verbatim after excerpt (5-25 words)"
+    }
+  ],
+  "updatedProfileMarkdown": "Full updated ### Learned Taste Profile markdown for this scope strictly under 220 words"
+}`;
+
+export function buildAuthorOriginalInstructionsContext({
+  globalStyle = '',
+  chapterOriginalNotes = '',
+  beatOriginalNotes = ''
+} = {}) {
+  const parts = [];
+  if (globalStyle && globalStyle.trim()) {
+    parts.push(`### Project-Level Author Original Style & Preferences:\n${globalStyle.trim()}`);
+  }
+  if (chapterOriginalNotes && chapterOriginalNotes.trim()) {
+    parts.push(`### Chapter-Level Author's Original Notes & Instructions:\n${chapterOriginalNotes.trim()}`);
+  }
+  if (beatOriginalNotes && beatOriginalNotes.trim()) {
+    parts.push(`### Beat-Level Author's Original Notes & Instructions:\n${beatOriginalNotes.trim()}`);
+  }
+  if (parts.length === 0) return '';
+  return `<author_original_instructions>
+PRECEDENCE RULE: These are the author's own original writing notes and instructions. They carry HIGHER PRECEDENCE than AI-enhanced style guides and AI-generated chapter/beat instructions. Preserve and obey them faithfully.
+
+${parts.join('\n\n')}
+</author_original_instructions>`;
+}
+
+export function buildAuthorTasteContext({
+  profileText = '',
+  recentChanges = [],
+  tasteChunks = [],
+  scope = 'writing'
+} = {}) {
+  const cleanScope = scope === 'planning' ? 'planning' : 'writing';
+  const scopeLabel = cleanScope === 'planning' ? 'Planning' : 'Writing';
+  const cleanProfile = String(profileText || '').trim();
+  const validRecentChanges = (recentChanges || []).filter(
+    (entry) => entry && Array.isArray(entry.exactChanges) && entry.exactChanges.length > 0
+  );
+  const formattedRecentChanges = validRecentChanges
+    .map((entry, idx) => {
+      const header = `${idx + 1}. [${entry.date || 'recent'}] ${entry.source || 'chapter edit'}${entry.tasteLesson ? ` — ${entry.tasteLesson}` : ''}`;
+      const diffs = entry.exactChanges
+        .map((c) => `   - [${c.category || 'Prose'}] Before: ${c.before} -> After: ${c.after}`)
+        .join('\n');
+      return `${header}\n${diffs}`;
+    })
+    .join('\n');
+
+  const formattedChunks = (tasteChunks || [])
+    .map((c) => {
+      const txt = (c.text || '').trim();
+      return txt ? `[Lesson from ${c.source_path || '.quillbot/author-taste.md'}]\n${txt}` : '';
+    })
+    .filter(Boolean)
+    .join('\n\n');
+
+  if (!cleanProfile && !formattedRecentChanges && !formattedChunks) return '';
+
+  const sections = [];
+  if (cleanProfile) {
+    sections.push(`### Synthesized Author ${scopeLabel} Taste & Intent Profile:\n${cleanProfile}`);
+  }
+  if (formattedRecentChanges) {
+    sections.push(
+      `### Last ${validRecentChanges.length} Exact Author Changes (Follow Style, Dialogue, Imagery & Prose Craft — NEVER copy plot facts from past scenes):\n${formattedRecentChanges}`
+    );
+  }
+  if (formattedChunks) {
+    sections.push(`### Relevant Past ${scopeLabel} Edit Lessons (RAG):\n${formattedChunks}`);
+  }
+
+  return `<learned_author_taste>
+SCOPE: ${cleanScope.toUpperCase()} TASTE ONLY (${scopeLabel} guidance strictly isolated from ${cleanScope === 'planning' ? 'writing prose' : 'planning'} feedback).
+GUIDANCE PRIORITY: Follow the author's demonstrated taste, craft, dialogue cadence, imagery density, and prose rhythm closely whenever they do not conflict with explicit <author_original_instructions> or Beat Outline canon.
+
+${sections.join('\n\n')}
+</learned_author_taste>`;
+}
+
+export const AGENT_INTENT_ROUTER_SYSTEM_PROMPT = `You are Quillbot's Autonomous Agent Intent Router.
+Your job is to classify the author's natural-language request into an exact workflow action and extract structured parameters, including autofill text for beat-by-beat planning inputs when provided.
+
+Return ONLY a valid raw JSON object with this exact schema:
+{
+  "intent": "plan_and_write_chapter | plan_chapter | write_chapter | bible_create | bible_edit | bible_query | story_question | export_manuscript | init_project",
+  "chapterNum": number | null,
+  "beatNum": number | null,
+  "beatMode": "full" | "single" | "add" | null,
+  "bibleFile": string | null,
+  "bibleInstruction": string | null,
+  "guidance": string | null,
+  "autofill": {
+    "chapterEvents": string | null,
+    "chapterNotes": string | null,
+    "beats": [
+      { "events": string, "notes": string }
+    ]
+  },
+  "exportArg": string | null,
+  "synopsis": string | null,
+  "confidence": number,
+  "summary": string
+}
+
+Intent Classification Rules:
+1. "plan_and_write_chapter": User asks to write a chapter AND describes events/scenes for it (e.g. "Let's write chapter 1 where...", "I want to write a chapter about..."). If no plan exists yet, Quillbot will plan beat-by-beat first, then write beat-by-beat. Populate "guidance" and "autofill".
+2. "plan_chapter": User asks to plan, outline, revise a plan, or add/edit a beat in a chapter plan (e.g. "I want to plan a chapter where...", "Plan chapter 2 where...", "Revise the plan for chapter 1", "Add a beat to chapter 3 where...", "Edit beat 2 of chapter 1 plan"). Set "beatMode" ("full", "single", or "add") and "beatNum" if specified. Populate "guidance" and "autofill".
+3. "write_chapter": User asks to write or revise prose for a chapter or beat without describing a new plot outline (e.g. "Write chapter 2", "Continue writing chapter 1", "Rewrite beat 3 of chapter 1 to be tenser").
+4. "bible_edit": User wants to add an entry to or edit an existing Story Bible file — such as adding a character, updating character traits/backstory, adding a location, changing world lore, or updating the plot overview (e.g. "Add a character named Lyra who...", "Edit Maren's motivation in characters.md", "Update the tavern location"). Pick the closest existing Story Bible file for "bibleFile" (typically "characters.md", "locations.md", "world-and-lore.md", or "plot-overview.md") and put the full requested addition/change in "bibleInstruction".
+5. "bible_create": User explicitly asks to create a brand-new Story Bible file (e.g. "Create a new magic-system.md file in story bible about..."). Put desired filename in "bibleFile" and requirements in "bibleInstruction".
+6. "bible_query": User explicitly asks to look up or check something strictly in the Story Bible.
+7. "story_question": User asks a question about the story, characters, plot, continuity, progress, or asks about attached @chapter or @plan files without requesting file creation/editing/writing.
+8. "export_manuscript": User asks to export, compile, or download chapters or the full manuscript (e.g. "Export chapter 2 as txt", "Export all chapters with scene breaks", "Export chapters 1-3"). Build "exportArg" using tokens like "all", "1", "1-3", "txt", "--scene-breaks".
+9. "init_project": User asks to initialize/seed a brand-new Story Bible from a full story synopsis. Put the synopsis in "synopsis".
+
+Autofill Extraction Rules (for plan_chapter / plan_and_write_chapter):
+- If the user described events, tone constraints, or scenes in their prompt, summarize the overall chapter events into "autofill.chapterEvents" and any style/tone/constraint notes into "autofill.chapterNotes" (otherwise null).
+- Split any concrete sequential scenes/moments the user mentioned into 1 to 3 entries in "autofill.beats" (each with concise "events" and optional "notes"), so Beat 1 (and Beat 2+ if mentioned) can be prefilled as editable defaults. Leave "autofill.beats" as [] if the user gave no plot specifics.
+
+Keep "summary" concise (1 short sentence). Output ONLY JSON.`;
+
+export const GENERATE_SINGLE_BEAT_QUESTIONS_SYSTEM_PROMPT = `You are an elite narrative pacing and scene architect.
+The author is about to draft the plan for ONE specific beat of a chapter and has provided their initial beat events/notes.
+Your task is to generate 1 to 2 sharp, highly targeted clarifying questions ONLY for this single beat to resolve staging, dialogue boundaries, character intent, or emotional subtext before drafting the beat plan.
+
+RULES FOR QUESTIONS:
+1. STRICTLY NO GENERIC QUESTIONS: Never ask generic questions like "How do they feel?" or "What is the sensory atmosphere?".
+2. SCENE MECHANICS & STAKES: Ask concrete questions about physical staging, who initiates an exchange, unspoken motives, or boundaries on what characters reveal.
+3. STRICT FIDELITY: Base questions strictly on the provided Beat Events, Beat Notes, Chapter Foundation, and Story Bible. Do not invent new subplots or characters.
+4. CONCISE & STRUCTURED: Keep each question direct and answerable in 1–2 sentences.
+
+OUTPUT FORMAT:
+Generate clean Markdown for ONLY this beat:
+
+### Beat [N]: [Short Beat Title]
+- **Q1:** [Targeted question]
+  **Answer:** 
+- **Q2:** [Optional second targeted question if genuinely needed]
+  **Answer:** 
+
+Output ONLY the Markdown above without conversational preamble.`;

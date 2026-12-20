@@ -5,10 +5,11 @@ import chalk from 'chalk';
 import { printHelp, printBanner, createSpinner, renderQuotaDashboard } from './renderer.js';
 import { loadState } from '../config/stateManager.js';
 import { runInitProjectWorkflow } from '../workflows/initProject.js';
-import { runBibleQuery, runGeneralQuery } from '../workflows/chatBible.js';
+import { runBibleQuery } from '../workflows/chatBible.js';
 import { runPlanChapterWorkflow } from '../workflows/planChapter.js';
 import { runWriteChapterWorkflow } from '../workflows/writeChapter.js';
 import { runExportWorkflow } from '../workflows/exportManuscript.js';
+import { runAutonomousAgent } from '../workflows/autonomousAgent.js';
 import { syncAllFiles, getTrackedFiles } from '../rag/fileSync.js';
 import { runOnboardingWizard } from '../config/configManager.js';
 import { enableStdinProtection, ensureStdinRaw } from './ttyManager.js';
@@ -393,9 +394,8 @@ export async function startRepl({
           console.log(`  Enhanced Style:     ${chalk.green('Active (AI-Enhanced Guide incorporated)')}`);
         }
         const reasoningEffort = config.generation?.defaultReasoningEffort || 'medium';
-        const planningCreativity = config.generation?.planningCreativity || config.defaultPlanningCreativity || 'balanced';
         console.log(`  Reasoning Effort:   ${chalk.green(reasoningEffort.toUpperCase())}`);
-        console.log(`  Plan Creativity:    ${chalk.green(planningCreativity)} (Write Fidelity: STRICT ZERO-INVENTION | Write temp: 0.3)`);
+        console.log(`  Planning Mode:      ${chalk.green('balanced (0.1)')} (Write Fidelity: STRICT ZERO-INVENTION | Write temp: 0.3)`);
         console.log(`  Active Chapter:     ${chalk.green(state.activeChapter || 1)}`);
         console.log(`  Active Beat:        ${chalk.green(state.activeBeat || 1)}`);
         console.log(`  Active Session:     ${chalk.green(conversationMgr.current?.id || 'none')}`);
@@ -534,9 +534,9 @@ export async function startRepl({
         continue;
       }
 
-      // Default free text (no slash command) -> searches all project sources (Story Bible, chapters, condensed files, notes)
-      await runGeneralQuery({
-        query: input,
+      // Default free text (no slash command) -> autonomous agent (Plan -> Verify -> Execute or Hybrid RAG Q&A)
+      await runAutonomousAgent({
+        message: input,
         cwd,
         groqClient,
         vectorStore,

@@ -9,11 +9,6 @@ interface StatusBarProps {
   onRefreshStatus: () => void;
 }
 
-function formatLimit(n: number | null | undefined): string {
-  if (n === null || n === undefined || !Number.isFinite(n)) return 'Unlimited';
-  return n.toLocaleString();
-}
-
 export function StatusBar({ status, wsConnected, onSync, onRefreshStatus }: StatusBarProps) {
   const [showQuota, setShowQuota] = useState(false);
   const lastHoverRefreshRef = useRef(0);
@@ -23,6 +18,16 @@ export function StatusBar({ status, wsConnected, onSync, onRefreshStatus }: Stat
       status?.config?.apiTier === 'paid' ||
       status?.config?.apiTier === 'developer'
   );
+  const isUncapped = Boolean(status?.quota?.isUncapped || isPaid);
+  const dailyPct = Number.isFinite(status?.quota?.dailyRemainingPct)
+    ? Math.max(0, Math.min(100, Math.round(status!.quota!.dailyRemainingPct)))
+    : 100;
+  const barColor =
+    isUncapped || dailyPct > 50
+      ? 'var(--success)'
+      : dailyPct > 20
+        ? 'var(--warn)'
+        : '#ef4444';
 
   const handleOpenHover = () => {
     const now = Date.now();
@@ -54,7 +59,7 @@ export function StatusBar({ status, wsConnected, onSync, onRefreshStatus }: Stat
         </span>
       </div>
 
-      {/* Bottom Right: RAG Sync + Tier Pill (hover for total limits) */}
+      {/* Bottom Right: RAG Sync + Tier & Daily Usage Pill */}
       <div className="flex items-center gap-3">
         <button
           type="button"
@@ -83,50 +88,44 @@ export function StatusBar({ status, wsConnected, onSync, onRefreshStatus }: Stat
               setShowQuota((v) => !v);
             }}
             className="flex items-center gap-1.5 px-1.5 py-0.5 rounded transition-colors hover:bg-[var(--bg-hover)]"
-            title="Hover to inspect Groq tier total limits"
+            title="Hover to inspect daily usage remaining"
           >
             <Activity className="w-3 h-3" style={{ color: 'var(--accent-hover)' }} />
-            <span className="font-medium">{isPaid ? 'Paid Tier' : 'Free Tier'}</span>
+            <span className="font-medium">
+              {isPaid ? 'Paid Tier' : `Daily Left: ${dailyPct}%`}
+            </span>
           </button>
 
           {showQuota && (
             <div
-              className="absolute right-0 bottom-7 w-80 rounded-lg border shadow-2xl p-3 z-50 text-xs"
+              className="absolute right-0 bottom-7 w-72 rounded-lg border shadow-2xl p-3 z-50 text-xs space-y-2.5"
               style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
             >
-              <div className="pb-2 mb-2 border-b" style={{ borderColor: 'var(--border)' }}>
+              <div className="pb-2 border-b" style={{ borderColor: 'var(--border)' }}>
                 <div className="font-semibold text-[var(--text-primary)]">
-                  {isPaid ? 'Paid / Developer Tier Limits' : 'Free Tier Total Limits'}
+                  {isPaid ? 'Paid / Developer Tier' : 'Free Tier Daily Usage'}
                 </div>
                 <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  {isPaid ? 'Developer / Pay-As-You-Go API limits' : 'Free Plan (45s cooldown between generations)'}
+                  {isPaid ? 'Pay-As-You-Go (Uncapped daily quota)' : 'Free Plan (45s cooldown between generations)'}
                 </div>
               </div>
 
-              <div className="space-y-2 max-h-64 overflow-y-auto">
-                {(status?.quota?.models || []).map((m) => (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span style={{ color: 'var(--text-secondary)' }}>Daily Usage Left</span>
+                  <span className="font-semibold tabular-nums" style={{ color: barColor }}>
+                    {isUncapped ? '100% (Uncapped)' : `${dailyPct}%`}
+                  </span>
+                </div>
+                <div
+                  className="w-full h-2 rounded-full overflow-hidden"
+                  style={{ background: 'var(--bg-panel)' }}
+                >
                   <div
-                    key={m.model}
-                    className="p-2 rounded border"
-                    style={{ background: 'var(--bg-panel)', borderColor: 'var(--border)' }}
-                  >
-                    <div className="font-medium truncate" style={{ color: 'var(--cyan)' }}>
-                      {m.model}
-                    </div>
-                    <div className="text-[10px] mb-1" style={{ color: 'var(--text-muted)' }}>
-                      {m.label}
-                    </div>
-                    <div className="grid grid-cols-2 gap-1 text-[11px]">
-                      <span>TPM Limit: {formatLimit(m.limitTpm)}</span>
-                      <span>RPM Limit: {formatLimit(m.limitRpm)}</span>
-                      <span>TPD Limit: {formatLimit(m.limitTpd)}</span>
-                      <span>RPD Limit: {formatLimit(m.limitRpd)}</span>
-                    </div>
-                  </div>
-                ))}
-                {(!status?.quota?.models || status.quota.models.length === 0) && (
-                  <div style={{ color: 'var(--text-muted)' }}>No tier quota limits loaded yet.</div>
-                )}
+                    className="h-full rounded-full transition-all duration-300"
+                    style={{ width: `${dailyPct}%`, background: barColor }}
+                  />
+                </div>
               </div>
             </div>
           )}

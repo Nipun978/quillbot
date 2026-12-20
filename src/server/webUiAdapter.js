@@ -201,7 +201,7 @@ export class WebUiAdapter {
       targetPath,
       itemLabel: stripAnsi(itemLabel),
       allowPause,
-      allowCreativityChange,
+      allowCreativityChange: false,
       criticIssues: Array.isArray(criticIssues) ? criticIssues : [],
       criticChecklist,
       cooldownSeconds: effectiveCooldown,
@@ -245,6 +245,43 @@ export class WebUiAdapter {
       submitted: Boolean(res?.submitted),
       content: typeof res?.content === 'string' ? res.content : content
     };
+  }
+
+  async promptClarificationStep({
+    index = 0,
+    total = 1,
+    beatNum = 1,
+    beatTitle = '',
+    qLabel = 'Q1',
+    question = ''
+  }) {
+    const res = await this._awaitClientResponse('prompt:request', {
+      kind: 'clarification_step',
+      message: stripAnsi(question),
+      index,
+      total,
+      beatNum,
+      beatTitle: stripAnsi(beatTitle),
+      qLabel: stripAnsi(qLabel),
+      question: stripAnsi(question),
+      allowBack: false,
+      multiline: true
+    });
+
+    if (res?.cancelled) {
+      throw this._createAbortError();
+    }
+
+    return {
+      answer: typeof res?.value === 'string' ? res.value.trim() : '',
+      skip: Boolean(res?.skip),
+      skipAll: Boolean(res?.skipAll),
+      openInEditor: Boolean(res?.openInEditor)
+    };
+  }
+
+  emitAgentPlan(planState = {}) {
+    this.emitMeta('agent_plan', planState);
   }
 
   async promptReferenceMaterials({ cwd, vectorStore, embedder, config }) {

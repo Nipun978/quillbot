@@ -13,6 +13,8 @@ import type { BootstrapState } from '../../types/ide';
 
 interface SettingsModalProps {
   bootstrap: BootstrapState;
+  autosaveEnabled?: boolean;
+  onToggleAutosave?: () => void;
   onClose: () => void;
   onFetchApiKey: () => Promise<{ groqApiKey: string }>;
   onProbeKey: (apiKey: string, model?: string) => Promise<{
@@ -29,6 +31,8 @@ const LARGE_MODEL_SUGGESTIONS = ['openai/gpt-oss-120b', 'llama-3.3-70b-versatile
 
 export function SettingsModal({
   bootstrap,
+  autosaveEnabled = false,
+  onToggleAutosave,
   onClose,
   onFetchApiKey,
   onProbeKey,
@@ -47,13 +51,13 @@ export function SettingsModal({
   const [embeddingModel, setEmbeddingModel] = useState(
     cfg.ollama?.embeddingModel || 'embeddinggemma'
   );
-  const [planningCreativity, setPlanningCreativity] = useState(
-    cfg.generation?.planningCreativity || cfg.defaultPlanningCreativity || 'balanced'
-  );
   const [reasoningEffort, setReasoningEffort] = useState<'low' | 'medium' | 'high'>(
     cfg.generation?.defaultReasoningEffort || 'medium'
   );
   const [enableCritic, setEnableCritic] = useState(cfg.generation?.enableContinuityCritic ?? true);
+  const [enableTasteLearning, setEnableTasteLearning] = useState(
+    cfg.generation?.enableTasteLearning ?? true
+  );
   const [cooldownSeconds, setCooldownSeconds] = useState<number>(cfg.cooldownSeconds ?? 45);
   const [probeMsg, setProbeMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
@@ -124,10 +128,11 @@ export function SettingsModal({
         embeddingDimensions: cfg.ollama?.embeddingDimensions || 768
       },
       generation: {
-        planningCreativity,
-        defaultPlanningCreativity: planningCreativity,
+        planningCreativity: 'balanced',
+        defaultPlanningCreativity: 'balanced',
         defaultReasoningEffort: isPaid ? reasoningEffort : reasoningEffort === 'high' ? 'medium' : reasoningEffort,
-        enableContinuityCritic: enableCritic
+        enableContinuityCritic: enableCritic,
+        enableTasteLearning
       }
     };
     if (groqApiKey.trim()) {
@@ -342,38 +347,20 @@ export function SettingsModal({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div className="space-y-1">
-              <label className="font-semibold">Planning Creativity</label>
-              <select
-                value={planningCreativity}
-                onChange={(e) => setPlanningCreativity(e.target.value)}
-                className="w-full rounded-md border px-3 py-2 outline-none focus:border-[var(--accent)]"
-                style={{ background: 'var(--bg-input)', borderColor: 'var(--border)' }}
-              >
-                <option value="off">Off (0.1) — Strict / Literal</option>
-                <option value="low">Low (0.3) — Guided fidelity</option>
-                <option value="balanced">Balanced (0.5) — Recommended</option>
-                <option value="expressive">Expressive (0.7) — Rich cadence</option>
-                <option value="highly expressive">Highly Expressive (0.9)</option>
-              </select>
-            </div>
-
-            <div className="space-y-1">
-              <label className="font-semibold">Reasoning Effort</label>
-              <select
-                value={reasoningEffort}
-                onChange={(e) => setReasoningEffort(e.target.value as 'low' | 'medium' | 'high')}
-                className="w-full rounded-md border px-3 py-2 outline-none focus:border-[var(--accent)]"
-                style={{ background: 'var(--bg-input)', borderColor: 'var(--border)' }}
-              >
-                <option value="low">Low</option>
-                <option value="medium">Medium</option>
-                <option value="high" disabled={!isPaid}>
-                  High {isPaid ? '' : '(Paid tier only)'}
-                </option>
-              </select>
-            </div>
+          <div className="space-y-1">
+            <label className="font-semibold">Reasoning Effort</label>
+            <select
+              value={reasoningEffort}
+              onChange={(e) => setReasoningEffort(e.target.value as 'low' | 'medium' | 'high')}
+              className="w-full rounded-md border px-3 py-2 outline-none focus:border-[var(--accent)]"
+              style={{ background: 'var(--bg-input)', borderColor: 'var(--border)' }}
+            >
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high" disabled={!isPaid}>
+                High {isPaid ? '' : '(Paid tier only)'}
+              </option>
+            </select>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -416,6 +403,42 @@ export function SettingsModal({
               onChange={(e) => setEnableCritic(e.target.checked)}
             />
           </label>
+
+          <label
+            className="flex items-center justify-between rounded-lg border px-3 py-2.5 cursor-pointer select-none"
+            style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)' }}
+          >
+            <div>
+              <div className="font-semibold">Enable Author Taste Learning</div>
+              <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                Learns your writing taste and creative intent from chapter prose edits and feedback into <code>.quillbot/author-taste.md</code>
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={enableTasteLearning}
+              onChange={(e) => setEnableTasteLearning(e.target.checked)}
+            />
+          </label>
+
+          {onToggleAutosave && (
+            <label
+              className="flex items-center justify-between rounded-lg border px-3 py-2.5 cursor-pointer select-none"
+              style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)' }}
+            >
+              <div>
+                <div className="font-semibold">Autosave Editor Files</div>
+                <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  Automatically saves modified editor tabs 2 seconds after you stop typing (default: Off)
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={autosaveEnabled}
+                onChange={() => onToggleAutosave()}
+              />
+            </label>
+          )}
 
           <div
             className="pt-3 border-t flex items-center justify-end gap-2"

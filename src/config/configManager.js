@@ -20,21 +20,13 @@ export const INVARIANT_TEMPERATURES = {
 };
 
 export const PLANNING_CREATIVITY_TIERS = {
-  off: { temperature: 0.1, label: 'off (0.1) — Strict / Literal execution, zero extrapolation' },
-  low: { temperature: 0.3, label: 'low (0.3) — Guided fidelity, minimal sensory embellishment' },
-  balanced: { temperature: 0.5, label: 'balanced (0.5) — Recommended: Grounded sensory textures & atmospheric depth' },
-  expressive: { temperature: 0.7, label: 'expressive (0.7) — Rich atmospheric cadence & evocative sensory detail' },
-  'highly expressive': { temperature: 0.9, label: 'highly expressive (0.9) — Maximum lyrical atmosphere & vivid scene textures' }
+  balanced: { temperature: 0.1, label: 'balanced (0.1) — Deterministic, zero-hallucination scene planning' }
 };
 
 export const PLANNING_CREATIVITY_LEVELS = Object.keys(PLANNING_CREATIVITY_TIERS);
 
-export function resolvePlanningTemperature(level = 'balanced') {
-  const norm = String(level || 'balanced').toLowerCase().trim();
-  if (PLANNING_CREATIVITY_TIERS[norm]) {
-    return PLANNING_CREATIVITY_TIERS[norm].temperature;
-  }
-  return 0.5;
+export function resolvePlanningTemperature() {
+  return PLANNING_CREATIVITY_TIERS.balanced.temperature;
 }
 
 // Permanent Zero-Invention Engine: Creativity is locked to 'off' for all users
@@ -74,11 +66,7 @@ export function getExecutionProfile(workflow = '', config = {}, overridePlanning
   ) {
     const isPlanning = workflow.startsWith('PLAN_');
     const effort = (isPaid && defaultEffort === 'high') ? 'high' : 'medium';
-    let planTemp = INVARIANT_TEMPERATURES.temperaturePlan;
-    if (isPlanning) {
-      const chosenLevel = overridePlanningCreativity || config.generation?.planningCreativity || config.defaultPlanningCreativity || config.planningCreativity || 'balanced';
-      planTemp = resolvePlanningTemperature(chosenLevel);
-    }
+    const planTemp = isPlanning ? resolvePlanningTemperature('balanced') : INVARIANT_TEMPERATURES.temperaturePlan;
     return {
       reasoningEffort: effort,
       maxTokens: 4096,
@@ -106,10 +94,10 @@ export function getCreativityExecutionProfile(creativity = 'off', isPaid = false
 
 export const DEFAULT_INSTRUCTIONS = `# Quillbot Literary Prose Directives
 - **POV & Tense:** Close Third-Person Limited, Past Tense (consistent throughout).
-- **Precedence Hierarchy:** Beat Instructions > Chapter Instructions > Global Style. Past Chapter Progress > Story Bible Lore.
-- **Execution & Scope:** Write strictly one beat at a time from preceding tail.
-- **Grounded Physicality:** Anchor subtext in physical action and sensory micro-details.
-- **Zero Hallucination:** Never manufacture unmentioned characters, events, or backstory. Obey continuity.
+- **Precedence Hierarchy:** Author Original Notes > Learned Taste > AI Instructions; Beat Instructions > Chapter Instructions > Global Style; Past Chapter Progress > Story Bible Lore.
+- **Scope:** One beat at a time from preceding tail.
+- **Physicality:** Anchor subtext in action and sensory details.
+- **Zero Hallucination:** Never invent characters, events, or backstory.
 `;
 
 export function buildInstructionsContent({ projectTitle = 'Untitled Novel', writingStyle = '', enhancedWritingStyle = '' } = {}) {
@@ -134,7 +122,7 @@ export function buildInstructionsContent({ projectTitle = 'Untitled Novel', writ
   if (enhancedWritingStyle) {
     content += `## Author Writing Style Preferences & Enhanced Prose Guide\n`;
     if (writingStyle && writingStyle.trim() !== enhancedWritingStyle.trim()) {
-      content += `### Author Stated Preferences:\n${writingStyle.trim()}\n\n`;
+      content += `### Author Stated Preferences (Original Instructions — Higher Precedence):\n${writingStyle.trim()}\n\n`;
     }
     content += `### AI-Enhanced Literary Prose Specification (Global Stylized Instructions < 100 words):\n${enhancedWritingStyle.trim()}\n\n`;
   } else if (writingStyle) {
@@ -203,7 +191,8 @@ export function getDefaultConfig() {
       maxTokensWrite: 4096,
       continuityTailWords: 350,
       slidingChatWindowTurns: 8,
-      enableContinuityCritic: true
+      enableContinuityCritic: true,
+      enableTasteLearning: true
     },
     defaultPlanningCreativity: 'balanced',
     editor: defaultEditor
@@ -227,10 +216,7 @@ export async function loadConfig(cwd = process.cwd()) {
       resolvedReasoning = 'medium';
     }
 
-    let resolvedPlanningCreativity = parsed.generation?.planningCreativity || parsed.defaultPlanningCreativity || parsed.planningCreativity || defaults.generation.planningCreativity;
-    if (!PLANNING_CREATIVITY_LEVELS.includes(resolvedPlanningCreativity)) {
-      resolvedPlanningCreativity = 'balanced';
-    }
+    const resolvedPlanningCreativity = 'balanced';
 
     const config = {
       ...defaults,
@@ -254,7 +240,10 @@ export async function loadConfig(cwd = process.cwd()) {
         defaultReasoningEffort: resolvedReasoning,
         defaultPlanningCreativity: resolvedPlanningCreativity,
         planningCreativity: resolvedPlanningCreativity,
-        creativity: 'off'
+        creativity: 'off',
+        enableTasteLearning: parsed.generation?.enableTasteLearning !== undefined
+          ? Boolean(parsed.generation.enableTasteLearning)
+          : defaults.generation.enableTasteLearning
       }
     };
     if (!config.groqApiKey && process.env.GROQ_API_KEY) {
@@ -572,42 +561,8 @@ export async function runOnboardingWizard(cwd = process.cwd()) {
     }
   }
 
-  // 5. Select Default Planning Creativity Level (Available to both Free & Paid users)
-  let defaultPlanningCreativity = 'balanced';
-  const planningChoices = [
-    {
-      name: `${chalk.bold('balanced (0.5)')}          — Recommended: Grounded sensory textures & atmospheric depth`,
-      value: 'balanced'
-    },
-    {
-      name: `${chalk.bold('low (0.3)')}               — Guided fidelity, minimal sensory embellishment`,
-      value: 'low'
-    },
-    {
-      name: `${chalk.bold('off (0.1)')}               — Strict / Literal execution, zero extrapolation`,
-      value: 'off'
-    },
-    {
-      name: `${chalk.bold('expressive (0.7)')}        — Rich atmospheric cadence & evocative sensory detail`,
-      value: 'expressive'
-    },
-    {
-      name: `${chalk.bold('highly expressive (0.9)')} — Maximum lyrical atmosphere & vivid scene textures`,
-      value: 'highly expressive'
-    }
-  ];
-
-  if (process.stdin.isTTY) {
-    try {
-      defaultPlanningCreativity = await select({
-        message: 'Default Planning Creativity Level:',
-        choices: planningChoices,
-        default: 'balanced'
-      });
-    } catch {
-      defaultPlanningCreativity = 'balanced';
-    }
-  }
+  // Planning Mode is permanently locked to Balanced (0.5)
+  const defaultPlanningCreativity = 'balanced';
 
   const newConfig = {
     ...defaults,
@@ -743,15 +698,7 @@ export async function validateAndSaveConfigUpdate(cwd = process.cwd(), updates =
   if (!REASONING_LEVELS.includes(requestedEffort)) requestedEffort = 'medium';
   if (!isPaid && requestedEffort === 'high') requestedEffort = 'medium';
 
-  let planningCreativity = String(
-    updates.generation?.planningCreativity ||
-    updates.defaultPlanningCreativity ||
-    existing.generation?.planningCreativity ||
-    'balanced'
-  ).toLowerCase().trim();
-  if (!PLANNING_CREATIVITY_LEVELS.includes(planningCreativity)) {
-    planningCreativity = 'balanced';
-  }
+  const planningCreativity = 'balanced';
 
   const nextConfig = {
     ...defaults,

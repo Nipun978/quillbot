@@ -1,0 +1,53 @@
+appId: com.quillbot.studio
+productName: Quillbot Studio
+copyright: Copyright © 2026 Quillbot Studio
+directories:
+  output: dist
+  buildResources: electron/assets
+files:
+  - electron/**/*
+  - src/**/*
+  - bin/**/*
+  - web/dist/**/*
+  - package.json
+  - "!web/src/**"
+  - "!test/**"
+  - "!docs/**"
+  - "!conversations/**"
+  - "!logs/**"
+  - "!.quillbot/**"
+  - "!.sf/**"
+  - "!.agents/**"
+asarUnpack:
+  - node_modules/@lancedb/**
+  - node_modules/@huggingface/**
+  - node_modules/onnxruntime-node/**
+  - node_modules/onnxruntime-common/**
+  - node_modules/@img/**
+  - "**/*.node"
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  icon: electron/assets/icon.png
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Quillbot Studio
+portable:
+  artifactName: Quillbot-Studio-Portable-${version}.exe
+mac:
+  target:
+    - dmg
+  category: public.app-category.productivity
+linux:
+  target:
+    - AppImage
+  category: Office

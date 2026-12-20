@@ -260,13 +260,16 @@ export async function promptReviewWorkflow({
     effectiveCooldown = (typeof process !== 'undefined' && process.stdin?.isTTY) ? 45 : 0;
   }
 
-  if (quotaManager && model) {
-    const snapshot = quotaManager.getModelSnapshot(model);
-    if (snapshot) {
-      const tpmRem = snapshot.remainingTpm?.toLocaleString?.() ?? snapshot.remainingTpm;
-      const rpdRem = snapshot.remainingRpd === Infinity ? 'Uncapped' : (snapshot.remainingRpd?.toLocaleString?.() ?? snapshot.remainingRpd);
-      console.log(chalk.dim(`  [Live Quota: ${model} | Remaining: ${tpmRem} TPM • ${rpdRem} RPD]`));
-    }
+  if (quotaManager) {
+    try {
+      const dash = typeof quotaManager.getDashboardData === 'function'
+        ? await quotaManager.getDashboardData()
+        : null;
+      if (dash) {
+        const pct = Number.isFinite(dash.dailyRemainingPct) ? dash.dailyRemainingPct : 100;
+        console.log(chalk.dim(`  [Daily Usage Left: ${dash.isUncapped ? '100% (Pay-As-You-Go)' : `${pct}%`}]`));
+      }
+    } catch {}
   }
 
   const choices = [
@@ -280,14 +283,6 @@ export async function promptReviewWorkflow({
       key: 'f',
       name: '[F]ix    - Auto-regenerate beat fixing Continuity Critic issues',
       value: 'fix_critic'
-    });
-  }
-
-  if (allowCreativityChange) {
-    choices.push({
-      key: 'c',
-      name: '[C]reativity - Change planning creativity level & regenerate',
-      value: 'change_creativity'
     });
   }
 
@@ -312,10 +307,6 @@ export async function promptReviewWorkflow({
 
   if (action === 'accept') {
     return { action: 'accept', content: draftContent };
-  }
-
-  if (action === 'change_creativity') {
-    return { action: 'change_creativity', content: draftContent };
   }
 
   if (action === 'back') {
