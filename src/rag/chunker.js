@@ -261,17 +261,22 @@ export function chunkDocument({
                   });
                   sentenceChunk = trimmedSentence;
                 } else {
-                  // A single sentence exceeds chunkSizeTokens, split by words cleanly
+                  // A single sentence exceeds chunkSizeTokens, split by words cleanly in O(n)
                   const words = trimmedSentence.split(/\s+/);
                   let wordChunk = [];
+                  let wordChunkChars = 0;
+                  const targetChars = chunkSizeTokens * 4;
                   for (const word of words) {
+                    const addLen = word.length + (wordChunk.length > 0 ? 1 : 0);
                     wordChunk.push(word);
-                    if (estimateTokenCount(wordChunk.join(' ')) >= chunkSizeTokens) {
+                    wordChunkChars += addLen;
+                    if (wordChunkChars >= targetChars) {
                       rawChunks.push({
                         title: section.title,
                         text: wordChunk.join(' ')
                       });
                       wordChunk = [];
+                      wordChunkChars = 0;
                     }
                   }
                   if (wordChunk.length > 0) {

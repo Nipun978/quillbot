@@ -593,6 +593,21 @@ export async function startDesktopServer({
       ...(patch.ollama ? { ollama: { ...cfg.ollama, ...patch.ollama } } : {}),
       ...(patch.setupCompleted !== undefined ? { setupCompleted: Boolean(patch.setupCompleted) } : {})
     });
+    if (activeProject?.groqClient) {
+      const merged = {
+        ...activeProject.config,
+        ...(next.groqApiKey && !activeProject.config?.groqApiKey ? { groqApiKey: next.groqApiKey } : {}),
+        ...(patch.apiTier ? { apiTier: next.apiTier } : {}),
+        ...(patch.cooldownSeconds !== undefined ? { cooldownSeconds: next.cooldownSeconds } : {}),
+        ...(patch.models ? { models: next.models } : {}),
+        ...(patch.ollama ? { ollama: next.ollama } : {})
+      };
+      activeProject.config = merged;
+      activeProject.groqClient.updateConfig?.(merged);
+      activeProject.embedder?.updateConfig?.(merged);
+      activeProject.vectorStore?.updateConfig?.(merged);
+      activeProject.reranker?.updateConfig?.(merged);
+    }
     res.json({ ok: true, hasGroqApiKey: Boolean(next.groqApiKey), apiTier: next.apiTier });
   }));
 
@@ -845,7 +860,8 @@ export async function startDesktopServer({
 
   app.use((err, _req, res, _next) => {
     const msg = err?.message || 'Internal server error';
-    res.status(err?.code === 'ENOENT' ? 404 : 400).json({ error: msg });
+    const status = err?.status || err?.statusCode || (err?.code === 'ENOENT' ? 404 : (err?.code === 'EACCES' || err?.code === 'EPERM' ? 403 : 400));
+    res.status(status).json({ error: msg });
   });
 
   wss.on('connection', (ws, req) => {

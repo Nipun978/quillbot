@@ -112,11 +112,14 @@ export async function pullOllamaModel(baseUrl = 'http://127.0.0.1:11434', model 
   const spinner = onStatus ? null : createSpinner(msg).start();
   onStatus?.({ phase: 'pulling', message: msg, ok: true });
 
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 600000);
   try {
     const res = await fetch(`${cleanBase}/api/pull`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: model, stream: false })
+      body: JSON.stringify({ name: model, stream: false }),
+      signal: controller.signal
     });
 
     if (res.ok) {
@@ -136,6 +139,8 @@ export async function pullOllamaModel(baseUrl = 'http://127.0.0.1:11434', model 
     spinner?.warn(warnMsg);
     onStatus?.({ phase: 'pull_error', message: warnMsg, ok: false });
     return false;
+  } finally {
+    clearTimeout(timeout);
   }
 }
 

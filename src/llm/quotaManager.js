@@ -105,27 +105,33 @@ export async function probeApiKey({ apiKey, model = 'openai/gpt-oss-20b', baseUr
     const limitRequests = limitRequestsRaw ? parseInt(limitRequestsRaw, 10) : undefined;
     const remainingRequests = remainingRequestsRaw ? parseInt(remainingRequestsRaw, 10) : undefined;
 
+    const validLimitTokens = Number.isFinite(limitTokens) ? limitTokens : undefined;
+    const validRemainingTokens = Number.isFinite(remainingTokens) ? remainingTokens : undefined;
+    const validLimitRequests = Number.isFinite(limitRequests) ? limitRequests : undefined;
+    const validRemainingRequests = Number.isFinite(remainingRequests) ? remainingRequests : undefined;
+
+    const isKnownModel = Object.prototype.hasOwnProperty.call(GROQ_OFFICIAL_QUOTAS, model);
     const official = GROQ_OFFICIAL_QUOTAS[model] || DEFAULT_QUOTA;
 
     let tier = 'free';
-    if (limitTokens !== undefined && limitTokens >= official.developer.tpm) {
+    if (validLimitTokens !== undefined && validLimitTokens >= official.developer.tpm) {
       tier = 'developer';
-    } else if (limitTokens !== undefined && limitTokens > official.free.tpm) {
+    } else if (isKnownModel && validLimitTokens !== undefined && validLimitTokens > official.free.tpm) {
       tier = 'developer';
     }
 
     const tierQuota = tier === 'developer' ? official.developer : official.free;
 
     const limits = {
-      tpm: limitTokens ?? tierQuota.tpm,
-      rpd: limitRequests ?? tierQuota.rpd,
+      tpm: validLimitTokens ?? tierQuota.tpm,
+      rpd: validLimitRequests ?? tierQuota.rpd,
       rpm: tierQuota.rpm,
       tpd: tierQuota.tpd
     };
 
     const remaining = {
-      tpm: remainingTokens ?? limits.tpm,
-      rpd: remainingRequests ?? limits.rpd
+      tpm: validRemainingTokens ?? limits.tpm,
+      rpd: validRemainingRequests ?? limits.rpd
     };
 
     return {
@@ -334,12 +340,21 @@ export class QuotaManager {
       const remRequests = getHeaderValue(headers, 'x-ratelimit-remaining-requests');
       const resetRequests = getHeaderValue(headers, 'x-ratelimit-reset-requests');
 
-      if (limitTokens !== undefined) stats.limitTpm = parseInt(limitTokens, 10);
-      if (remTokens !== undefined) stats.remainingTpm = Math.max(0, parseInt(remTokens, 10));
+      const parseFinite = (raw) => {
+        if (raw === undefined || raw === null || raw === '') return undefined;
+        const n = parseInt(raw, 10);
+        return Number.isFinite(n) ? n : undefined;
+      };
+      const parsedLimitTpm = parseFinite(limitTokens);
+      const parsedRemTpm = parseFinite(remTokens);
+      const parsedLimitRpd = parseFinite(limitRequests);
+      const parsedRemRpd = parseFinite(remRequests);
+      if (parsedLimitTpm !== undefined) stats.limitTpm = parsedLimitTpm;
+      if (parsedRemTpm !== undefined) stats.remainingTpm = Math.max(0, parsedRemTpm);
       if (resetTokens !== undefined) stats.resetTokens = resetTokens;
-      if (limitRequests !== undefined) stats.limitRpd = parseInt(limitRequests, 10);
-      if (remRequests !== undefined) {
-        stats.remainingRpd = Math.max(0, parseInt(remRequests, 10));
+      if (parsedLimitRpd !== undefined) stats.limitRpd = parsedLimitRpd;
+      if (parsedRemRpd !== undefined) {
+        stats.remainingRpd = Math.max(0, parsedRemRpd);
         stats.hasHeaderRpd = true;
       }
       if (resetRequests !== undefined) stats.resetRequests = resetRequests;

@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
   AlertCircle,
-  BookOpen,
   CheckCircle2,
   Cpu,
   Database,
@@ -15,6 +14,7 @@ import {
   Server,
   Sparkles
 } from 'lucide-react';
+import quillbotIcon from '../../assets/quillbot-icon.png';
 import type {
   DependencyCheckStatus,
   DesktopSetupProgress,
@@ -198,12 +198,11 @@ export function DependencySetupView({
           style={{ borderColor: 'var(--border)' }}
         >
           <div className="flex items-center gap-3">
-            <div
-              className="w-10 h-10 rounded-xl flex items-center justify-center shadow-sm"
-              style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
-            >
-              <BookOpen className="w-5 h-5" />
-            </div>
+            <img
+              src={quillbotIcon}
+              alt="Quillbot Studio"
+              className="w-10 h-10 rounded-xl shadow-sm object-cover shrink-0"
+            />
             <div>
               <h1 className="text-lg font-semibold tracking-tight">Quillbot Studio — System Setup</h1>
               <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>

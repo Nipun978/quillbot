@@ -116,65 +116,72 @@ test('2. Author original notes store ONLY pasted instructions (not outline), enf
     const capturedPrompts = [];
     let tasteCalledInPlan = false;
 
-    const sendLine = (text) => {
-      for (const ch of text) {
-        process.stdin.emit('keypress', ch, { sequence: ch, name: ch });
-      }
-      process.stdin.emit('keypress', '\r', { sequence: '\r', name: 'return' });
+    const textResponses = [
+      'OUTLINE_ONLY_CH_EVENT: Debu walks to the river pier.', // chEvents (outline)
+      'INSTR_ONLY_CH: Keep tone spare and tense.', // chNotes (instructions)
+      'OUTLINE_ONLY_BEAT_EVENT: Debu ties the rope and looks upstream.', // beat 1 events (outline)
+      'INSTR_ONLY_BEAT: Preserve line "Not tonight." verbatim.' // beat 1 notes (instructions)
+    ];
+    let textIdx = 0;
+
+    const mockUi = {
+      isCli: false,
+      isInteractive: true,
+      signal: null,
+      notify() {},
+      emitMeta() {},
+      printPreview() {},
+      spinner() {
+        return { start() { return this; }, succeed() { return this; }, warn() { return this; }, fail() { return this; }, stop() { return this; }, text: '' };
+      },
+      async promptText() {
+        return textResponses[textIdx++] ?? '';
+      },
+      async editDocument({ content }) {
+        return { submitted: true, content: textResponses[textIdx++] ?? content ?? '' };
+      },
+      async reviewDraft({ draftContent }) {
+        return { action: 'accept', content: draftContent };
+      },
+      async select({ choices = [] }) {
+        const finishChoice = choices.find((c) => c.value === 'finish');
+        return finishChoice ? finishChoice.value : choices[0]?.value;
+      },
+      async confirm() { return false; },
+      createCooldownHandler() { return async () => {}; },
+      createStreamSink() { return { push() {}, end() {} }; }
     };
 
-    const steps = [
-      () => sendLine('OUTLINE_ONLY_CH_EVENT: Debu walks to the river pier.'), // chEvents (outline)
-      () => sendLine('INSTR_ONLY_CH: Keep tone spare and tense.'), // chNotes (instructions)
-      () => process.stdin.emit('keypress', 'a', { sequence: 'a', name: 'a' }), // accept header
-      () => sendLine('OUTLINE_ONLY_BEAT_EVENT: Debu ties the rope and looks upstream.'), // beat 1 events (outline)
-      () => sendLine('INSTR_ONLY_BEAT: Preserve line "Not tonight." verbatim.'), // beat 1 notes (instructions)
-      () => process.stdin.emit('keypress', 'a', { sequence: 'a', name: 'a' }), // accept beat 1
-      () => {
-        process.stdin.emit('keypress', '3', { sequence: '3', name: '3' });
-        setTimeout(() => process.stdin.emit('keypress', '\r', { sequence: '\r', name: 'return' }), 20);
-      } // finish chapter plan
-    ];
-    let stepIdx = 0;
-    const timer = setInterval(() => {
-      if (stepIdx < steps.length) {
-        steps[stepIdx++]();
-      }
-    }, 110);
-
-    try {
-      await runPlanChapterWorkflow({
-        chapterArg: 1,
-        cwd: tmpDir,
-        groqClient: {
-          chatCompletion: async ({ workflow, temperature, messages }) => {
-            if (workflow === 'LEARN_AUTHOR_TASTE') {
-              tasteCalledInPlan = true;
-            }
-            if (workflow === 'PLAN_CHAPTER_HEADER') {
-              return '# Chapter 1: Low Tide\n\n## Chapter Summary\nDebu ties the boat.\n\n## Chapter Instructions\nSpare.';
-            }
-            if (workflow === 'PLAN_CHAPTER_BEAT') {
-              capturedPrompts.push({ temperature, system: messages[0].content, user: messages[1].content });
-              return `### Beat 1: Pier\n- **Characters:** Debu\n- **Setting:** Wet Pier\n- **Beat Outline:**\n1. Debu steps onto the plank.\n2. Debu to Padma (flatly): "Not tonight."\n- **Author's Notes:** Guarded.\n- **Beat Instructions:** Tight.`;
-            }
-            return '- **Facts & Milestones:** Debu steps onto plank.\n- **Key Dialogue & Interactions:** Debu to Padma: "Not tonight."\n- **Sensory & Atmospheric Anchors:** Wet wood.';
+    await runPlanChapterWorkflow({
+      chapterArg: 1,
+      cwd: tmpDir,
+      ui: mockUi,
+      groqClient: {
+        chatCompletion: async ({ workflow, temperature, messages }) => {
+          if (workflow === 'LEARN_AUTHOR_TASTE') {
+            tasteCalledInPlan = true;
           }
-        },
-        vectorStore: { hybridSearch: async () => [], deleteBySourcePath: async () => {}, addChunks: async () => {}, rebuildFtsIndex: async () => {} },
-        embedder: { embedQuery: async () => [0.1], embedTexts: async () => [[0.1]] },
-        reranker: { rerank: async () => [] },
-        config: {
-          editor: 'none',
-          cooldownSeconds: 0,
-          writingStyle: 'Clipped, unvarnished sentences.',
-          enhancedWritingStyle: 'Polished prose.',
-          models: { large: 'openai/gpt-oss-120b', small: 'openai/gpt-oss-20b' }
+          if (workflow === 'PLAN_CHAPTER_HEADER') {
+            return '# Chapter 1: Low Tide\n\n## Chapter Summary\nDebu ties the boat.\n\n## Chapter Instructions\nSpare.';
+          }
+          if (workflow === 'PLAN_CHAPTER_BEAT') {
+            capturedPrompts.push({ temperature, system: messages[0].content, user: messages[1].content });
+            return `### Beat 1: Pier\n- **Characters:** Debu\n- **Setting:** Wet Pier\n- **Beat Outline:**\n1. Debu steps onto the plank.\n2. Debu to Padma (flatly): "Not tonight."\n- **Author's Notes:** Guarded.\n- **Beat Instructions:** Tight.`;
+          }
+          return '- **Facts & Milestones:** Debu steps onto plank.\n- **Key Dialogue & Interactions:** Debu to Padma: "Not tonight."\n- **Sensory & Atmospheric Anchors:** Wet wood.';
         }
-      });
-    } finally {
-      clearInterval(timer);
-    }
+      },
+      vectorStore: { hybridSearch: async () => [], deleteBySourcePath: async () => {}, addChunks: async () => {}, rebuildFtsIndex: async () => {} },
+      embedder: { embedQuery: async () => [0.1], embedTexts: async () => [[0.1]] },
+      reranker: { rerank: async () => [] },
+      config: {
+        editor: 'none',
+        cooldownSeconds: 0,
+        writingStyle: 'Clipped, unvarnished sentences.',
+        enhancedWritingStyle: 'Polished prose.',
+        models: { large: 'openai/gpt-oss-120b', small: 'openai/gpt-oss-20b' }
+      }
+    });
 
     assert.equal(tasteCalledInPlan, false, 'Planning must not trigger taste learning');
     assert.equal(capturedPrompts.length, 1);
@@ -305,66 +312,71 @@ test('3. Taste learning: noise gate, .quillbot/author-taste.md update, RAG metad
 
     let capturedWriteUserPrompt = '';
     let attempt = 0;
-    const origIsTTY = process.stdin.isTTY;
-    process.stdin.isTTY = true;
-
-    const actions = ['r', 'a'];
-    let actIdx = 0;
-    let feedbackSent = false;
-    const writeTimer = setInterval(() => {
-      if (actIdx === 1 && !feedbackSent) {
-        feedbackSent = true;
-        for (const ch of 'Cut all emotional adjectives.') {
-          process.stdin.emit('keypress', ch, { sequence: ch, name: ch });
+    let writeReviewStep = 0;
+    const mockWriteUi = {
+      isCli: false,
+      isInteractive: true,
+      signal: null,
+      notify() {},
+      emitMeta() {},
+      printPreview() {},
+      spinner() {
+        return { start() { return this; }, succeed() { return this; }, warn() { return this; }, fail() { return this; }, stop() { return this; }, text: '' };
+      },
+      async promptText() { return ''; },
+      async editDocument({ content }) { return { submitted: true, content: content || '' }; },
+      async reviewDraft({ draftContent }) {
+        writeReviewStep++;
+        if (writeReviewStep === 1) {
+          return {
+            action: 'retry',
+            content: draftContent,
+            feedback: 'Cut all emotional adjectives.'
+          };
         }
-        process.stdin.emit('keypress', '\r', { sequence: '\r', name: 'return' });
-        return;
-      }
-      if (actIdx < actions.length) {
-        const k = actions[actIdx++];
-        process.stdin.emit('keypress', k, { sequence: k, name: k });
-      }
-    }, 90);
+        return { action: 'accept', content: draftContent };
+      },
+      async select({ choices = [] }) { return choices[0]?.value; },
+      async confirm() { return false; },
+      createCooldownHandler() { return async () => {}; },
+      createStreamSink() { return { push() {}, end() {} }; }
+    };
 
-    try {
-      await runWriteChapterWorkflow({
-        chapterArg: '1 1',
-        cwd: tmpDir,
-        groqClient: {
-          streamChatCompletion: async ({ messages }) => {
-            attempt++;
-            capturedWriteUserPrompt = messages[1].content;
-            return attempt === 1
-              ? 'Debu felt deeply sorrowful as he tied the boat.'
-              : 'Debu knotted the wet hemp twice and stepped back.';
-          },
-          chatCompletion: async ({ workflow }) => {
-            if (workflow === 'LEARN_AUTHOR_TASTE') {
-              llmCalls++;
-              return JSON.stringify({
-                shouldRecord: true,
-                intent: 'Eliminate explicit emotional labeling in prose.',
-                tasteLesson: 'Never state emotions with adjectives; show physical actions.',
-                updatedProfileMarkdown: '### Avoidances & Anti-Patterns\n- Cut emotional adjectives.'
-              });
-            }
-            return '- **Facts & Milestones:** Debu tied the boat.\n- **Key Dialogue & Interactions:** Silent.\n- **Sensory & Atmospheric Anchors:** Wet hemp.';
-          }
+    await runWriteChapterWorkflow({
+      chapterArg: '1 1',
+      cwd: tmpDir,
+      ui: mockWriteUi,
+      groqClient: {
+        streamChatCompletion: async ({ messages }) => {
+          attempt++;
+          capturedWriteUserPrompt = messages[1].content;
+          return attempt === 1
+            ? 'Debu felt deeply sorrowful as he tied the boat.'
+            : 'Debu knotted the wet hemp twice and stepped back.';
         },
-        vectorStore: { hybridSearch: async () => [], deleteBySourcePath: async () => {}, addChunks: async () => {}, rebuildFtsIndex: async () => {} },
-        embedder: { embedQuery: async () => [0.1], embedTexts: async () => [[0.1]] },
-        reranker: { rerank: async () => [] },
-        config: {
-          editor: 'none',
-          cooldownSeconds: 0,
-          generation: { enableContinuityCritic: false, enableTasteLearning: true },
-          models: { large: 'openai/gpt-oss-120b', small: 'openai/gpt-oss-20b' }
+        chatCompletion: async ({ workflow }) => {
+          if (workflow === 'LEARN_AUTHOR_TASTE') {
+            llmCalls++;
+            return JSON.stringify({
+              shouldRecord: true,
+              intent: 'Eliminate explicit emotional labeling in prose.',
+              tasteLesson: 'Never state emotions with adjectives; show physical actions.',
+              updatedProfileMarkdown: '### Avoidances & Anti-Patterns\n- Cut emotional adjectives.'
+            });
+          }
+          return '- **Facts & Milestones:** Debu tied the boat.\n- **Key Dialogue & Interactions:** Silent.\n- **Sensory & Atmospheric Anchors:** Wet hemp.';
         }
-      });
-    } finally {
-      clearInterval(writeTimer);
-      process.stdin.isTTY = origIsTTY;
-    }
+      },
+      vectorStore: { hybridSearch: async () => [], deleteBySourcePath: async () => {}, addChunks: async () => {}, rebuildFtsIndex: async () => {} },
+      embedder: { embedQuery: async () => [0.1], embedTexts: async () => [[0.1]] },
+      reranker: { rerank: async () => [] },
+      config: {
+        editor: 'none',
+        cooldownSeconds: 0,
+        generation: { enableContinuityCritic: false, enableTasteLearning: true },
+        models: { large: 'openai/gpt-oss-120b', small: 'openai/gpt-oss-20b' }
+      }
+    });
 
     assert.match(capturedWriteUserPrompt, /<learned_author_taste>/);
     assert.ok(llmCalls >= 2, 'Retry feedback in writeChapter should trigger LEARN_AUTHOR_TASTE');
@@ -755,68 +767,77 @@ test('7. Planning review retry feedback triggers LEARN_AUTHOR_TASTE in planning 
     let planningTasteLearned = false;
     let attempt = 0;
 
-    const actions = ['r', 'a'];
-    let actIdx = 0;
-    let feedbackSent = false;
-    const planTimer = setInterval(() => {
-      if (actIdx === 1 && !feedbackSent) {
-        feedbackSent = true;
-        for (const ch of 'Make each beat step explicitly state posture and physical position.') {
-          process.stdin.emit('keypress', ch, { sequence: ch, name: ch });
+    let reviewStep = 0;
+    const mockPlanUi = {
+      isCli: false,
+      isInteractive: true,
+      signal: null,
+      notify() {},
+      emitMeta() {},
+      printPreview() {},
+      spinner() {
+        return { start() { return this; }, succeed() { return this; }, warn() { return this; }, fail() { return this; }, stop() { return this; }, text: '' };
+      },
+      async promptText() { return ''; },
+      async editDocument({ content }) { return { submitted: true, content: content || '' }; },
+      async reviewDraft({ draftContent }) {
+        reviewStep++;
+        if (reviewStep === 1) {
+          return {
+            action: 'retry',
+            content: draftContent,
+            feedback: 'Make each beat step explicitly state posture and physical position.'
+          };
         }
-        process.stdin.emit('keypress', '\r', { sequence: '\r', name: 'return' });
-        return;
-      }
-      if (actIdx < actions.length) {
-        const k = actions[actIdx++];
-        process.stdin.emit('keypress', k, { sequence: k, name: k });
-      }
-    }, 90);
+        return { action: 'accept', content: draftContent };
+      },
+      async select({ choices = [] }) { return choices[0]?.value; },
+      async confirm() { return false; },
+      createCooldownHandler() { return async () => {}; },
+      createStreamSink() { return { push() {}, end() {} }; }
+    };
 
-    try {
-      await runEditSingleBeatPlanWorkflow({
-        chapterNum: 1,
-        targetBeatNum: 1,
-        planFile,
-        chapterDir: ch1Dir,
-        existingPlan: existingPlanContent,
-        existingBeats,
-        userGuidance: 'Debu ties the boat carefully.',
-        cwd: tmpDir,
-        groqClient: {
-          chatCompletion: async ({ workflow, messages }) => {
-            if (workflow === 'LEARN_AUTHOR_TASTE') {
-              assert.match(messages[1].content, /Taste Scope: planning/);
-              planningTasteLearned = true;
-              return JSON.stringify({
-                shouldRecord: true,
-                intent: 'Include explicit physical posture in each beat step.',
-                tasteLesson: 'Anchor every beat outline step with character posture and spatial stance.',
-                exactChanges: [],
-                updatedProfileMarkdown: '#### Scene Structure & Beat Granularity\n- PLANNING_ONLY_SENTINEL: Numbered beats with explicit physical blocking and posture.'
-              });
-            }
-            if (workflow === 'PLAN_BEAT') {
-              attempt++;
-              capturedPlanUserPrompt = messages[1].content;
-              return `### Beat 1: Mooring\n- **Characters:** Debu\n- **Setting:** Pier\n- **Beat Outline:**\n1. Debu kneels and knots the hemp rope.\n- **Author's Notes:** Grounded.\n- **Beat Instructions:** Tight.`;
-            }
-            return '- **Facts & Milestones:** Debu kneels and ties boat.\n- **Key Dialogue & Interactions:** Silent.\n- **Sensory & Atmospheric Anchors:** Wet pier.';
+    await runEditSingleBeatPlanWorkflow({
+      chapterNum: 1,
+      targetBeatNum: 1,
+      planFile,
+      chapterDir: ch1Dir,
+      existingPlan: existingPlanContent,
+      existingBeats,
+      userGuidance: 'Debu ties the boat carefully.',
+      cwd: tmpDir,
+      ui: mockPlanUi,
+      groqClient: {
+        chatCompletion: async ({ workflow, messages }) => {
+          if (workflow === 'LEARN_AUTHOR_TASTE') {
+            assert.match(messages[1].content, /Taste Scope: planning/);
+            planningTasteLearned = true;
+            return JSON.stringify({
+              shouldRecord: true,
+              intent: 'Include explicit physical posture in each beat step.',
+              tasteLesson: 'Anchor every beat outline step with character posture and spatial stance.',
+              exactChanges: [],
+              updatedProfileMarkdown: '#### Scene Structure & Beat Granularity\n- PLANNING_ONLY_SENTINEL: Numbered beats with explicit physical blocking and posture.'
+            });
           }
-        },
-        vectorStore: { hybridSearch: async () => [], deleteBySourcePath: async () => {}, addChunks: async () => {}, rebuildFtsIndex: async () => {} },
-        embedder: { embedQuery: async () => [0.1], embedTexts: async () => [[0.1]] },
-        reranker: { rerank: async () => [] },
-        config: {
-          editor: 'none',
-          cooldownSeconds: 0,
-          generation: { enableTasteLearning: true },
-          models: { large: 'openai/gpt-oss-120b', small: 'openai/gpt-oss-20b' }
+          if (workflow === 'PLAN_BEAT') {
+            attempt++;
+            capturedPlanUserPrompt = messages[1].content;
+            return `### Beat 1: Mooring\n- **Characters:** Debu\n- **Setting:** Pier\n- **Beat Outline:**\n1. Debu kneels and knots the hemp rope.\n- **Author's Notes:** Grounded.\n- **Beat Instructions:** Tight.`;
+          }
+          return '- **Facts & Milestones:** Debu kneels and ties boat.\n- **Key Dialogue & Interactions:** Silent.\n- **Sensory & Atmospheric Anchors:** Wet pier.';
         }
-      });
-    } finally {
-      clearInterval(planTimer);
-    }
+      },
+      vectorStore: { hybridSearch: async () => [], deleteBySourcePath: async () => {}, addChunks: async () => {}, rebuildFtsIndex: async () => {} },
+      embedder: { embedQuery: async () => [0.1], embedTexts: async () => [[0.1]] },
+      reranker: { rerank: async () => [] },
+      config: {
+        editor: 'none',
+        cooldownSeconds: 0,
+        generation: { enableTasteLearning: true },
+        models: { large: 'openai/gpt-oss-120b', small: 'openai/gpt-oss-20b' }
+      }
+    });
 
     assert.equal(attempt >= 2, true);
     assert.equal(planningTasteLearned, true, 'Retry feedback in /plan-beat should trigger planning taste learning');

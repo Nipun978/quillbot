@@ -957,8 +957,8 @@ export function ChatSidebar({
                 className="flex items-center gap-0.5 px-1.5 py-0.5 rounded hover:bg-[var(--bg-hover)]"
                 title="Attach a chapter or plan file (@)"
               >
-                <AtSign className="w-3 h-3" />
-                Attach Chapter/Plan
+                <AtSign className="w-3 h-3 shrink-0" />
+                <span className="whitespace-nowrap">Attach</span>
               </button>
             </div>
             <button

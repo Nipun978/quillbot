@@ -232,7 +232,7 @@ Compile publication-ready manuscripts into `exports/` with all `<!-- BEAT N -->`
 | **2. Disciplined Outliners Who Hate Plot Drift** | Locks planning to `0.1` (`balanced`) and prose to `0.3` with a Permanent Zero-Invention Directive. You approve every beat blueprint (`plan.md`) before a single word of prose is drafted. |
 | **3. Voice-Driven Authors Polishing Prose** | Write and revise directly in Obsidian-style **Inline** Live Preview or `DiffMergeView`. Quillbot learns your exact vocabulary, rhythm, and dialogue habits into `.quillbot/author-taste.md` (`Dialogue`, `Imagery`, `Prose`, `Pacing`, `Action`). |
 | **4. Worldbuilders & Historical / Sci-Fi Writers (Paid Tier)** | Drop technical manuals, historical timelines, or deep lore dossiers into `story-bible/references/`. Hybrid RAG (Vector + BM25 + ONNX Reranker) cites exact files directly in chat with one-click file opening. |
-| **5. Mid-Draft Continuity Auditing & Brainstorming** | Highlight lines in the Web IDE editor (`Sel L12-L24`), `@mention` a Story Bible file, or ask `/bible` or `/chat` questions like *"Does Beat 2 contradict Warden Pell's motive?"* — answered strictly from indexed canon. |
+| **5. Mid-Draft Continuity Auditing & Brainstorming** | Highlight lines in the Web IDE editor (`Sel L12-L24`), `@mention` a chapter or plan file (`project/chapter-XX/chapter.md` or `plan.md`), or ask `/bible` questions like *"Does Beat 2 contradict Warden Pell's motive?"* — answered strictly from indexed canon. |
 | **6. Privacy-First & Free-Tier Authors** | Embeddings, LanceDB indices, cross-encoder reranking, and backups all stay 100% on your disk. Works smoothly on a free Groq key with automatic cooldown timers and a live `Daily Usage Left` meter. |
 
 ---
@@ -241,7 +241,7 @@ Compile publication-ready manuscripts into `exports/` with all `<!-- BEAT N -->`
 
 - **4 Editor View Modes + Diff:** `Source` (syntax-highlighted Markdown), `Inline` (Obsidian-style live preview + formatting toolbar + Focus Mode), `Preview` (clean rendered prose), `Split` (side-by-side Markdown + Preview), and `Diff` (side-by-side merge view for review edits & external disk conflicts).
 - **Beat Jump Pills (`BeatBar`):** One-click navigation to any beat inside `plan.md` or `chapter.md` with per-beat word counts.
-- **Context-Aware Chat Composer:** Toggle `Active: <file>`, auto-attach editor text selections (`Sel L10-L22`), `@mention` any workspace file, or type `/` for instant command autocomplete.
+- **Context-Aware Chat Composer:** Toggle `Active: <file>`, auto-attach editor text selections (`Sel L10-L22`), `@mention` chapter/plan files (`project/chapter-XX/(chapter|plan).(md|txt)`), or type `/` for instant command autocomplete.
 - **Session Management:** Create `/new` sessions (auto-archived to RAG-indexed Markdown), `/archive`, or `/load` past brainstorming sessions from the header dropdown.
 - **Safety Backups:** Every file save or deletion creates a timestamped snapshot in `.quillbot/backups/`.
 
@@ -330,7 +330,7 @@ npm run ui:dev  # Concurrent backend + Vite HMR dev server (port 5173)
 npm run ui:install# Install Web IDE frontend dependencies (`web/node_modules`)
 npm run ui:build# Type-check & build `web/dist/`
 npm run setup   # One-step install (backend + Web IDE) and frontend build
-npm test        # Run all 27 Node test files (189 tests)
+npm test        # Run all 31 Node test files (212 tests, 30s per-test timeout)
 ```
 
 ### Common Troubleshooting

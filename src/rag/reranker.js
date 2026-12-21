@@ -78,7 +78,10 @@ export class CrossEncoderReranker {
       const scoreAndPush = (item, rawLogit) => {
         const normScore = sigmoid(rawLogit);
         const tier = Number(item.authority_tier) || 3;
-        const tierBonus = tier === 2 ? 0.02 : (tier === 1 ? 0.01 : 0.0);
+        let tierBonus = tier === 2 ? 0.02 : (tier === 1 ? 0.01 : 0.0);
+        if (authorityBoosts && typeof authorityBoosts === 'object' && Number.isFinite(Number(authorityBoosts[tier]))) {
+          tierBonus = Number(authorityBoosts[tier]);
+        }
         const finalScore = normScore + tierBonus;
         scored.push({
           ...item,
@@ -121,6 +124,10 @@ export class CrossEncoderReranker {
       const filtered = minScore > 0 ? scored.filter((s) => s.normScore >= minScore) : scored;
       return filtered.slice(0, topK);
     } catch (err) {
+      if (!this._warnedFallback) {
+        this._warnedFallback = true;
+        console.warn(`[reranker] Falling back to RRF order: ${err?.message || err}`);
+      }
       // Fallback: if reranking fails, return topK candidates from RRF order
       return candidates.slice(0, topK);
     }

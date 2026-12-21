@@ -250,7 +250,10 @@ export async function loadConfig(cwd = process.cwd()) {
       config.groqApiKey = process.env.GROQ_API_KEY;
     }
     return config;
-  } catch {
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      console.warn(`[configManager] Failed to parse ${filePath} (${err?.message || err}); falling back to default config.`);
+    }
     return defaults;
   }
 }
@@ -259,7 +262,15 @@ export async function saveConfig(config, cwd = process.cwd()) {
   const dirPath = path.join(cwd, CONFIG_DIR);
   await fs.mkdir(dirPath, { recursive: true });
   const filePath = getConfigPath(cwd);
-  await fs.writeFile(filePath, JSON.stringify(config, null, 2), 'utf8');
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const serialized = JSON.stringify(config, null, 2);
+  try {
+    await fs.writeFile(tmpPath, serialized, 'utf8');
+    await fs.rename(tmpPath, filePath);
+  } catch {
+    try { await fs.unlink(tmpPath); } catch {}
+    await fs.writeFile(filePath, serialized, 'utf8');
+  }
   return config;
 }
 
@@ -561,7 +572,7 @@ export async function runOnboardingWizard(cwd = process.cwd()) {
     }
   }
 
-  // Planning Mode is permanently locked to Balanced (0.5)
+  // Planning Mode is permanently locked to Balanced (0.1)
   const defaultPlanningCreativity = 'balanced';
 
   const newConfig = {

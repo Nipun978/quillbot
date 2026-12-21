@@ -21,7 +21,7 @@
     "desktop:dev": "node ./scripts/devDesktop.js",
     "desktop:pack": "npm run ui:build && electron-builder --win --dir",
     "desktop:build": "npm run ui:build && electron-builder --win",
-    "test": "node --test --test-concurrency=1 test/"
+    "test": "node --test --test-concurrency=1 --test-timeout=30000 test/"
   },
   "dependencies": {
     "@huggingface/transformers": "^3.1.0",

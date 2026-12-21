@@ -25,10 +25,16 @@ export function PromptCard({ prompt, onRespond }: PromptCardProps) {
     setTextVal(prompt.defaultValue || '');
   }, [prompt.requestId, prompt.defaultValue]);
 
+  const containerRef = useRef<HTMLDivElement>(null);
+
   useEffect(() => {
     if (prompt.kind !== 'text' && prompt.kind !== 'clarification_step') return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        const active = document.activeElement;
+        if (active && containerRef.current && !containerRef.current.contains(active)) {
+          return;
+        }
         e.preventDefault();
         submitOnce({ value: textVal });
       }
@@ -42,6 +48,7 @@ export function PromptCard({ prompt, onRespond }: PromptCardProps) {
     const totalNum = prompt.total ?? 1;
     return (
       <div
+        ref={containerRef}
         className="rounded-lg border p-3 space-y-2.5 text-xs shadow-sm"
         style={{ background: 'var(--bg-elevated)', borderColor: 'var(--accent)' }}
       >
@@ -308,6 +315,7 @@ export function PromptCard({ prompt, onRespond }: PromptCardProps) {
 
   return (
     <div
+      ref={containerRef}
       className="rounded-lg border p-3 space-y-2.5 text-xs shadow-sm"
       style={{ background: 'var(--bg-elevated)', borderColor: 'var(--accent)' }}
     >

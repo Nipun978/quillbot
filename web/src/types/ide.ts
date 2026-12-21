@@ -1,12 +1,4 @@
-export type ThemeMode =
-  | 'vesper'
-  | 'github-dark'
-  | 'obsidian'
-  | 'nord'
-  | 'light'
-  | 'paper'
-  | 'github-light'
-  | 'notion-light';
+export type ThemeMode = 'quillbot-dark' | 'quillbot-light';
 
 export interface ThemeMeta {
   id: ThemeMode;
@@ -16,28 +8,54 @@ export interface ThemeMeta {
 }
 
 export const THEME_OPTIONS: ThemeMeta[] = [
-  { id: 'vesper', label: 'Vesper Dark', group: 'dark', swatches: ['#101010', '#ffc799', '#99ffe4'] },
-  { id: 'github-dark', label: 'GitHub Dark', group: 'dark', swatches: ['#0d1117', '#58a6ff', '#ffa657'] },
-  { id: 'obsidian', label: 'Obsidian Dark', group: 'dark', swatches: ['#1b1b1f', '#c084fc', '#60a5fa'] },
-  { id: 'nord', label: 'Nord Night', group: 'dark', swatches: ['#242933', '#88c0d0', '#ebcb8b'] },
-  { id: 'light', label: 'Daylight', group: 'light', swatches: ['#ffffff', '#6d28d9', '#0891b2'] },
-  { id: 'paper', label: 'Warm Paper', group: 'light', swatches: ['#faf6ee', '#7c2d12', '#0e7490'] },
-  { id: 'github-light', label: 'GitHub Light', group: 'light', swatches: ['#f6f8fa', '#0969da', '#8250df'] },
-  { id: 'notion-light', label: 'Notion Light', group: 'light', swatches: ['#fbfbfa', '#e16259', '#0b6e99'] }
+  { id: 'quillbot-dark', label: 'Quillbot Dark', group: 'dark', swatches: ['#101010', '#F5B461', '#99FFE4'] },
+  { id: 'quillbot-light', label: 'Quillbot Light', group: 'light', swatches: ['#FCFCFB', '#B86A14', '#115E59'] }
 ];
 
 export function isDarkTheme(theme: ThemeMode): boolean {
-  return theme === 'vesper' || theme === 'github-dark' || theme === 'obsidian' || theme === 'nord';
+  return theme === 'quillbot-dark';
 }
 
 export function normalizeThemeMode(raw: string | null): ThemeMode {
-  if (raw === 'dark') return 'vesper';
-  if (THEME_OPTIONS.some((t) => t.id === raw)) return raw as ThemeMode;
-  return 'vesper';
+  if (raw === 'quillbot-light' || raw === 'light' || raw === 'paper' || raw === 'github-light' || raw === 'notion-light') {
+    return 'quillbot-light';
+  }
+  return 'quillbot-dark';
 }
 
 export type RagStatus = 'indexed' | 'stale' | 'omitted-free-tier' | 'untracked';
-export type EditorViewMode = 'source' | 'inline' | 'preview' | 'split' | 'diff';
+export type EditorViewMode = 'source' | 'inline' | 'preview' | 'diff';
+
+export type InlineAssistMode = 'quick_write' | 'rewrite' | 'expand';
+
+export interface InlineAssistRequest {
+  mode: InlineAssistMode;
+  path: string;
+  content: string;
+  selectionStart: number;
+  selectionEnd: number;
+  selectedText?: string;
+  instruction: string;
+  currentDraft?: string;
+  round?: number;
+}
+
+export interface InlineAssistResponse {
+  mode: InlineAssistMode;
+  proposal: string;
+  citedFiles: string[];
+  beatNum: number;
+  round: number;
+}
+
+export interface SelectionAnchorCoords {
+  top: number;
+  bottom: number;
+  left: number;
+  from: number;
+  to: number;
+  text: string;
+}
 
 export interface WorkspaceFileNode {
   type: 'file' | 'dir';

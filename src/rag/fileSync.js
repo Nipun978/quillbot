@@ -349,7 +349,8 @@ export function startFileWatcher({
     path.join(cwd, 'story-bible'),
     path.join(cwd, 'project'),
     path.join(cwd, '.condensed'),
-    path.join(cwd, 'conversations', 'archive')
+    path.join(cwd, 'conversations', 'archive'),
+    path.join(cwd, '.quillbot', 'author-taste.md')
   ];
   let debounceTimeout = null;
 

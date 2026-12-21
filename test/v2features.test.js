@@ -277,7 +277,7 @@ test('Feature 2: promptReviewWorkflow provides [F]ix hotkey when critic issues e
     criticIssues
   });
 
-  assert.equal(reviewResult.action, 'retry');
+  assert.equal(reviewResult.action, 'fix_critic');
   assert.ok(reviewResult.feedback.includes('Elena has dark hair in the Story Bible'));
   assert.ok(reviewResult.feedback.includes('Change hair color to dark raven'));
   assert.ok(reviewResult.feedback.includes('Her blonde hair blew in the wind'));

@@ -37,7 +37,7 @@ export function OnboardingModal({
   const cfg = bootstrap.config;
   const [groqApiKey, setGroqApiKey] = useState('');
   const initialKeyRef = useRef('');
-  const [showKey, setShowKey] = useState(true);
+  const [showKey, setShowKey] = useState(false);
   const [projectTitle, setProjectTitle] = useState(cfg.projectTitle || 'Untitled Novel');
   const [writingStyle, setWritingStyle] = useState(
     cfg.writingStyle || 'Character-driven literary fiction with vivid sensory detail'
@@ -71,18 +71,8 @@ export function OnboardingModal({
   }, [onClose]);
 
   useEffect(() => {
-    let active = true;
-    onFetchApiKey()
-      .then((res) => {
-        if (!active) return;
-        const key = res?.groqApiKey || '';
-        initialKeyRef.current = key;
-        if (key) setGroqApiKey(key);
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
+    // Do not pre-fill plaintext API keys from the server; user enters a new key only to replace.
+    void onFetchApiKey;
   }, [onFetchApiKey]);
 
   const handleProbe = async () => {

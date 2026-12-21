@@ -22,13 +22,27 @@ export async function createBackup(filePath, cwd = process.cwd()) {
     const backupDir = getBackupDir(cwd);
     await fs.mkdir(backupDir, { recursive: true });
 
-    const baseName = path.basename(filePath);
+    const rel = path.relative(cwd, filePath).replace(/\\/g, '/');
+    const safeSlug = (!rel.startsWith('..') && !path.isAbsolute(rel) ? rel : path.basename(filePath))
+      .replace(/[\/:*?"<>|]+/g, '__')
+      .slice(-120);
     const timestamp = new Date().toISOString().replace(/[-:T.]/g, '').slice(0, 17);
-    const uniqueSuffix = Date.now().toString().slice(-4);
-    const backupFileName = `${baseName}.${timestamp}_${uniqueSuffix}.bak`;
+    const uniqueSuffix = String(Date.now()).slice(-4) + '_' + Math.floor(Math.random() * 1000).toString().padStart(3, '0');
+    const backupFileName = `${safeSlug}.${timestamp}_${uniqueSuffix}.bak`;
     const backupPath = path.join(backupDir, backupFileName);
 
     await fs.copyFile(filePath, backupPath);
+
+    // Prune older backups for the same file slug (keep latest 25 per slug)
+    try {
+      const entries = await fs.readdir(backupDir);
+      const matching = entries.filter((name) => name.startsWith(`${safeSlug}.`) && name.endsWith('.bak')).sort();
+      if (matching.length > 25) {
+        const toDelete = matching.slice(0, matching.length - 25);
+        await Promise.all(toDelete.map((name) => fs.unlink(path.join(backupDir, name)).catch(() => {})));
+      }
+    } catch {}
+
     return backupPath;
   } catch (err) {
     console.error(`[Backup Warning] Could not create backup for ${filePath}: ${err.message}`);

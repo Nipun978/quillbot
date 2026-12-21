@@ -268,7 +268,7 @@ export async function createLibraryProject({
     projectTitle: cleanTitle,
     writingStyle: String(writingStyle || '').trim() || baseConfig.writingStyle,
     enhancedWritingStyle: '',
-    groqApiKey: defaults.groqApiKey ?? baseConfig.groqApiKey,
+    groqApiKey: '',
     apiTier,
     cooldownSeconds: defaults.cooldownSeconds !== undefined
       ? defaults.cooldownSeconds
@@ -341,9 +341,15 @@ export async function importExistingProject({
   let slug = path.basename(resolvedSource);
 
   if (copyIntoLibrary && !isPathInside(resolvedLib, resolvedSource)) {
+    if (isPathInside(resolvedSource, resolvedLib)) {
+      throw new Error('Cannot copy a folder into a library located inside itself.');
+    }
     const unique = await resolveUniqueProjectDir(resolvedLib, slugifyProjectName(slug));
     targetDir = unique.projectDir;
     slug = unique.slug;
+    if (isPathInside(resolvedSource, targetDir)) {
+      throw new Error('Cannot copy a folder into itself.');
+    }
     await fs.cp(resolvedSource, targetDir, { recursive: true });
   }
 
@@ -354,7 +360,7 @@ export async function importExistingProject({
     const newConfig = {
       ...baseConfig,
       projectTitle: path.basename(targetDir),
-      groqApiKey: defaults.groqApiKey ?? baseConfig.groqApiKey,
+      groqApiKey: '',
       apiTier,
       cooldownSeconds: isPaid ? 0 : baseConfig.cooldownSeconds,
       ollama: { ...baseConfig.ollama, ...(defaults.ollama || {}) },

@@ -1,12 +1,12 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
-import { EditorState, Compartment } from '@codemirror/state';
-import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter } from '@codemirror/view';
+import { EditorState, Compartment, StateEffect, StateField } from '@codemirror/state';
+import { Decoration, type DecorationSet, EditorView, WidgetType, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap, redo, undo } from '@codemirror/commands';
 import { search, searchKeymap, highlightSelectionMatches, openSearchPanel } from '@codemirror/search';
 import { markdown } from '@codemirror/lang-markdown';
 import { syntaxHighlighting, HighlightStyle } from '@codemirror/language';
 import { tags } from '@lezer/highlight';
-import { isDarkTheme, type EditorContextSelection, type ThemeMode } from '../../types/ide';
+import { isDarkTheme, type EditorContextSelection, type SelectionAnchorCoords, type ThemeMode } from '../../types/ide';
 import { markdownTableField, obsidianLivePreviewExtension } from './obsidianLivePreview';
 
 export interface CodeMirrorEditorHandle {
@@ -20,7 +20,52 @@ export interface CodeMirrorEditorHandle {
   toggleLinePrefix: (prefix: string) => void;
   insertBlock: (snippet: string) => void;
   clearFormatting: () => void;
+  replaceRange: (from: number, to: number, insertText: string) => void;
+  triggerQuickWriteAtCursor: () => void;
 }
+
+class QuickWriteGhostWidget extends WidgetType {
+  toDOM() {
+    const span = document.createElement('span');
+    span.className = 'cm-quick-write-ghost';
+    span.textContent = 'Ctrl+I for AI';
+    span.setAttribute('aria-hidden', 'true');
+    return span;
+  }
+  eq() {
+    return true;
+  }
+  ignoreEvent() {
+    return true;
+  }
+}
+
+const setQuickWriteGhostEffect = StateEffect.define<number | null>();
+
+const quickWriteGhostField = StateField.define<DecorationSet>({
+  create() {
+    return Decoration.none;
+  },
+  update(deco, tr) {
+    for (const effect of tr.effects) {
+      if (effect.is(setQuickWriteGhostEffect)) {
+        if (effect.value === null) return Decoration.none;
+        const pos = Math.max(0, Math.min(tr.state.doc.length, effect.value));
+        return Decoration.set([
+          Decoration.widget({
+            widget: new QuickWriteGhostWidget(),
+            side: 1
+          }).range(pos)
+        ]);
+      }
+    }
+    if (tr.docChanged || tr.selection) {
+      return Decoration.none;
+    }
+    return deco;
+  },
+  provide: (f) => EditorView.decorations.from(f)
+});
 
 interface CodeMirrorEditorProps {
   value: string;
@@ -28,8 +73,11 @@ interface CodeMirrorEditorProps {
   theme?: ThemeMode;
   inlineMode?: boolean;
   readOnly?: boolean;
+  showQuickWriteHint?: boolean;
   onChange: (nextVal: string) => void;
   onSelectionChange?: (selection: EditorContextSelection | null) => void;
+  onSelectionCoords?: (coords: SelectionAnchorCoords | null) => void;
+  onQuickWrite?: (coords: SelectionAnchorCoords) => void;
   onSave?: () => void;
 }
 
@@ -69,7 +117,19 @@ function buildCursorTheme(isDark: boolean) {
 
 export const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, CodeMirrorEditorProps>(
   function CodeMirrorEditor(
-    { value, filePath, theme = 'vesper', inlineMode = false, readOnly = false, onChange, onSelectionChange, onSave },
+    {
+      value,
+      filePath,
+      theme = 'quillbot-dark',
+      inlineMode = false,
+      readOnly = false,
+      showQuickWriteHint = false,
+      onChange,
+      onSelectionChange,
+      onSelectionCoords,
+      onQuickWrite,
+      onSave
+    },
     ref
   ) {
     const containerRef = useRef<HTMLDivElement | null>(null);
@@ -79,14 +139,52 @@ export const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, CodeMirrorEdi
     const readOnlyCompRef = useRef(new Compartment());
     const onChangeRef = useRef(onChange);
     const onSelectionRef = useRef(onSelectionChange);
+    const onSelectionCoordsRef = useRef(onSelectionCoords);
+    const onQuickWriteRef = useRef(onQuickWrite);
     const onSaveRef = useRef(onSave);
+    const showHintRef = useRef(showQuickWriteHint);
+    const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const filePathRef = useRef(filePath);
     const suppressNextChangeRef = useRef(false);
 
     onChangeRef.current = onChange;
     onSelectionRef.current = onSelectionChange;
+    onSelectionCoordsRef.current = onSelectionCoords;
+    onQuickWriteRef.current = onQuickWrite;
     onSaveRef.current = onSave;
+    showHintRef.current = showQuickWriteHint;
     filePathRef.current = filePath;
+
+    const clearIdleHint = (view?: EditorView | null) => {
+      if (idleTimerRef.current) {
+        clearTimeout(idleTimerRef.current);
+        idleTimerRef.current = null;
+      }
+      if (view && (view.state.field(quickWriteGhostField, false)?.size ?? 0) > 0) {
+        view.dispatch({ effects: setQuickWriteGhostEffect.of(null) });
+      }
+    };
+
+    const scheduleIdleHint = (view: EditorView) => {
+      if (idleTimerRef.current) {
+        clearTimeout(idleTimerRef.current);
+        idleTimerRef.current = null;
+      }
+      if (!showHintRef.current || view.state.readOnly || !view.hasFocus) return;
+      const sel = view.state.selection.main;
+      if (!sel.empty) return;
+      const line = view.state.doc.lineAt(sel.head);
+      // Show only at end of a line (empty or end of prose line)
+      if (sel.head !== line.to) return;
+      const targetPos = sel.head;
+      idleTimerRef.current = setTimeout(() => {
+        if (!showHintRef.current || !viewRef.current || viewRef.current !== view) return;
+        if (!view.hasFocus || view.state.readOnly) return;
+        const currSel = view.state.selection.main;
+        if (!currSel.empty || currSel.head !== targetPos) return;
+        view.dispatch({ effects: setQuickWriteGhostEffect.of(targetPos) });
+      }, 1500);
+    };
 
     useImperativeHandle(ref, () => ({
       scrollToPattern(regex: RegExp) {
@@ -244,6 +342,35 @@ export const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, CodeMirrorEdi
           });
         }
         view.focus();
+      },
+      replaceRange(from: number, to: number, insertText: string) {
+        const view = viewRef.current;
+        if (!view) return;
+        const safeFrom = Math.max(0, Math.min(view.state.doc.length, from));
+        const safeTo = Math.max(safeFrom, Math.min(view.state.doc.length, to));
+        suppressNextChangeRef.current = true;
+        view.dispatch({
+          changes: { from: safeFrom, to: safeTo, insert: insertText },
+          selection: { anchor: safeFrom + insertText.length }
+        });
+        view.focus();
+      },
+      triggerQuickWriteAtCursor() {
+        const view = viewRef.current;
+        if (!view || !onQuickWriteRef.current || view.state.readOnly) return;
+        clearIdleHint(view);
+        const sel = view.state.selection.main;
+        const startRect = view.coordsAtPos(sel.from);
+        const endRect = view.coordsAtPos(sel.to);
+        const fallback = view.dom.getBoundingClientRect();
+        onQuickWriteRef.current({
+          from: sel.from,
+          to: sel.to,
+          text: view.state.sliceDoc(sel.from, sel.to),
+          top: startRect?.top ?? fallback.top + 80,
+          bottom: endRect?.bottom ?? startRect?.bottom ?? fallback.top + 100,
+          left: startRect?.left ?? fallback.left + 40
+        });
       }
     }));
 
@@ -256,6 +383,25 @@ export const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, CodeMirrorEdi
           key: 'Mod-s',
           run: () => {
             onSaveRef.current?.();
+            return true;
+          }
+        },
+        {
+          key: 'Mod-i',
+          run: (view) => {
+            if (!onQuickWriteRef.current || view.state.readOnly) return false;
+            const sel = view.state.selection.main;
+            const startRect = view.coordsAtPos(sel.from);
+            const endRect = view.coordsAtPos(sel.to);
+            const fallback = view.dom.getBoundingClientRect();
+            onQuickWriteRef.current({
+              from: sel.from,
+              to: sel.to,
+              text: view.state.sliceDoc(sel.from, sel.to),
+              top: startRect?.top ?? fallback.top + 80,
+              bottom: endRect?.bottom ?? startRect?.bottom ?? fallback.top + 100,
+              left: startRect?.left ?? fallback.left + 40
+            });
             return true;
           }
         }
@@ -275,11 +421,27 @@ export const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, CodeMirrorEdi
           EditorView.lineWrapping,
           themeCompRef.current.of(buildCursorTheme(isDarkTheme(theme))),
           inlineCompRef.current.of(inlineMode ? [obsidianLivePreviewExtension(), markdownTableField] : []),
+          quickWriteGhostField,
           saveKeymap,
           keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap]),
           EditorView.editorAttributes.of({ class: 'cm-mono-prose' }),
           readOnlyCompRef.current.of(EditorState.readOnly.of(readOnly)),
+          EditorView.domEventHandlers({
+            blur: (_event, view) => {
+              clearIdleHint(view);
+            },
+            scroll: (_event, view) => {
+              clearIdleHint(view);
+            }
+          }),
           EditorView.updateListener.of((update) => {
+            if (update.docChanged || update.selectionSet || update.focusChanged) {
+              if (update.focusChanged && !update.view.hasFocus) {
+                clearIdleHint(update.view);
+              } else {
+                scheduleIdleHint(update.view);
+              }
+            }
             if (update.docChanged) {
               if (suppressNextChangeRef.current) {
                 suppressNextChangeRef.current = false;
@@ -287,20 +449,35 @@ export const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, CodeMirrorEdi
                 onChangeRef.current(update.state.doc.toString());
               }
             }
-            if (update.selectionSet && onSelectionRef.current) {
+            if (update.selectionSet && (onSelectionRef.current || onSelectionCoordsRef.current)) {
               const sel = update.state.selection.main;
               if (sel.empty) {
-                onSelectionRef.current(null);
+                onSelectionRef.current?.(null);
+                onSelectionCoordsRef.current?.(null);
               } else {
                 const selectedText = update.state.sliceDoc(sel.from, sel.to);
                 const startLine = update.state.doc.lineAt(sel.from).number;
                 const endLine = update.state.doc.lineAt(sel.to).number;
-                onSelectionRef.current({
+                onSelectionRef.current?.({
                   filePath: filePathRef.current,
                   text: selectedText,
                   startLine,
                   endLine
                 });
+                if (onSelectionCoordsRef.current) {
+                  const startRect = update.view.coordsAtPos(sel.from);
+                  const endRect = update.view.coordsAtPos(sel.to);
+                  if (startRect && endRect) {
+                    onSelectionCoordsRef.current({
+                      from: sel.from,
+                      to: sel.to,
+                      text: selectedText,
+                      top: Math.min(startRect.top, endRect.top),
+                      bottom: Math.max(startRect.bottom, endRect.bottom),
+                      left: startRect.left
+                    });
+                  }
+                }
               }
             }
           })
@@ -311,10 +488,24 @@ export const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, CodeMirrorEdi
       viewRef.current = view;
 
       return () => {
+        if (idleTimerRef.current) {
+          clearTimeout(idleTimerRef.current);
+          idleTimerRef.current = null;
+        }
         view.destroy();
         viewRef.current = null;
       };
     }, []);
+
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      if (!showQuickWriteHint) {
+        clearIdleHint(view);
+      } else {
+        scheduleIdleHint(view);
+      }
+    }, [showQuickWriteHint]);
 
     // Sync external value changes (e.g. tab switch or disk reload)
     useEffect(() => {

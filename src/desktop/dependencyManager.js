@@ -198,17 +198,31 @@ export async function checkDependencies({
 export async function startOllamaWithBinary(binaryPath = null) {
   const exe = binaryPath || (await findOllamaBinary()) || 'ollama';
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
     try {
       const child = spawn(exe, ['serve'], {
         detached: true,
         stdio: 'ignore',
         windowsHide: true
       });
-      child.once('error', () => resolve(false));
-      child.unref();
-      resolve(true);
+      child.once('error', () => finish(false));
+      child.once('spawn', () => {
+        child.unref();
+        finish(true);
+      });
+      setTimeout(() => {
+        if (!settled) {
+          child.unref();
+          finish(true);
+        }
+      }, 250);
     } catch {
-      resolve(false);
+      finish(false);
     }
   });
 }
@@ -218,20 +232,44 @@ function downloadFileWithProgress(url, destPath, onProgress = null, redirectDept
     return Promise.reject(new Error('Too many redirects while downloading Ollama installer.'));
   }
 
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(url);
+  } catch {
+    return Promise.reject(new Error(`Invalid download URL: ${url}`));
+  }
+  if (parsedUrl.protocol !== 'https:') {
+    return Promise.reject(new Error(`Refusing non-HTTPS installer download URL: ${url}`));
+  }
+
   return new Promise((resolve, reject) => {
-    const req = https.get(url, (res) => {
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      try { fsSync.unlinkSync(destPath); } catch {}
+      reject(err);
+    };
+
+    const req = https.get(parsedUrl, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
-        const nextUrl = new URL(res.headers.location, url).toString();
+        let nextUrl;
+        try {
+          nextUrl = new URL(res.headers.location, parsedUrl).toString();
+        } catch (err) {
+          fail(err);
+          return;
+        }
         downloadFileWithProgress(nextUrl, destPath, onProgress, redirectDepth + 1)
-          .then(resolve)
-          .catch(reject);
+          .then((p) => { if (!settled) { settled = true; resolve(p); } })
+          .catch(fail);
         return;
       }
 
       if (res.statusCode !== 200) {
         res.resume();
-        reject(new Error(`Download failed with HTTP ${res.statusCode}`));
+        fail(new Error(`Download failed with HTTP ${res.statusCode}`));
         return;
       }
 
@@ -239,6 +277,7 @@ function downloadFileWithProgress(url, destPath, onProgress = null, redirectDept
       let downloaded = 0;
       const fileStream = fsSync.createWriteStream(destPath);
 
+      res.on('error', fail);
       res.on('data', (chunk) => {
         downloaded += chunk.length;
         if (onProgress && total > 0) {
@@ -253,15 +292,20 @@ function downloadFileWithProgress(url, destPath, onProgress = null, redirectDept
 
       res.pipe(fileStream);
       fileStream.on('finish', () => {
-        fileStream.close(() => resolve(destPath));
+        fileStream.close(() => {
+          if (!settled) {
+            settled = true;
+            resolve(destPath);
+          }
+        });
       });
-      fileStream.on('error', (err) => {
-        try { fsSync.unlinkSync(destPath); } catch {}
-        reject(err);
-      });
+      fileStream.on('error', fail);
     });
 
-    req.on('error', reject);
+    req.setTimeout(120000, () => {
+      req.destroy(new Error('Ollama installer download timed out.'));
+    });
+    req.on('error', fail);
   });
 }
 
@@ -294,7 +338,6 @@ export async function installAndStartOllama({
     });
 
     const installerPath = path.join(os.tmpdir(), `OllamaSetup-${Date.now()}.exe`);
-    let installedViaExe = false;
 
     try {
       await downloadFileWithProgress(OLLAMA_WIN_INSTALLER_URL, installerPath, onProgress);
@@ -309,7 +352,6 @@ export async function installAndStartOllama({
         timeout: 180000,
         windowsHide: true
       });
-      installedViaExe = true;
     } catch (downloadOrInstallErr) {
       // Fallback to winget if available
       onProgress?.({
@@ -330,9 +372,7 @@ export async function installAndStartOllama({
         );
       }
     } finally {
-      if (installedViaExe) {
-        try { await fs.unlink(installerPath); } catch {}
-      }
+      try { await fs.unlink(installerPath); } catch {}
     }
 
     binaryPath = await findOllamaBinary();

@@ -41,7 +41,7 @@ export function SettingsModal({
   const cfg = bootstrap.config;
   const [groqApiKey, setGroqApiKey] = useState('');
   const initialKeyRef = useRef('');
-  const [showKey, setShowKey] = useState(true);
+  const [showKey, setShowKey] = useState(false);
   const [detectedTier, setDetectedTier] = useState<string>(cfg.apiTier || 'free');
   const [projectTitle, setProjectTitle] = useState(cfg.projectTitle || 'Untitled Novel');
   const [writingStyle, setWritingStyle] = useState(cfg.writingStyle || '');
@@ -76,22 +76,12 @@ export function SettingsModal({
   }, [onClose]);
 
   useEffect(() => {
-    let active = true;
-    onFetchApiKey()
-      .then((res) => {
-        if (!active) return;
-        const key = res?.groqApiKey || '';
-        initialKeyRef.current = key;
-        setGroqApiKey(key);
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
+    // Do not pre-fill plaintext API keys from the server; user enters a new key only to replace.
+    void onFetchApiKey;
   }, [onFetchApiKey]);
 
   const handleProbe = async () => {
-    if (!groqApiKey.trim()) {
+    if (!groqApiKey.trim() && !cfg.hasGroqApiKey) {
       setProbeMsg({ ok: false, text: 'Enter a Groq API key above to verify it.' });
       return;
     }
@@ -200,6 +190,7 @@ export function SettingsModal({
           <button
             type="button"
             onClick={onClose}
+            aria-label="Close settings"
             className="p-1.5 rounded-md hover:bg-[var(--bg-hover)]"
             style={{ color: 'var(--text-muted)' }}
           >
@@ -254,19 +245,22 @@ export function SettingsModal({
           </div>
 
           <div className="space-y-1.5">
-            <label className="font-semibold">Groq API Key</label>
+            <label htmlFor="settings-groq-api-key" className="font-semibold">Groq API Key</label>
             <div className="flex gap-2">
               <div className="relative flex-1">
                 <input
+                  id="settings-groq-api-key"
                   type={showKey ? 'text' : 'password'}
+                  autoComplete="off"
                   value={groqApiKey}
                   onChange={(e) => setGroqApiKey(e.target.value)}
-                  placeholder="gsk_..."
+                  placeholder="gsk_... (saved — enter new key to replace)"
                   className="w-full rounded-md border px-3 py-2 pr-8 outline-none focus:border-[var(--accent)] font-mono"
                   style={{ background: 'var(--bg-input)', borderColor: 'var(--border)' }}
                 />
                 <button
                   type="button"
+                  aria-label={showKey ? 'Hide API key' : 'Show API key'}
                   onClick={() => setShowKey((v) => !v)}
                   className="absolute right-2 top-1/2 -translate-y-1/2 p-1"
                   style={{ color: 'var(--text-muted)' }}

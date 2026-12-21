@@ -65,7 +65,10 @@ export async function loadState(cwd = process.cwd()) {
       fileHashes: parsed.fileHashes || {},
       dailyUsage: parsed.dailyUsage || {}
     };
-  } catch {
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      console.warn(`[stateManager] Failed to parse ${filePath} (${err?.message || err}); falling back to default state.`);
+    }
     return getDefaultState();
   }
 }

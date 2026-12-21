@@ -232,7 +232,8 @@ test('Express REST API & WebSocket interactive workflows run end-to-end on 127.0
     const keyRes = await fetch(`${baseUrl}/api/config/api-key`);
     assert.equal(keyRes.status, 200);
     const keyJson = await keyRes.json();
-    assert.equal(keyJson.groqApiKey, 'gsk_supersecretkey9999');
+    assert.equal(keyJson.groqApiKey, '');
+    assert.equal(keyJson.hasGroqApiKey, true);
 
     // 2. Workspace CRUD + Traversal Protection + Backup + Folder Delete
     const postRes = await fetch(`${baseUrl}/api/file`, {

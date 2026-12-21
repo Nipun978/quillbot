@@ -186,6 +186,7 @@ export class VectorStore {
       }
     } catch (err) {
       if (this._isCorruptError(err)) {
+        this.wasRepaired = true;
         await this.repairCorruptedIndex();
       }
       // If index already exists or FTS not available, do not crash
@@ -248,8 +249,12 @@ export class VectorStore {
     if (!this.table || !prefixPath) return;
     const normalized = prefixPath.replace(/\\/g, '/').replace(/\/+$/, '') + '/';
     try {
-      const escaped = normalized.replace(/'/g, "''");
-      await this.table.delete(`source_path LIKE '${escaped}%'`);
+      const escaped = normalized
+        .replace(/\\/g, '\\\\')
+        .replace(/'/g, "''")
+        .replace(/%/g, '\\%')
+        .replace(/_/g, '\\_');
+      await this.table.delete(`source_path LIKE '${escaped}%' ESCAPE '\\'`);
     } catch (err) {
       if (this._isCorruptError(err)) {
         await this.repairCorruptedIndex();
@@ -277,6 +282,8 @@ export class VectorStore {
       if (allowedTypes.length > 0) {
         const quoted = allowedTypes.map((t) => `'${String(t).replace(/'/g, "''")}'`).join(', ');
         clauses.push(`source_type IN (${quoted})`);
+      } else {
+        clauses.push('1 = 0');
       }
     } else if (!isPaid) {
       clauses.push("source_type != 'story-bible-reference'");

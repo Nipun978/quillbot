@@ -4,24 +4,63 @@ import remarkGfm from 'remark-gfm';
 import {
   AlertTriangle,
   Check,
-  Columns2,
+  Expand,
   Eye,
   FileText,
   GitCompare,
   PencilLine,
   Save,
   Sparkles,
+  Wand2,
   X
 } from 'lucide-react';
-import type { EditorContextSelection, EditorViewMode, OpenTab, ThemeMode } from '../../types/ide';
+import type {
+  EditorContextSelection,
+  EditorViewMode,
+  InlineAssistMode,
+  InlineAssistRequest,
+  InlineAssistResponse,
+  OpenTab,
+  SelectionAnchorCoords,
+  ThemeMode
+} from '../../types/ide';
 import { BeatBar } from './BeatBar';
 import { CodeMirrorEditor, type CodeMirrorEditorHandle } from './CodeMirrorEditor';
 import { DiffMergeView } from './DiffMergeView';
+import { InlineAssistPopover } from './InlineAssistPopover';
 import { MarkdownToolbar } from './MarkdownToolbar';
 
 export function isMarkdownFilePath(filePath = ''): boolean {
   return /\.(md|markdown)$/i.test(String(filePath || '').trim());
 }
+
+function isSafeMarkdownHref(href?: string): boolean {
+  if (!href) return false;
+  const raw = href.trim();
+  if (!raw) return false;
+  if (raw.startsWith('#') || raw.startsWith('/') || raw.startsWith('./') || raw.startsWith('../')) {
+    return true;
+  }
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'mailto:';
+  } catch {
+    return !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw);
+  }
+}
+
+const SAFE_MARKDOWN_COMPONENTS = {
+  a: ({ href, children, ...rest }: any) => {
+    if (!isSafeMarkdownHref(href)) {
+      return <span>{children}</span>;
+    }
+    return (
+      <a href={href} target="_blank" rel="noopener noreferrer" {...rest}>
+        {children}
+      </a>
+    );
+  }
+};
 
 interface EditorPaneProps {
   tabs: OpenTab[];
@@ -41,6 +80,8 @@ interface EditorPaneProps {
   onSubmitSpecialTab: (tab: OpenTab, submitted: boolean) => void;
   onSelectionChange: (selection: EditorContextSelection | null) => void;
   onTriggerCommand: (cmd: string) => void;
+  onInlineAssist?: (payload: InlineAssistRequest) => Promise<InlineAssistResponse>;
+  onCommitInlineAssist?: (tabId: string, nextContent: string) => Promise<void>;
   pendingJumpBeat?: { path: string; beatNum: number } | null;
   onHandledJump?: () => void;
 }
@@ -63,22 +104,41 @@ export function EditorPane({
   onSubmitSpecialTab,
   onSelectionChange,
   onTriggerCommand,
+  onInlineAssist,
+  onCommitInlineAssist,
   pendingJumpBeat,
   onHandledJump
 }: EditorPaneProps) {
   const cmRef = useRef<CodeMirrorEditorHandle | null>(null);
+  const editorBodyRef = useRef<HTMLDivElement | null>(null);
   const queuedBeatRef = useRef<number | null>(null);
   const [savingId, setSavingId] = useState<string | null>(null);
   const [showReviewDiff, setShowReviewDiff] = useState(false);
+  const [selCoords, setSelCoords] = useState<SelectionAnchorCoords | null>(null);
+  const [activeAssist, setActiveAssist] = useState<{
+    mode: InlineAssistMode;
+    tabId: string;
+    filePath: string;
+    baseContent: string;
+    from: number;
+    to: number;
+    originalText: string;
+    anchor: { top: number; bottom: number; left: number };
+  } | null>(null);
 
   const activeTab = tabs.find((t) => t.id === activeTabId) || null;
+
+  useEffect(() => {
+    setSelCoords(null);
+    setActiveAssist(null);
+  }, [activeTab?.id, activeTab?.viewMode]);
 
   useEffect(() => {
     if (!activeTab || !pendingJumpBeat) return;
     if (activeTab.path !== pendingJumpBeat.path) return;
     if (activeTab.viewMode === 'preview') {
       queuedBeatRef.current = pendingJumpBeat.beatNum;
-      onChangeTabViewMode(activeTab.id, 'split');
+      onChangeTabViewMode(activeTab.id, 'inline');
       onHandledJump?.();
       return;
     }
@@ -119,7 +179,7 @@ export function EditorPane({
     if (!activeTab) return;
     if (activeTab.viewMode === 'preview') {
       queuedBeatRef.current = beatNum;
-      onChangeTabViewMode(activeTab.id, 'split');
+      onChangeTabViewMode(activeTab.id, 'inline');
       return;
     }
     const regex = activeTab.fileKind === 'plan'
@@ -169,7 +229,7 @@ export function EditorPane({
             </button>
           </div>
           <div className="text-[11px] pt-2" style={{ color: 'var(--text-muted)' }}>
-            Shortcuts: <code>Ctrl+P</code> Quick Open · <code>Ctrl+S</code> Save · <code>Ctrl+B</code> Files · <code>Ctrl+J</code> Chat
+            Shortcuts: <code>Ctrl+I</code> Quick Write · <code>Ctrl+P</code> Quick Open · <code>Ctrl+S</code> Save · <code>Ctrl+B</code> Files · <code>Ctrl+J</code> Chat
           </div>
         </div>
       </main>
@@ -178,9 +238,46 @@ export function EditorPane({
 
   const isDirty = !activeTab.specialKind && activeTab.content !== activeTab.savedContent;
   const isMarkdownTab = Boolean(activeTab.specialKind || isMarkdownFilePath(activeTab.path));
+  const isChapterTab = Boolean(!activeTab.specialKind && activeTab.fileKind === 'chapter');
   const effectiveViewMode: EditorViewMode = isMarkdownTab
-    ? (activeTab.viewMode === 'source' ? 'inline' : activeTab.viewMode)
+    ? (activeTab.viewMode === 'preview' || activeTab.viewMode === 'diff' ? activeTab.viewMode : 'inline')
     : (activeTab.viewMode === 'diff' ? 'diff' : 'source');
+
+  const readOnlyMarkdown = effectiveViewMode === 'preview'
+    ? activeTab.content.replace(/<!--\s*BEAT\s+\d+\s*-->\s*/gi, '')
+    : activeTab.content;
+
+  const openInlineAssist = (mode: InlineAssistMode, coords: SelectionAnchorCoords) => {
+    if (!isChapterTab || effectiveViewMode !== 'inline' || !onInlineAssist) return;
+    setActiveAssist({
+      mode,
+      tabId: activeTab.id,
+      filePath: activeTab.path,
+      baseContent: activeTab.content,
+      from: mode === 'quick_write' ? coords.to : coords.from,
+      to: coords.to,
+      originalText: mode === 'quick_write' ? '' : coords.text,
+      anchor: { top: coords.top, bottom: coords.bottom, left: coords.left }
+    });
+  };
+
+  const bodyRect = editorBodyRef.current?.getBoundingClientRect() || null;
+
+  let selectionPillStyle: { top: number; left: number } | null = null;
+  if (isChapterTab && effectiveViewMode === 'inline' && selCoords && !activeAssist && bodyRect && onInlineAssist) {
+    const pillH = 30;
+    const pillW = 166;
+    const relTop = selCoords.top - bodyRect.top;
+    const relBottom = selCoords.bottom - bodyRect.top;
+    const relLeft = selCoords.left - bodyRect.left;
+    const spaceBelow = bodyRect.height - relBottom - 10;
+    // Prefer below selection so wrapped first lines or preceding lines aren't covered; flip above only when near bottom
+    const top = spaceBelow >= pillH + 6
+      ? relBottom + 8
+      : Math.max(8, relTop - pillH - 8);
+    const left = Math.max(8, Math.min(relLeft, Math.max(8, bodyRect.width - pillW - 8)));
+    selectionPillStyle = { top, left };
+  }
 
   return (
     <main className="h-full flex flex-col min-w-0" style={{ background: 'var(--bg-panel)' }}>
@@ -361,9 +458,8 @@ export function EditorPane({
               >
                 {(
                   [
-                    ['inline', PencilLine, 'Inline'],
-                    ['preview', Eye, 'Preview'],
-                    ['split', Columns2, 'Split']
+                    ['inline', PencilLine, 'Inline Edit'],
+                    ['preview', Eye, 'Read Only']
                   ] as const
                 ).map(([mode, Icon, label]) => (
                   <button
@@ -433,7 +529,7 @@ export function EditorPane({
       )}
 
       {/* Editor Body */}
-      <div className="flex-1 min-h-0 overflow-hidden flex">
+      <div ref={editorBodyRef} className="relative flex-1 min-h-0 overflow-hidden flex">
         {activeTab.specialKind && showReviewDiff && activeTab.previousContent !== undefined ? (
           <DiffMergeView
             key={`review-diff:${activeTab.id}`}
@@ -454,26 +550,7 @@ export function EditorPane({
           />
         ) : isMarkdownTab && effectiveViewMode === 'preview' ? (
           <div className="flex-1 overflow-y-auto px-8 py-6 max-w-3xl mx-auto quill-markdown">
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>{activeTab.content}</ReactMarkdown>
-          </div>
-        ) : isMarkdownTab && effectiveViewMode === 'split' ? (
-          <div className="flex-1 grid grid-cols-2 min-h-0">
-            <div className="h-full border-r overflow-hidden" style={{ borderColor: 'var(--border)' }}>
-              <CodeMirrorEditor
-                key={activeTab.id}
-                ref={cmRef}
-                value={activeTab.content}
-                filePath={activeTab.path}
-                theme={theme}
-                inlineMode={true}
-                onChange={(next) => onChangeTabContent(activeTab.id, next)}
-                onSelectionChange={onSelectionChange}
-                onSave={() => handleSave(activeTab)}
-              />
-            </div>
-            <div className="h-full overflow-y-auto px-6 py-5 quill-markdown">
-              <ReactMarkdown remarkPlugins={[remarkGfm]}>{activeTab.content}</ReactMarkdown>
-            </div>
+            <ReactMarkdown remarkPlugins={[remarkGfm]} components={SAFE_MARKDOWN_COMPONENTS}>{readOnlyMarkdown}</ReactMarkdown>
           </div>
         ) : (
           <div className="flex-1 h-full overflow-hidden">
@@ -484,11 +561,97 @@ export function EditorPane({
               filePath={activeTab.path}
               theme={theme}
               inlineMode={isMarkdownTab && effectiveViewMode === 'inline'}
+              showQuickWriteHint={isChapterTab && effectiveViewMode === 'inline' && !activeAssist && Boolean(onInlineAssist)}
               onChange={(next) => onChangeTabContent(activeTab.id, next)}
               onSelectionChange={onSelectionChange}
+              onSelectionCoords={isChapterTab ? setSelCoords : undefined}
+              onQuickWrite={isChapterTab ? (coords) => openInlineAssist('quick_write', coords) : undefined}
               onSave={() => handleSave(activeTab)}
             />
           </div>
+        )}
+
+        {/* Floating Selection Pill (Rewrite / Expand) positioned outside selected lines */}
+        {selectionPillStyle && selCoords && (
+          <div
+            className="absolute z-30 flex items-center gap-0.5 p-0.5 rounded-lg border shadow-lg"
+            style={{
+              top: `${selectionPillStyle.top}px`,
+              left: `${selectionPillStyle.left}px`,
+              background: 'var(--bg-elevated)',
+              borderColor: 'var(--accent)'
+            }}
+          >
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => openInlineAssist('rewrite', selCoords)}
+              className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium hover:bg-[var(--bg-hover)]"
+              style={{ color: 'var(--text-primary)' }}
+            >
+              <Wand2 className="w-3 h-3" style={{ color: 'var(--accent)' }} />
+              <span>Rewrite</span>
+            </button>
+            <span className="w-px h-4" style={{ background: 'var(--border)' }} />
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => openInlineAssist('expand', selCoords)}
+              className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium hover:bg-[var(--bg-hover)]"
+              style={{ color: 'var(--text-primary)' }}
+            >
+              <Expand className="w-3 h-3" style={{ color: 'var(--accent)' }} />
+              <span>Expand</span>
+            </button>
+          </div>
+        )}
+
+        {/* Floating Quick Write / Rewrite / Expand Popover */}
+        {activeAssist && onInlineAssist && (
+          <InlineAssistPopover
+            mode={activeAssist.mode}
+            originalText={activeAssist.originalText}
+            anchor={activeAssist.anchor}
+            containerRect={bodyRect}
+            onGenerate={async (instruction, currentDraft, round) => {
+              const res = await onInlineAssist({
+                mode: activeAssist.mode,
+                path: activeAssist.filePath,
+                content: activeAssist.baseContent,
+                selectionStart: activeAssist.from,
+                selectionEnd: activeAssist.to,
+                selectedText: activeAssist.originalText,
+                instruction,
+                currentDraft,
+                round
+              });
+              return { proposal: res.proposal, citedFiles: res.citedFiles || [] };
+            }}
+            onApprove={async (finalText) => {
+              const base = activeAssist.baseContent;
+              const prefix = base.slice(0, activeAssist.from);
+              const suffix = base.slice(activeAssist.to);
+              let insertText = finalText;
+              if (activeAssist.mode === 'quick_write') {
+                const needLead = prefix.length > 0 && !/\n\n$/.test(prefix);
+                const lead = needLead ? (prefix.endsWith('\n') ? '\n' : '\n\n') : '';
+                const trail = suffix.length > 0 && !/^\n/.test(suffix) ? '\n\n' : '';
+                insertText = `${lead}${finalText}${trail}`;
+              }
+              const nextContent = `${prefix}${insertText}${suffix}`;
+              cmRef.current?.replaceRange(activeAssist.from, activeAssist.to, insertText);
+              onChangeTabContent(activeAssist.tabId, nextContent);
+              if (onCommitInlineAssist) {
+                await onCommitInlineAssist(activeAssist.tabId, nextContent);
+              }
+              setActiveAssist(null);
+              setSelCoords(null);
+            }}
+            onDiscard={() => {
+              setActiveAssist(null);
+              cmRef.current?.focus();
+            }}
+          />
         )}
       </div>
 
@@ -498,9 +661,28 @@ export function EditorPane({
         style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)', color: 'var(--text-muted)' }}
       >
         <span className="truncate">{activeTab.targetPath || activeTab.path}</span>
-        <span className="tabular-nums">
-          {activeTab.content.trim() ? activeTab.content.trim().split(/\s+/).filter(Boolean).length.toLocaleString() : 0} words
-        </span>
+        <div className="flex items-center gap-2.5 shrink-0">
+          {isChapterTab && effectiveViewMode === 'inline' && onInlineAssist && (
+            <button
+              type="button"
+              onClick={() => cmRef.current?.triggerQuickWriteAtCursor()}
+              title="Open Quick Write at cursor (Ctrl+I)"
+              className="flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] hover:bg-[var(--bg-hover)] transition-colors"
+              style={{
+                borderColor: 'var(--border)',
+                background: 'var(--accent-soft)',
+                color: 'var(--accent)'
+              }}
+            >
+              <Sparkles className="w-2.5 h-2.5" />
+              <span className="font-mono">Ctrl+I</span>
+              <span>AI</span>
+            </button>
+          )}
+          <span className="tabular-nums">
+            {activeTab.content.trim() ? activeTab.content.trim().split(/\s+/).filter(Boolean).length.toLocaleString() : 0} words
+          </span>
+        </div>
       </div>
     </main>
   );

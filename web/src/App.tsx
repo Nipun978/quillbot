@@ -115,6 +115,7 @@ export default function App() {
   tabsRef.current = tabs;
   const activeTabIdRef = useRef<string | null>(activeTabId);
   activeTabIdRef.current = activeTabId;
+  const activeSessionIdRef = useRef<string | null>(null);
   const streamEntryMapRef = useRef<Map<string, string>>(new Map());
   const lastAssistantEntryIdRef = useRef<string | null>(null);
   const pendingCitationsRef = useRef<{ citedFiles: string[]; improvisedQuery?: string } | null>(null);
@@ -223,6 +224,7 @@ export default function App() {
     const { event, data = {} } = msg;
 
     if (event === 'workflow:started' || event === 'workflow:sync') {
+      activeSessionIdRef.current = data.sessionId || null;
       setIsRunning(true);
       setRunningCommand(data.command || 'workflow');
       setPendingPrompt(null);
@@ -236,6 +238,7 @@ export default function App() {
     }
 
     if (event === 'workflow:ended') {
+      activeSessionIdRef.current = null;
       setIsRunning(false);
       setRunningCommand(null);
       setSpinnerText(null);
@@ -256,7 +259,13 @@ export default function App() {
 
     if (event === 'workflow:cancelled') {
       appendTimeline({ kind: 'log', level: 'warn', content: 'Workflow cancelled.' });
-      setTabs((prev) => prev.filter((t) => !t.specialKind));
+      setTabs((prev) => {
+        const next = prev.filter((t) => !t.specialKind);
+        if (activeTabId && !next.some((t) => t.id === activeTabId)) {
+          setActiveTabId(next[next.length - 1]?.id || null);
+        }
+        return next;
+      });
       return;
     }
 
@@ -789,6 +798,11 @@ export default function App() {
         try {
           const dState = await client.fetchDesktopState(true);
           if (cancelled) return;
+          if ((dState as any)?.standalone) {
+            setDesktopScreen('ide');
+            await loadActiveProjectIde({ suppressAutoOnboarding: false });
+            return;
+          }
           setDesktopState(dState);
 
           const needsSetup =
@@ -830,13 +844,20 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [client, loadActiveProjectIde]);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleSaveTab = useCallback(
     async (tabId: string, reason: 'manual' | 'autosave' = 'manual') => {
       const tab = tabsRef.current.find((t) => t.id === tabId);
       if (!tab || tab.specialKind) return;
       const saved = await client.saveFile(tab.path, tab.content, true, reason);
+      let nextBeats = tab.beats;
+      if (tab.fileKind === 'chapter' || tab.fileKind === 'plan') {
+        try {
+          const fresh = await client.readFile(tab.path);
+          if (fresh?.beats) nextBeats = fresh.beats;
+        } catch {}
+      }
       setTabs((prev) =>
         prev.map((t) =>
           t.id === tabId
@@ -845,6 +866,39 @@ export default function App() {
                 savedContent: tab.content,
                 mtimeMs: saved.mtimeMs,
                 wordCount: saved.wordCount,
+                beats: nextBeats,
+                externalConflict: null
+              }
+            : t
+        )
+      );
+      refreshTreeAndStatus();
+    },
+    [client, refreshTreeAndStatus]
+  );
+
+  const handleCommitInlineAssist = useCallback(
+    async (tabId: string, nextContent: string) => {
+      const tab = tabsRef.current.find((t) => t.id === tabId);
+      if (!tab || tab.specialKind) return;
+      const saved = await client.saveFile(tab.path, nextContent, true, 'manual');
+      let nextBeats = tab.beats;
+      if (tab.fileKind === 'chapter' || tab.fileKind === 'plan') {
+        try {
+          const fresh = await client.readFile(tab.path);
+          if (fresh?.beats) nextBeats = fresh.beats;
+        } catch {}
+      }
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === tabId
+            ? {
+                ...t,
+                content: nextContent,
+                savedContent: nextContent,
+                mtimeMs: saved.mtimeMs,
+                wordCount: saved.wordCount,
+                beats: nextBeats,
                 externalConflict: null
               }
             : t
@@ -1057,12 +1111,30 @@ export default function App() {
   };
 
   const handleRespondPrompt = (requestId: string, payload: Record<string, unknown>) => {
-    client.sendWs('prompt:respond', { requestId, payload });
+    const sent = client.sendWs('prompt:respond', {
+      requestId,
+      sessionId: activeSessionIdRef.current || undefined,
+      payload
+    });
+    if (!sent) {
+      appendTimeline({
+        kind: 'log',
+        level: 'error',
+        content: 'WebSocket disconnected — response was not sent. Wait for reconnection and try again.'
+      });
+      return;
+    }
     if (pendingPrompt?.requestId === requestId) setPendingPrompt(null);
     if (pendingReview?.requestId === requestId) {
       setPendingReview(null);
       setEditedDraftOverride(undefined);
-      setTabs((prev) => prev.filter((t) => t.specialKind !== 'review-edit'));
+      setTabs((prev) => {
+        const next = prev.filter((t) => t.specialKind !== 'review-edit');
+        if (activeTabId && !next.some((t) => t.id === activeTabId)) {
+          setActiveTabId(next[next.length - 1]?.id || null);
+        }
+        return next;
+      });
     }
   };
 
@@ -1084,13 +1156,26 @@ export default function App() {
 
   const handleRenameEntry = async (oldPath: string, newPath: string) => {
     await client.renameEntry(oldPath, newPath);
+    const oldPrefix = `${oldPath}/`;
     setTabs((prev) =>
-      prev.map((t) =>
-        t.path === oldPath
-          ? { ...t, id: `file:${newPath}`, path: newPath, name: newPath.split('/').pop() || newPath }
-          : t
-      )
+      prev.map((t) => {
+        if (t.path === oldPath) {
+          return { ...t, id: `file:${newPath}`, path: newPath, name: newPath.split('/').pop() || newPath };
+        }
+        if (t.path.startsWith(oldPrefix)) {
+          const updatedPath = `${newPath}/${t.path.slice(oldPrefix.length)}`;
+          return { ...t, id: `file:${updatedPath}`, path: updatedPath, name: updatedPath.split('/').pop() || updatedPath };
+        }
+        return t;
+      })
     );
+    setActiveTabId((prevId) => {
+      if (prevId === `file:${oldPath}`) return `file:${newPath}`;
+      if (prevId?.startsWith(`file:${oldPrefix}`)) {
+        return `file:${newPath}/${prevId.slice(`file:${oldPrefix}`.length)}`;
+      }
+      return prevId;
+    });
     await refreshTreeAndStatus();
   };
 
@@ -1345,6 +1430,8 @@ export default function App() {
               onSubmitSpecialTab={handleSubmitSpecialTab}
               onSelectionChange={setSelection}
               onTriggerCommand={triggerCommand}
+              onInlineAssist={client.requestInlineAssist}
+              onCommitInlineAssist={handleCommitInlineAssist}
               pendingJumpBeat={pendingJumpBeat}
               onHandledJump={() => setPendingJumpBeat(null)}
             />

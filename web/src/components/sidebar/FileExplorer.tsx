@@ -107,6 +107,8 @@ export function FileExplorer({
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const submittingCreateRef = useRef(false);
+  const submittingRenameRef = useRef(false);
 
   const toggleSection = (key: string) =>
     setCollapsedSections((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -116,6 +118,14 @@ export function FileExplorer({
   const filteredBible = useMemo(() => filterNodes(tree?.storyBible || [], search), [tree?.storyBible, search]);
   const filteredCondensed = useMemo(() => filterNodes(tree?.condensed || [], search), [tree?.condensed, search]);
   const filteredExports = useMemo(() => filterNodes(tree?.exports || [], search), [tree?.exports, search]);
+
+  const filteredDirectives = useMemo(() => {
+    const items = [
+      ...(tree?.instructionsFile ? [tree.instructionsFile] : []),
+      ...(tree?.authorTasteFile ? [tree.authorTasteFile] : [])
+    ];
+    return filterNodes(items, search);
+  }, [tree?.instructionsFile, tree?.authorTasteFile, search]);
 
   const filteredChapters = useMemo(() => {
     const chs = tree?.chapters || [];
@@ -130,12 +140,14 @@ export function FileExplorer({
   }, [tree?.chapters, search]);
 
   const handleConfirmCreate = async () => {
+    if (submittingCreateRef.current) return;
     const trimmed = newName.trim();
     if (!trimmed || !creatingIn) {
       setCreatingIn(null);
       setNewName('');
       return;
     }
+    submittingCreateRef.current = true;
     const targetName = /\.(md|txt)$/i.test(trimmed) ? trimmed : `${trimmed}.md`;
     const fullRel = creatingIn === '.' ? targetName : `${creatingIn}/${targetName}`;
     try {
@@ -144,10 +156,13 @@ export function FileExplorer({
       setNewName('');
     } catch (err: any) {
       window.alert(err?.message || 'Failed to create file');
+    } finally {
+      submittingCreateRef.current = false;
     }
   };
 
   const handleConfirmRename = async () => {
+    if (submittingRenameRef.current) return;
     const trimmed = renameValue.trim();
     if (!trimmed || !renamingPath) {
       setRenamingPath(null);
@@ -159,11 +174,14 @@ export function FileExplorer({
       setRenamingPath(null);
       return;
     }
+    submittingRenameRef.current = true;
     try {
       await onRenameEntry(renamingPath, newRel);
       setRenamingPath(null);
     } catch (err: any) {
       window.alert(err?.message || 'Failed to rename');
+    } finally {
+      submittingRenameRef.current = false;
     }
   };
 
@@ -464,6 +482,10 @@ export function FileExplorer({
             <div className="mt-0.5">
               {filteredChapters.length > 0 ? (
                 filteredChapters.map(renderChapterCard)
+              ) : search.trim() ? (
+                <div className="px-3 py-1.5 text-xs" style={{ color: 'var(--text-muted)' }}>
+                  No matching chapters.
+                </div>
               ) : (
                 <div className="px-3 py-1.5 text-xs" style={{ color: 'var(--text-muted)' }}>
                   No chapters yet. Click + or run <code>/plan 1</code>.
@@ -545,6 +567,10 @@ export function FileExplorer({
               )}
               {filteredBible.length > 0 ? (
                 renderFileNodes(filteredBible)
+              ) : search.trim() ? (
+                <div className="px-3 py-1.5 text-xs" style={{ color: 'var(--text-muted)' }}>
+                  No matching Story Bible files.
+                </div>
               ) : (
                 <div className="px-3 py-2 text-xs space-y-1.5" style={{ color: 'var(--text-muted)' }}>
                   <div>No Story Bible files yet.</div>
@@ -578,6 +604,10 @@ export function FileExplorer({
             <div className="mt-0.5">
               {filteredCondensed.length > 0 ? (
                 renderFileNodes(filteredCondensed)
+              ) : search.trim() ? (
+                <div className="px-3 py-1 text-xs" style={{ color: 'var(--text-muted)' }}>
+                  No matching condensed files.
+                </div>
               ) : (
                 <div className="px-3 py-1 text-xs" style={{ color: 'var(--text-muted)' }}>
                   Generated automatically during /plan and /write.
@@ -588,15 +618,12 @@ export function FileExplorer({
         </div>
 
         {/* Prose Directives */}
-        {(tree?.instructionsFile || tree?.authorTasteFile) && (
+        {filteredDirectives.length > 0 && (
           <div>
             <div className="px-1.5 py-1 text-[11px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
               Prose Directives
             </div>
-            {renderFileNodes([
-              ...(tree.instructionsFile ? [tree.instructionsFile] : []),
-              ...(tree.authorTasteFile ? [tree.authorTasteFile] : [])
-            ])}
+            {renderFileNodes(filteredDirectives)}
           </div>
         )}
 

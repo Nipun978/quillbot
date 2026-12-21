@@ -1,6 +1,5 @@
 import { useMemo, useState } from 'react';
 import {
-  BookOpen,
   Check,
   ChevronDown,
   ExternalLink,
@@ -17,6 +16,7 @@ import {
   Wrench,
   X
 } from 'lucide-react';
+import quillbotIcon from '../../assets/quillbot-icon.png';
 import {
   THEME_OPTIONS,
   isDarkTheme,
@@ -242,12 +242,11 @@ export function LibraryHubView({
         style={{ background: 'var(--bg-panel)', borderColor: 'var(--border)' }}
       >
         <div className="flex items-center gap-2.5">
-          <span
-            className="w-7 h-7 rounded-lg flex items-center justify-center shadow-sm"
-            style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
-          >
-            <BookOpen className="w-4 h-4" />
-          </span>
+          <img
+            src={quillbotIcon}
+            alt="Quillbot Studio"
+            className="w-7 h-7 rounded-lg shadow-sm object-cover shrink-0"
+          />
           <div>
             <div className="text-sm font-semibold tracking-tight leading-none">Quillbot Studio</div>
             <div className="text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }}>

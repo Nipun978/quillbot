@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ArchivedSessionSummary,
   BootstrapState,
   ConversationSession,
   DependencyCheckStatus,
   DesktopState,
+  InlineAssistRequest,
+  InlineAssistResponse,
   LibraryProjectSummary,
   QuotaDashboard,
   WorkspaceTree
@@ -410,7 +412,16 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
     []
   );
 
-  return {
+  const requestInlineAssist = useCallback(
+    (payload: InlineAssistRequest) =>
+      apiJson<InlineAssistResponse>('/api/editor/assist', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  return useMemo(() => ({
     wsConnected,
     sendWs,
     fetchBootstrap,
@@ -446,8 +457,47 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
     renameLibraryProject,
     deleteLibraryProject,
     revealPathInExplorer,
-    saveGlobalDefaults
-  };
+    saveGlobalDefaults,
+    requestInlineAssist
+  }), [
+    wsConnected,
+    sendWs,
+    fetchBootstrap,
+    fetchTree,
+    fetchStatus,
+    fetchApiKey,
+    readFile,
+    saveFile,
+    createEntry,
+    createChapter,
+    renameEntry,
+    deleteEntry,
+    uploadReference,
+    triggerSync,
+    probeGroqKey,
+    saveConfig,
+    exportManuscript,
+    startNewSession,
+    archiveSession,
+    loadSession,
+    fetchDesktopState,
+    fetchDesktopDependencies,
+    probeDesktopGroqKey,
+    runDesktopDependencySetup,
+    completeDesktopSetup,
+    pickWorkspaceLibrary,
+    selectWorkspaceLibrary,
+    fetchLibraryProjects,
+    createLibraryProject,
+    importLibraryProject,
+    openLibraryProject,
+    closeLibraryProject,
+    renameLibraryProject,
+    deleteLibraryProject,
+    revealPathInExplorer,
+    saveGlobalDefaults,
+    requestInlineAssist
+  ]);
 }
 
 export type { QuotaDashboard };

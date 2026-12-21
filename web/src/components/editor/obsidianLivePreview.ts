@@ -146,6 +146,19 @@ function decorateInlineMarkdown(
     const end = start + lm[0].length;
     if (overlapsOccupied(start, end)) continue;
     occupied.push([start, end]);
+    const rawHref = lm[2].trim();
+    let isSafeHref = false;
+    if (rawHref.startsWith('#') || rawHref.startsWith('/') || rawHref.startsWith('./') || rawHref.startsWith('../')) {
+      isSafeHref = true;
+    } else {
+      try {
+        const parsed = new URL(rawHref);
+        isSafeHref = parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'mailto:';
+      } catch {
+        isSafeHref = !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawHref);
+      }
+    }
+    if (!isSafeHref) continue;
     const labelStart = start + 1;
     const labelEnd = labelStart + lm[1].length;
     out.push(Decoration.mark({ class: 'cm-live-link' }).range(labelStart, labelEnd));
@@ -380,13 +393,29 @@ function appendFormattedCellContent(parent: HTMLElement, text: string) {
     } else if (tok.startsWith('[')) {
       const linkMatch = tok.match(/^\[([^\]]+)\]\(([^)\s]+)\)$/);
       if (linkMatch) {
-        const a = document.createElement('a');
-        a.className = 'cm-live-link';
-        a.textContent = linkMatch[1];
-        a.href = linkMatch[2];
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
-        parent.appendChild(a);
+        const rawHref = linkMatch[2].trim();
+        let isSafeHref = false;
+        if (rawHref.startsWith('#') || rawHref.startsWith('/') || rawHref.startsWith('./') || rawHref.startsWith('../')) {
+          isSafeHref = true;
+        } else {
+          try {
+            const parsed = new URL(rawHref);
+            isSafeHref = parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'mailto:';
+          } catch {
+            isSafeHref = !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawHref);
+          }
+        }
+        if (isSafeHref) {
+          const a = document.createElement('a');
+          a.className = 'cm-live-link';
+          a.textContent = linkMatch[1];
+          a.href = rawHref;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          parent.appendChild(a);
+        } else {
+          parent.appendChild(document.createTextNode(linkMatch[1]));
+        }
       } else {
         parent.appendChild(document.createTextNode(tok));
       }

@@ -7,6 +7,7 @@ import {
   BIBLE_SAVE_EXTRACT_SYSTEM_PROMPT,
   CREATE_BIBLE_FILE_SYSTEM_PROMPT,
   EDIT_BIBLE_FILE_SYSTEM_PROMPT,
+  BIBLE_ENTRY_ONLY_SYSTEM_PROMPT,
   buildStoryBibleContext,
   buildHierarchyContext
 } from '../llm/prompts.js';
@@ -15,6 +16,7 @@ import { createBackup } from '../config/backupManager.js';
 import { syncAllFiles } from '../rag/fileSync.js';
 import { resolveUiAdapter, isEscapeBack } from '../ui/uiAdapter.js';
 import { enforceWorkflowCooldown } from '../llm/quotaManager.js';
+import { resolveSafeWorkspacePath, assertRealPathInsideRoot } from '../server/workspaceService.js';
 
 function resolveSafeBibleFile(bibleDir, rawName) {
   const root = path.resolve(bibleDir);
@@ -88,13 +90,12 @@ export function filterMentionedChapterOrPlanFiles(paths = []) {
 export async function buildMentionedFilesContextXml(cwd, editorContext = null) {
   const allowed = filterMentionedChapterOrPlanFiles(editorContext?.mentionedFiles || []);
   if (allowed.length === 0) return '';
-  const root = path.resolve(cwd);
   const blocks = [];
   for (const rel of allowed) {
-    const resolved = path.resolve(root, rel);
-    if (!resolved.startsWith(`${root}${path.sep}`)) continue;
     try {
-      const content = await fs.readFile(resolved, 'utf8');
+      const { fullPath } = resolveSafeWorkspacePath(cwd, rel);
+      await assertRealPathInsideRoot(cwd, fullPath);
+      const content = await fs.readFile(fullPath, 'utf8');
       if (content.trim()) {
         blocks.push(`### Attached File (${rel}):\n${content.slice(0, 12000)}`);
       }
@@ -107,15 +108,13 @@ export async function buildMentionedFilesContextXml(cwd, editorContext = null) {
 async function buildEditorContextXml(cwd, editorContext = null) {
   if (!editorContext || typeof editorContext !== 'object') return '';
   const blocks = [];
-  const root = path.resolve(cwd);
 
   const safeReadExcerpt = async (relPath, maxChars = 3500) => {
     if (!relPath || typeof relPath !== 'string') return '';
-    const cleaned = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
-    const resolved = path.resolve(root, cleaned);
-    if (!resolved.startsWith(`${root}${path.sep}`)) return '';
     try {
-      const content = await fs.readFile(resolved, 'utf8');
+      const { fullPath } = resolveSafeWorkspacePath(cwd, relPath);
+      await assertRealPathInsideRoot(cwd, fullPath);
+      const content = await fs.readFile(fullPath, 'utf8');
       return content.slice(0, maxChars);
     } catch {
       return '';
@@ -701,8 +700,8 @@ export async function runBibleQuery({
   }
 
   // Check for "/bible create [filename]" or "/bible new [filename]"
-  if (effectiveLower.startsWith('create') || effectiveLower.startsWith('new')) {
-    const arg = effectiveQuery.replace(/^(create|new)\s*/i, '').trim();
+  if (/^(?:create|new)(?:\s|$)/i.test(effectiveQuery)) {
+    const arg = effectiveQuery.replace(/^(?:create|new)\s*/i, '').trim();
     return handleBibleCreate({
       arg,
       cwd,
@@ -715,7 +714,7 @@ export async function runBibleQuery({
   }
 
   // Check for "/bible edit [filename]"
-  if (effectiveLower.startsWith('edit')) {
+  if (/^edit(?:\s|$)/i.test(effectiveQuery)) {
     const arg = effectiveQuery.replace(/^edit\s*/i, '').trim();
     return handleBibleEdit({
       arg,
@@ -749,11 +748,63 @@ export async function runBibleQuery({
 }
 
 /**
+ * Merges a single generated Story Bible entry block (e.g. "## Character Name\n...")
+ * into an existing Story Bible document without touching unrelated entries.
+ * - If a matching heading exists (case-insensitive), replaces only that section.
+ * - Otherwise appends the entry cleanly at the end of the file.
+ */
+export function mergeBibleEntryIntoFile(existingContent = '', entryBlock = '') {
+  const cleanEntry = String(entryBlock || '')
+    .trim()
+    .replace(/^```(?:markdown|md|text)?\s*\n([\s\S]*?)\n```$/i, '$1')
+    .trim();
+  const base = String(existingContent || '').trimEnd();
+  if (!cleanEntry) return base ? `${base}\n` : '';
+  if (!base) return `${cleanEntry}\n`;
+
+  const headingMatch = cleanEntry.match(/^(#{1,4})\s+(.+?)\s*$/m);
+  if (headingMatch) {
+    const level = headingMatch[1].length;
+    const title = headingMatch[2].trim().toLowerCase();
+    const lines = base.split(/\r?\n/);
+    let startLine = -1;
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/^(#{1,4})\s+(.+?)\s*$/);
+      if (m && m[1].length === level && m[2].trim().toLowerCase() === title) {
+        startLine = i;
+        break;
+      }
+    }
+    if (startLine !== -1) {
+      let endLine = lines.length;
+      for (let i = startLine + 1; i < lines.length; i++) {
+        const m = lines[i].match(/^(#{1,4})\s+/);
+        if (m && m[1].length <= level) {
+          endLine = i;
+          break;
+        }
+      }
+      const before = lines.slice(0, startLine).join('\n').trimEnd();
+      const after = lines.slice(endLine).join('\n').trimStart();
+      const parts = [];
+      if (before) parts.push(before);
+      parts.push(cleanEntry);
+      if (after) parts.push(after);
+      return `${parts.join('\n\n')}\n`;
+    }
+  }
+
+  return `${base}\n\n${cleanEntry}\n`;
+}
+
+/**
  * Creates a brand new Story Bible file without touching existing files
  */
 export async function handleBibleCreate({
   arg = '',
   initialDescription = '',
+  confirmInputFirst = false,
+  entryOnly = false,
   onPhase = null,
   editorContext = null,
   cwd = process.cwd(),
@@ -804,11 +855,13 @@ export async function handleBibleCreate({
       } catch {}
 
       if (fileExists) {
-        if (description) {
+        if (description || confirmInputFirst) {
           return handleBibleEdit({
             arg: filename,
             initialInstructions: description,
             editModeOverride: 'ai',
+            confirmInputFirst,
+            entryOnly,
             onPhase,
             editorContext,
             cwd,
@@ -825,19 +878,24 @@ export async function handleBibleCreate({
         continue;
       }
 
-      if (!description) {
+      if (!description || confirmInputFirst) {
         const ans = await activeUi.promptText({
-          message: `What should story-bible/${filename} document? (Describe topics, factions, or leave empty for template):`,
+          message: `What should story-bible/${filename} document? (Review or refine details before generating):`,
           defaultValue: description,
-          prefill: description ? 'editable' : 'tab',
+          prefill: 'editable',
           multiline: true
         });
         if (isEscapeBack(ans)) {
+          if (confirmInputFirst) return { saved: false, cancelled: true };
           if (arg) return '__back__';
           step = 0;
           continue;
         }
-        description = ans || '';
+        description = (ans || '').trim();
+        if (confirmInputFirst && !description) {
+          activeUi.notify('warn', 'No details provided. Cancelled Story Bible creation.');
+          return { saved: false, cancelled: true };
+        }
       }
       step = 2;
     } else if (step === 2) {
@@ -864,10 +922,10 @@ export async function handleBibleCreate({
           fileContent = await groqClient.chatCompletion({
             model: 'large',
             messages: [
-              { role: 'system', content: CREATE_BIBLE_FILE_SYSTEM_PROMPT },
+              { role: 'system', content: entryOnly ? BIBLE_ENTRY_ONLY_SYSTEM_PROMPT : CREATE_BIBLE_FILE_SYSTEM_PROMPT },
               {
                 role: 'user',
-                content: `Project Title: ${config.projectTitle || 'Novel'}\nWriting Style: ${config.writingStyle || 'Prose'}\n\n${attachedXml ? `${attachedXml}\n\n` : ''}Target File: story-bible/${filename}\nTopic & Requirements:\n${description.trim()}`
+                content: `Project Title: ${config.projectTitle || 'Novel'}\nWriting Style: ${config.writingStyle || 'Prose'}\n\n${attachedXml ? `${attachedXml}\n\n` : ''}Target File: story-bible/${filename}\n${entryOnly ? 'Generate ONLY the requested entry section (starting with ## Heading).' : ''}\nTopic & Requirements:\n${description.trim()}`
               }
             ],
             temperature: 0.7,
@@ -939,6 +997,8 @@ export async function handleBibleEdit({
   arg = '',
   initialInstructions = '',
   editModeOverride = '',
+  confirmInputFirst = false,
+  entryOnly = false,
   onPhase = null,
   editorContext = null,
   cwd = process.cwd(),
@@ -999,10 +1059,12 @@ export async function handleBibleEdit({
       }
 
       if (!fileExists) {
-        if (instructions) {
+        if (instructions || confirmInputFirst) {
           return handleBibleCreate({
             arg: filename,
             initialDescription: instructions,
+            confirmInputFirst,
+            entryOnly,
             onPhase,
             editorContext,
             cwd,
@@ -1019,9 +1081,9 @@ export async function handleBibleEdit({
         continue;
       }
 
-      if (editModeOverride === 'ai' && instructions) {
+      if (editModeOverride === 'ai' && (instructions || confirmInputFirst)) {
         editMode = 'ai';
-        step = 3;
+        step = confirmInputFirst ? 2 : 3;
         continue;
       }
 
@@ -1088,27 +1150,31 @@ export async function handleBibleEdit({
           } catch (err) {
             syncSpinner.fail(`Sync error: ${err.message}`);
           }
+          return { saved: true, path: `story-bible/${filename}` };
         }
-        return;
+        return { saved: false, cancelled: true };
       }
 
       step = 2;
     } else if (step === 2) {
       const ans = await activeUi.promptText({
-        message: `What additions, lore updates, or adjustments would you like to make to ${filename}?`,
+        message: entryOnly
+          ? `Describe the new or updated entry for story-bible/${filename} (review/edit before generating):`
+          : `What additions, lore updates, or adjustments would you like to make to ${filename}?`,
         defaultValue: instructions,
-        prefill: instructions ? 'editable' : 'tab',
+        prefill: 'editable',
         multiline: true
       });
 
       if (isEscapeBack(ans)) {
+        if (confirmInputFirst) return { saved: false, cancelled: true };
         step = 1;
         continue;
       }
 
       if (!ans || !ans.trim()) {
         activeUi.notify('warn', 'No instructions provided. Keeping original file untouched.');
-        return;
+        return { saved: false, cancelled: true };
       }
 
       instructions = ans.trim();
@@ -1139,38 +1205,55 @@ export async function handleBibleEdit({
         let updatedContent = '';
 
         try {
-          const messages = [
-            { role: 'system', content: EDIT_BIBLE_FILE_SYSTEM_PROMPT },
-            {
-              role: 'user',
-              content: `Project Title: ${config.projectTitle || 'Novel'}\nFile: story-bible/${filename}\n\n${attachedXml ? `${attachedXml}\n\n` : ''}EXISTING CANON CONTENT (PRESERVE ALL EXISTING FACTS & PARAGRAPHS):\n${existingContent}\n\nAUTHOR REQUESTED UPDATE (INTEGRATE SEAMLESSLY WITHOUT RUINING EXISTING CONTENT):\n${instructions}${currentFeedback ? `\n\nREVISION FEEDBACK:\n${currentFeedback}` : ''}`
-            }
-          ];
+          const messages = entryOnly
+            ? [
+                { role: 'system', content: BIBLE_ENTRY_ONLY_SYSTEM_PROMPT },
+                {
+                  role: 'user',
+                  content: `Project Title: ${config.projectTitle || 'Novel'}\nTarget File: story-bible/${filename}\n\n${attachedXml ? `${attachedXml}\n\n` : ''}EXISTING CANON CONTEXT (for consistency only — do NOT repeat other entries):\n${existingContent.slice(0, 8000)}\n\nAUTHOR REQUESTED NEW/UPDATED ENTRY:\n${instructions}${currentFeedback ? `\n\nREVISION FEEDBACK:\n${currentFeedback}` : ''}\n\nOutput ONLY the single new or updated entry section starting with \`## <Entry Name>\`.`
+                }
+              ]
+            : [
+                { role: 'system', content: EDIT_BIBLE_FILE_SYSTEM_PROMPT },
+                {
+                  role: 'user',
+                  content: `Project Title: ${config.projectTitle || 'Novel'}\nFile: story-bible/${filename}\n\n${attachedXml ? `${attachedXml}\n\n` : ''}EXISTING CANON CONTENT (PRESERVE ALL EXISTING FACTS & PARAGRAPHS):\n${existingContent}\n\nAUTHOR REQUESTED UPDATE (INTEGRATE SEAMLESSLY WITHOUT RUINING EXISTING CONTENT):\n${instructions}${currentFeedback ? `\n\nREVISION FEEDBACK:\n${currentFeedback}` : ''}`
+                }
+              ];
 
           updatedContent = await groqClient.chatCompletion({
             model: 'large',
             messages,
             temperature: 0.5,
             sessionId: 'bible_edit',
-            workflow: 'EDIT_BIBLE_FILE',
+            workflow: entryOnly ? 'CREATE_BIBLE_ENTRY' : 'EDIT_BIBLE_FILE',
             signal: activeUi.signal
           });
 
-          spinner.succeed(`Generated updated draft for story-bible/${filename}`);
+          spinner.succeed(
+            entryOnly
+              ? `Generated entry draft for story-bible/${filename}`
+              : `Generated updated draft for story-bible/${filename}`
+          );
           groqClient?.quotaManager?.recordGenerationEnd?.();
         } catch (err) {
           spinner.fail(`Failed to update: ${err.message}`);
-          return;
+          return { saved: false, error: err.message };
         }
 
-        activeUi.printPreview(`--- Updated Preview: story-bible/${filename} ---`, updatedContent);
+        activeUi.printPreview(
+          entryOnly
+            ? `--- Entry Preview for story-bible/${filename} ---`
+            : `--- Updated Preview: story-bible/${filename} ---`,
+          updatedContent
+        );
         onPhase?.('review');
 
         const review = await activeUi.reviewDraft({
           draftContent: updatedContent,
-          previousContent: existingContent,
+          ...(entryOnly ? {} : { previousContent: existingContent }),
           targetPath: `story-bible/${filename}`,
-          itemLabel: `updated story-bible/${filename}`,
+          itemLabel: entryOnly ? `new/updated entry for story-bible/${filename}` : `updated story-bible/${filename}`,
           allowPause: false,
           preferredEditor: config.editor,
           quotaManager: groqClient?.quotaManager,
@@ -1193,7 +1276,10 @@ export async function handleBibleEdit({
           if (backupPath) {
             activeUi.emitMeta('backup', { relativePath: path.relative(cwd, backupPath) });
           }
-          await fs.writeFile(filePath, review.content.trim() + '\n', 'utf8');
+          const finalContent = entryOnly
+            ? mergeBibleEntryIntoFile(existingContent, review.content)
+            : review.content.trim() + '\n';
+          await fs.writeFile(filePath, finalContent, 'utf8');
           activeUi.notify('success', `\nSuccessfully updated story-bible/${filename} without ruining previous lore!`);
           activeUi.emitMeta('files_changed', { paths: [`story-bible/${filename}`] });
 
@@ -1204,8 +1290,9 @@ export async function handleBibleEdit({
           } catch (err) {
             syncSpinner.fail(`Sync error: ${err.message}`);
           }
+          return { saved: true, path: `story-bible/${filename}` };
         }
-        return;
+        return { saved: false, cancelled: true };
       }
     }
   }

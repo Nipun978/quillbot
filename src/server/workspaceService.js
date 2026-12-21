@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { createBackup } from '../config/backupManager.js';
@@ -6,8 +7,54 @@ import { loadState } from '../config/stateManager.js';
 import { isIntendedFreeTierFile } from '../rag/fileSync.js';
 import { parseBeatsFromPlan, parseChapterPlanHeader, parseChapterBeats } from '../workflows/writeChapter.js';
 
-const BLOCKED_PATH_PREFIXES = ['.git', 'node_modules', '.quillbot/index'];
+const BLOCKED_PATH_PREFIXES = ['.git', 'node_modules', '.quillbot/index', '.quillbot/backups'];
 const PROTECTED_WRITE_FILES = new Set(['.quillbot/config.json', '.quillbot/state.json']);
+const fileMetaCache = new Map();
+
+function isBlockedSecretFile(lowerNormalized = '') {
+  const base = path.posix.basename(lowerNormalized);
+  return base === '.env' || base.startsWith('.env.');
+}
+
+function isRealPathInside(realRoot, realTarget) {
+  const rel = path.relative(realRoot, realTarget);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+/**
+ * Verifies that fullPath (or its nearest existing ancestor when creating new files)
+ * stays strictly inside cwd after symlink resolution.
+ */
+export async function assertRealPathInsideRoot(cwd, fullPath) {
+  const root = path.resolve(cwd);
+  let realRoot;
+  try {
+    realRoot = await fs.realpath(root);
+  } catch {
+    realRoot = root;
+  }
+
+  let candidate = path.resolve(fullPath);
+  while (true) {
+    try {
+      const realCandidate = await fs.realpath(candidate);
+      if (!isRealPathInside(realRoot, realCandidate)) {
+        throw new Error('Resolved path escapes workspace root via symlink.');
+      }
+      return realCandidate;
+    } catch (err) {
+      if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+        const parent = path.dirname(candidate);
+        if (parent === candidate) {
+          throw new Error('Resolved path escapes workspace root.');
+        }
+        candidate = parent;
+        continue;
+      }
+      throw err;
+    }
+  }
+}
 
 export function normalizeRelPath(relPath = '') {
   return String(relPath || '')
@@ -18,7 +65,7 @@ export function normalizeRelPath(relPath = '') {
 
 /**
  * Resolves a workspace-relative path safely inside cwd, preventing directory traversal
- * and blocking protected git/index/secret config paths.
+ * and blocking protected git/index/secret config paths (case-insensitive for Windows).
  */
 export function resolveSafeWorkspacePath(cwd, relPath, { forWrite = false } = {}) {
   const normalized = normalizeRelPath(relPath);
@@ -29,22 +76,53 @@ export function resolveSafeWorkspacePath(cwd, relPath, { forWrite = false } = {}
   if (segments.some((s) => s === '..' || s === '.')) {
     throw new Error('Path traversal is not permitted.');
   }
+  const lowerNormalized = normalized.toLowerCase();
+  if (isBlockedSecretFile(lowerNormalized)) {
+    throw new Error('Access to secret environment file is denied.');
+  }
   for (const blocked of BLOCKED_PATH_PREFIXES) {
-    if (normalized === blocked || normalized.startsWith(`${blocked}/`)) {
+    const blockedLower = blocked.toLowerCase();
+    if (lowerNormalized === blockedLower || lowerNormalized.startsWith(`${blockedLower}/`)) {
       throw new Error(`Access to protected path "${blocked}" is denied.`);
     }
   }
-  if (normalized.startsWith('.quillbot/.corrupted_index')) {
+  if (lowerNormalized.startsWith('.quillbot/.corrupted_index')) {
     throw new Error('Access to internal index directory is denied.');
   }
-  if (forWrite && PROTECTED_WRITE_FILES.has(normalized)) {
-    throw new Error(`Direct writes to "${normalized}" are blocked; use configuration APIs instead.`);
+  if (PROTECTED_WRITE_FILES.has(lowerNormalized)) {
+    throw new Error(
+      forWrite
+        ? `Direct writes to "${normalized}" are blocked; use configuration APIs instead.`
+        : `Direct read access to "${normalized}" is denied.`
+    );
   }
 
   const root = path.resolve(cwd);
   const fullPath = path.resolve(root, normalized);
   if (fullPath !== root && !fullPath.startsWith(`${root}${path.sep}`)) {
     throw new Error('Resolved path escapes workspace root.');
+  }
+  try {
+    const realRoot = fsSync.realpathSync.native ? fsSync.realpathSync.native(root) : fsSync.realpathSync(root);
+    let candidate = fullPath;
+    while (true) {
+      if (fsSync.existsSync(candidate)) {
+        const realCandidate = fsSync.realpathSync.native
+          ? fsSync.realpathSync.native(candidate)
+          : fsSync.realpathSync(candidate);
+        if (!isRealPathInside(realRoot, realCandidate)) {
+          throw new Error('Resolved path escapes workspace root via symlink.');
+        }
+        break;
+      }
+      const parent = path.dirname(candidate);
+      if (parent === candidate) break;
+      candidate = parent;
+    }
+  } catch (err) {
+    if (err?.message?.includes('escapes workspace root')) {
+      throw err;
+    }
   }
   return { normalized, fullPath };
 }
@@ -149,13 +227,21 @@ async function scanDirectoryTree(dirFullPath, cwd, config, state, { includeHidde
       let wordCount = 0;
       let hash = null;
       if (ext === '.md' || ext === '.txt' || ext === '.json' || ext === '.log') {
-        try {
-          const text = await fs.readFile(fullPath, 'utf8');
-          wordCount = countWords(text);
-          if (ext === '.md' || ext === '.txt') {
-            hash = crypto.createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex');
-          }
-        } catch {}
+        const cached = fileMetaCache.get(fullPath);
+        if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+          wordCount = cached.wordCount;
+          hash = cached.hash;
+        } else {
+          try {
+            const text = await fs.readFile(fullPath, 'utf8');
+            wordCount = countWords(text);
+            if (ext === '.md' || ext === '.txt') {
+              hash = crypto.createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex');
+            }
+            if (fileMetaCache.size > 2000) fileMetaCache.clear();
+            fileMetaCache.set(fullPath, { mtimeMs: stat.mtimeMs, size: stat.size, wordCount, hash });
+          } catch {}
+        }
       }
 
       const { ragStatus, authorityTier } = getRagStatusForFile(relPath, hash, config, state);
@@ -291,6 +377,7 @@ export async function getWorkspaceTree(cwd, config = {}) {
  */
 export async function readWorkspaceFile(cwd, relPath) {
   const { normalized, fullPath } = resolveSafeWorkspacePath(cwd, relPath);
+  await assertRealPathInsideRoot(cwd, fullPath);
   const content = await fs.readFile(fullPath, 'utf8');
   const stat = await fs.stat(fullPath);
 
@@ -340,6 +427,7 @@ export async function readWorkspaceFile(cwd, relPath) {
  */
 export async function writeWorkspaceFile(cwd, relPath, content = '', { skipBackup = false } = {}) {
   const { normalized, fullPath } = resolveSafeWorkspacePath(cwd, relPath, { forWrite: true });
+  await assertRealPathInsideRoot(cwd, fullPath);
   await fs.mkdir(path.dirname(fullPath), { recursive: true });
   const backupPath = skipBackup ? null : await createBackup(fullPath, cwd);
   await fs.writeFile(fullPath, String(content ?? ''), 'utf8');
@@ -358,6 +446,7 @@ export async function writeWorkspaceFile(cwd, relPath, content = '', { skipBacku
  */
 export async function createWorkspaceEntry(cwd, relPath, { type = 'file', content = '' } = {}) {
   const { normalized, fullPath } = resolveSafeWorkspacePath(cwd, relPath, { forWrite: true });
+  await assertRealPathInsideRoot(cwd, fullPath);
   try {
     await fs.access(fullPath);
     throw new Error(`"${normalized}" already exists.`);
@@ -405,6 +494,8 @@ export async function createChapterScaffold(cwd, chapterNum) {
 export async function renameWorkspaceEntry(cwd, oldRelPath, newRelPath) {
   const src = resolveSafeWorkspacePath(cwd, oldRelPath, { forWrite: true });
   const dst = resolveSafeWorkspacePath(cwd, newRelPath, { forWrite: true });
+  await assertRealPathInsideRoot(cwd, src.fullPath);
+  await assertRealPathInsideRoot(cwd, dst.fullPath);
 
   await fs.access(src.fullPath);
   try {
@@ -424,6 +515,7 @@ export async function renameWorkspaceEntry(cwd, oldRelPath, newRelPath) {
  */
 export async function deleteWorkspaceEntry(cwd, relPath, vectorStore = null) {
   const { normalized, fullPath } = resolveSafeWorkspacePath(cwd, relPath, { forWrite: true });
+  await assertRealPathInsideRoot(cwd, fullPath);
   const stat = await fs.stat(fullPath);
   let backupPath = null;
 

@@ -53,9 +53,9 @@ test('LibraryManager creates workspace library, multiple projects, computes stat
     assert.equal(path.basename(p1.projectDir), 'the-salt-cartographer');
     assert.equal(path.basename(p2.projectDir), 'the-salt-cartographer-2');
 
-    // Verify inherited config
+    // Verify config does NOT copy plaintext global key into project config.json (inherited in memory by desktopHost)
     const loaded1 = await loadConfig(p1.projectDir);
-    assert.equal(loaded1.groqApiKey, 'gsk_test_inherited_key');
+    assert.equal(loaded1.groqApiKey, '');
     assert.equal(loaded1.apiTier, 'paid');
     assert.equal(loaded1.cooldownSeconds, 0);
 

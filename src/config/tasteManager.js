@@ -448,7 +448,9 @@ export async function learnFromAuthorChange({
   beforeContent = '',
   afterContent = '',
   feedbackText = '',
-  contextLabel = ''
+  contextLabel = '',
+  signal = null,
+  onRetryWait = undefined
 } = {}) {
   if (config?.generation?.enableTasteLearning === false) {
     return { learned: false, reason: 'disabled' };
@@ -493,7 +495,9 @@ Analyze what the author was trying to achieve, extract generalizable craft lesso
       maxTokens: 1024,
       reasoningEffort: 'low',
       sessionId: 'taste_learning',
-      workflow: 'LEARN_AUTHOR_TASTE'
+      workflow: 'LEARN_AUTHOR_TASTE',
+      ...(signal ? { signal } : {}),
+      ...(onRetryWait !== undefined ? { onRetryWait } : {})
     });
   } catch (err) {
     return { learned: false, reason: 'llm_error', error: err.message };

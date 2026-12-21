@@ -43,12 +43,20 @@ function isTransientNetworkError(err) {
   );
 }
 
-function extractJsonFromText(rawText = '') {
-  let clean = String(rawText || '').trim();
-  if (!clean) return null;
+function stripThinkingTags(rawText = '') {
+  let clean = String(rawText || '');
+  if (!clean) return '';
   if (clean.includes('</think>')) {
-    clean = clean.slice(clean.indexOf('</think>') + 8).trim();
+    clean = clean.slice(clean.indexOf('</think>') + 8);
+  } else if (clean.includes('<think>')) {
+    clean = clean.slice(0, clean.indexOf('<think>'));
   }
+  return clean.trim();
+}
+
+function extractJsonFromText(rawText = '') {
+  let clean = stripThinkingTags(rawText);
+  if (!clean) return null;
   const fenceMatch = clean.match(/```(?:json)?\s*([\s\S]*?)```/i);
   if (fenceMatch) {
     clean = fenceMatch[1].trim();
@@ -140,10 +148,12 @@ export class GroqClient {
 
   async _countdownWait(seconds, model, requestedWait, signal = this.activeSignal) {
     let spinner = null;
-    try {
-      const { createSpinner } = await import('../ui/renderer.js');
-      spinner = createSpinner(`Rate limit reached (429) on ${model}. Groq requested wait: ${requestedWait}s. Retrying in ${seconds}s...`).start();
-    } catch {}
+    if (process.stdout?.isTTY) {
+      try {
+        const { createSpinner } = await import('../ui/renderer.js');
+        spinner = createSpinner(`Rate limit reached (429) on ${model}. Groq requested wait: ${requestedWait}s. Retrying in ${seconds}s...`).start();
+      } catch {}
+    }
 
     for (let s = seconds; s > 0; s--) {
       if (signal?.aborted) {
@@ -164,14 +174,15 @@ export class GroqClient {
   }
 
   _resolveReasoningEffort(resolvedModel, explicitEffort, workflow) {
+    if (!isReasoningModel(resolvedModel)) return undefined;
     if (explicitEffort) return explicitEffort;
-    if (isReasoningModel(resolvedModel) && UTILITY_REASONING_WORKFLOWS.has(workflow)) {
+    if (UTILITY_REASONING_WORKFLOWS.has(workflow)) {
       return 'low';
     }
     return undefined;
   }
 
-  async _waitForTpmIfNeeded(resolvedModel, messages = [], maxTokens = 4096, signal = this.activeSignal) {
+  async _waitForTpmIfNeeded(resolvedModel, messages = [], maxTokens = 4096, signal = this.activeSignal, onRetryWait = this.onRetryWait) {
     if (!this.quotaManager || typeof this.quotaManager.getTpmWaitSeconds !== 'function') return;
     if (this.quotaManager.isPaidTier?.()) return;
     const promptEst = messages.reduce((acc, m) => acc + Math.ceil((String(m?.content || '').length) / 4), 0);
@@ -179,14 +190,14 @@ export class GroqClient {
     const tpmWait = this.quotaManager.getTpmWaitSeconds(resolvedModel, estimatedTokens);
     if (tpmWait <= 0) return;
 
-    if (typeof this.onRetryWait === 'function') {
-      await this.onRetryWait(tpmWait, resolvedModel, tpmWait, 0, signal);
+    if (typeof onRetryWait === 'function') {
+      await onRetryWait(tpmWait, resolvedModel, tpmWait, 0, signal);
     } else {
       await this._countdownWait(tpmWait, resolvedModel, tpmWait, signal);
     }
   }
 
-  async _executeWithRetry(fn, { model, workflow, maxRetries = 3, signal = this.activeSignal }) {
+  async _executeWithRetry(fn, { model, workflow, maxRetries = 3, signal = this.activeSignal, onRetryWait = this.onRetryWait }) {
     let attempt = 0;
     while (true) {
       if (signal?.aborted) {
@@ -260,6 +271,7 @@ export class GroqClient {
     maxTokens = 4096,
     reasoningEffort = undefined,
     signal = null,
+    onRetryWait = undefined,
     sessionId = 'current',
     workflow = 'chatCompletion'
   }) {
@@ -268,9 +280,10 @@ export class GroqClient {
     let effectiveEffort = this._resolveReasoningEffort(resolvedModel, reasoningEffort, workflow);
     let boostedAfterLength = false;
     const effectiveSignal = signal || this.activeSignal;
+    const effectiveOnRetryWait = onRetryWait !== undefined ? onRetryWait : this.onRetryWait;
 
     try {
-      await this._waitForTpmIfNeeded(resolvedModel, messages, effectiveMaxTokens, effectiveSignal);
+      await this._waitForTpmIfNeeded(resolvedModel, messages, effectiveMaxTokens, effectiveSignal, effectiveOnRetryWait);
       return await this._executeWithRetry(async () => {
         while (true) {
           const payload = {
@@ -306,10 +319,10 @@ export class GroqClient {
           const choice = response?.choices?.[0];
           const finishReason = choice?.finish_reason;
           let result = choice?.message?.content || '';
-          if (typeof result === 'string' && result.includes('</think>')) {
-            const afterThink = result.slice(result.indexOf('</think>') + 8).trim();
-            if (afterThink) {
-              result = afterThink;
+          if (typeof result === 'string' && (result.includes('</think>') || result.includes('<think>'))) {
+            const cleaned = stripThinkingTags(result);
+            if (cleaned || result.includes('<think>')) {
+              result = cleaned;
             }
           }
 
@@ -358,6 +371,7 @@ export class GroqClient {
     maxTokens = 4096,
     reasoningEffort = undefined,
     signal = null,
+    onRetryWait = undefined,
     sessionId = 'current',
     workflow = 'jsonCompletion'
   }) {
@@ -368,9 +382,10 @@ export class GroqClient {
     let useResponseFormat = true;
     let retriedWithoutJsonMode = false;
     const effectiveSignal = signal || this.activeSignal;
+    const effectiveOnRetryWait = onRetryWait !== undefined ? onRetryWait : this.onRetryWait;
 
     try {
-      await this._waitForTpmIfNeeded(resolvedModel, messages, effectiveMaxTokens, effectiveSignal);
+      await this._waitForTpmIfNeeded(resolvedModel, messages, effectiveMaxTokens, effectiveSignal, effectiveOnRetryWait);
       return await this._executeWithRetry(async () => {
         while (true) {
           const reqOpts = effectiveSignal ? { signal: effectiveSignal } : undefined;
@@ -411,6 +426,13 @@ export class GroqClient {
                 try {
                   const salvaged = extractJsonFromText(validateInfo.failedGeneration);
                   if (salvaged && typeof salvaged === 'object') {
+                    if (this.quotaManager) {
+                      const errHeaders = apiErr?.headers || apiErr?.response?.headers || null;
+                      await this.quotaManager.recordHeaders(resolvedModel, errHeaders, null, this.cwd);
+                      if (typeof this.onQuotaUpdate === 'function') {
+                        this.onQuotaUpdate(resolvedModel, this.quotaManager.getModelSnapshot(resolvedModel));
+                      }
+                    }
                     await logLlmPayload({
                       cwd: this.cwd,
                       sessionId,
@@ -512,6 +534,7 @@ export class GroqClient {
     maxTokens = 4096,
     reasoningEffort = undefined,
     signal = null,
+    onRetryWait = undefined,
     onChunk = () => {},
     sessionId = 'current',
     workflow = 'streamChatCompletion'
@@ -521,9 +544,10 @@ export class GroqClient {
     let effectiveEffort = this._resolveReasoningEffort(resolvedModel, reasoningEffort, workflow);
     let boostedAfterLength = false;
     const effectiveSignal = signal || this.activeSignal;
+    const effectiveOnRetryWait = onRetryWait !== undefined ? onRetryWait : this.onRetryWait;
 
     try {
-      await this._waitForTpmIfNeeded(resolvedModel, messages, effectiveMaxTokens, effectiveSignal);
+      await this._waitForTpmIfNeeded(resolvedModel, messages, effectiveMaxTokens, effectiveSignal, effectiveOnRetryWait);
       return await this._executeWithRetry(async () => {
         while (true) {
           const reqOpts = effectiveSignal ? { signal: effectiveSignal } : undefined;

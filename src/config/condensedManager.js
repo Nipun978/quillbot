@@ -151,6 +151,15 @@ function cleanCondensedBeatBody(rawText = '', beatNum) {
     .trim();
 }
 
+const chapterSoFarLocks = new Map();
+
+function withChapterSoFarLock(filePath, fn) {
+  const prev = chapterSoFarLocks.get(filePath) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  chapterSoFarLocks.set(filePath, next.catch(() => {}));
+  return next;
+}
+
 async function upsertBeatIntoChapterSoFar({
   chapterNum,
   beatNum,
@@ -161,26 +170,28 @@ async function upsertBeatIntoChapterSoFar({
   await ensureCondensedDirectories(cwd, chapterNum);
   const chapterSoFarPath = getChapterSoFarPath(chapterNum, cwd);
 
-  let currentFile = '';
-  try {
-    currentFile = await fs.readFile(chapterSoFarPath, 'utf8');
-  } catch {
-    currentFile = `# Chapter ${chapterNum} Condensed Continuity\n`;
-  }
+  return withChapterSoFarLock(chapterSoFarPath, async () => {
+    let currentFile = '';
+    try {
+      currentFile = await fs.readFile(chapterSoFarPath, 'utf8');
+    } catch {
+      currentFile = `# Chapter ${chapterNum} Condensed Continuity\n`;
+    }
 
-  const existingBeats = parseCondensedBeats(currentFile);
-  const idx = existingBeats.findIndex((b) => b.num === beatNum);
-  if (idx !== -1) {
-    existingBeats[idx] = { num: beatNum, title: beatTitle || existingBeats[idx].title, text: bodyText.trim() };
-  } else {
-    existingBeats.push({ num: beatNum, title: beatTitle, text: bodyText.trim() });
-  }
+    const existingBeats = parseCondensedBeats(currentFile);
+    const idx = existingBeats.findIndex((b) => b.num === beatNum);
+    if (idx !== -1) {
+      existingBeats[idx] = { num: beatNum, title: beatTitle || existingBeats[idx].title, text: bodyText.trim() };
+    } else {
+      existingBeats.push({ num: beatNum, title: beatTitle, text: bodyText.trim() });
+    }
 
-  const updatedContent = formatCondensedBeatsFile(`Chapter ${chapterNum} Condensed Continuity`, existingBeats);
-  await fs.writeFile(chapterSoFarPath, updatedContent, 'utf8');
+    const updatedContent = formatCondensedBeatsFile(`Chapter ${chapterNum} Condensed Continuity`, existingBeats);
+    await fs.writeFile(chapterSoFarPath, updatedContent, 'utf8');
 
-  const titlePart = beatTitle ? `: ${beatTitle}` : '';
-  return `### Beat ${beatNum}${titlePart}\n${bodyText.trim()}`;
+    const titlePart = beatTitle ? `: ${beatTitle}` : '';
+    return `### Beat ${beatNum}${titlePart}\n${bodyText.trim()}`;
+  });
 }
 
 /**
@@ -732,6 +743,8 @@ export async function condenseChapterProse({
   config = {}
 }) {
   const markerRegex = /<!-- BEAT (\d+) -->/g;
+  const existingEntries = await getCondensedChapterEntries(chapterNum, cwd);
+  const titleByNum = new Map(existingEntries.map((e) => [e.num, e.title]));
   const matches = [...proseContent.matchAll(markerRegex)];
   if (matches.length > 0) {
     for (let i = 0; i < matches.length; i++) {
@@ -742,7 +755,7 @@ export async function condenseChapterProse({
       await saveCondensedBeatProse({
         chapterNum,
         beatNum,
-        beatTitle: `Scene ${beatNum}`,
+        beatTitle: titleByNum.get(beatNum) || `Scene ${beatNum}`,
         proseText: beatProse,
         groqClient,
         cwd,
@@ -750,8 +763,7 @@ export async function condenseChapterProse({
       });
     }
   } else {
-    const existing = await getCondensedChapterEntries(chapterNum, cwd);
-    if (existing.length === 0 && proseContent.trim()) {
+    if (existingEntries.length === 0 && proseContent.trim()) {
       await saveCondensedBeatProse({
         chapterNum,
         beatNum: 1,

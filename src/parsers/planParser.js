@@ -112,7 +112,7 @@ export function parseBeatsFromPlan(planContent) {
     const outlineMatch = cleanBlock.match(/(?:[-*]\s*)?\*\*(?:Beat Outline|Action):\*\*\s*([\s\S]*?)(?=(?:(?:[-*]\s*)?\*\*(?:Author's Notes|Author Notes|Goal\/Hook|Beat Instructions|Instructions|Author's Original Notes):\*\*)|$)/i);
     const notesMatch = cleanBlock.match(/(?:[-*]\s*)?\*\*(?:Author's Notes|Author Notes|Goal\/Hook):\*\*\s*([\s\S]*?)(?=(?:(?:[-*]\s*)?\*\*(?:Beat Instructions|Instructions|Author's Original Notes):\*\*)|$)/i);
     const instrMatch = cleanBlock.match(/(?:[-*]\s*)?\*\*(?:Beat Instructions|Instructions):\*\*\s*([\s\S]*?)(?=(?:(?:[-*]\s*)?\*\*Author's Original Notes:\*\*)|$)/i);
-    const origNotesMatch = cleanBlock.match(/(?:[-*]\s*)?\*\*Author's Original Notes:\*\*\s*([\s\S]*?)$/i);
+    const origNotesMatch = cleanBlock.match(/(?:[-*]\s*)?\*\*Author's Original Notes:\*\*\s*([\s\S]*?)(?=(?:(?:[-*]\s*)?\*\*(?:Characters|Setting|Location|Beat Outline|Action|Author's Notes|Author Notes|Goal\/Hook|Beat Instructions|Instructions):\*\*)|$)/i);
 
     const setting = settingMatch ? settingMatch[1].trim() : '';
     const outline = outlineMatch ? outlineMatch[1].trim() : '';
@@ -217,7 +217,13 @@ export function parseChapterBeats(rawContent = '') {
     const startIdx = matches[i].index + matches[i][0].length;
     const endIdx = (i < matches.length - 1) ? matches[i + 1].index : rawContent.length;
     const prose = rawContent.slice(startIdx, endIdx).trim();
-    beatsMap.set(num, prose);
+    if (beatsMap.has(num)) {
+      const existing = beatsMap.get(num);
+      console.warn(`[planParser] Duplicate <!-- BEAT ${num} --> marker detected; concatenating content to avoid silent loss.`);
+      beatsMap.set(num, existing ? `${existing}\n\n${prose}` : prose);
+    } else {
+      beatsMap.set(num, prose);
+    }
   }
 
   return { header, beatsMap };

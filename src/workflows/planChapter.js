@@ -1544,7 +1544,7 @@ Draft the Chapter Title, Chapter Summary (1-2 paragraphs), and Chapter Instructi
         }
       } catch (err) {
         headerSpinner.fail(`Failed to draft chapter foundation: ${err.message}`);
-        return;
+        return { completed: false, error: err.message, chapterNum };
       }
 
       const headerForReview = upsertChapterOriginalNotes(
@@ -1612,7 +1612,7 @@ Draft the Chapter Title, Chapter Summary (1-2 paragraphs), and Chapter Instructi
         headerFeedback = review.feedback || 'Please refine the chapter summary and tone instructions.';
       } else if (review.action === 'back') {
         activeUi.notify('warn', `\nChapter ${chapterNum} foundation draft discarded.`);
-        return;
+        return { completed: false, cancelled: true, chapterNum };
       }
     }
 
@@ -1649,7 +1649,7 @@ Draft the Chapter Title, Chapter Summary (1-2 paragraphs), and Chapter Instructi
           break;
         }
         activeUi.notify('warn', `\nChapter ${chapterNum} planning cancelled before Beat 1.`);
-        return;
+        return { completed: false, cancelled: true, chapterNum };
       }
 
       savedInputsByBeat.set(currentBeatNum, {
@@ -1817,7 +1817,7 @@ Generate the deterministic, complete scene blueprint for Beat ${currentBeatNum} 
           }
         } catch (err) {
           beatSpinner.fail(`Failed to draft beat plan: ${err.message}`);
-          return;
+          return { completed: false, error: err.message, chapterNum };
         }
 
         const beatDraftForReview = upsertBeatOriginalNotes(
@@ -1876,6 +1876,7 @@ Generate the deterministic, complete scene blueprint for Beat ${currentBeatNum} 
               beatClarifyRes.answeredItems
             );
           }
+          await createBackup(planFile, cwd);
           await fs.writeFile(planFile, currentPlanMarkdown, 'utf8');
           const condenseSpinner = activeUi.spinner(`Condensing Beat ${currentBeatNum} plan with 20B model...`).start();
           try {
@@ -1977,7 +1978,7 @@ Generate the deterministic, complete scene blueprint for Beat ${currentBeatNum} 
             await syncAllFiles({ cwd, vectorStore, embedder, config });
           } catch {}
           activeUi.notify('warn', `\nPlanning paused at Beat ${currentBeatNum}. Progress saved in ${relPlanPath}. Resume with /plan ${chapterNum}`);
-          return;
+          return { completed: false, paused: true, chapterNum, planPath: relPlanPath };
         }
       }
     }
@@ -2052,7 +2053,7 @@ You are editing and improving the existing Chapter ${chapterNum} plan above acco
         }
       } catch (err) {
         planSpinner.fail(`Failed to generate plan: ${err.message}`);
-        return;
+        return { completed: false, error: err.message, chapterNum };
       }
 
       // Preserve chapter-level and per-beat Author's Original Notes deterministically
@@ -2139,7 +2140,7 @@ You are editing and improving the existing Chapter ${chapterNum} plan above acco
         currentFeedback = review.feedback || 'Please refine beat pacing and dramatic turns.';
       } else if (review.action === 'back') {
         activeUi.notify('warn', `\nChapter ${chapterNum} plan draft discarded.`);
-        return;
+        return { completed: false, cancelled: true, chapterNum };
       }
     }
   }

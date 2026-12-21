@@ -141,9 +141,39 @@ export async function openInEditor(initialContent = '', preferredEditor = '') {
   const resumeProtection = suspendStdinProtection();
   let spawnRes;
   try {
-    spawnRes = spawnSync(editor, [tempFile], {
+    const trimmedEditor = String(editor || '').trim();
+    const parseArgs = (str) => {
+      const args = [];
+      let current = '';
+      let quote = null;
+      for (let i = 0; i < str.length; i++) {
+        const ch = str[i];
+        if (quote) {
+          if (ch === quote) {
+            quote = null;
+          } else {
+            current += ch;
+          }
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (/\s/.test(ch)) {
+          if (current) {
+            args.push(current);
+            current = '';
+          }
+        } else {
+          current += ch;
+        }
+      }
+      if (current) args.push(current);
+      return args;
+    };
+    const parts = parseArgs(trimmedEditor);
+    const cmd = parts[0] || (isWin ? 'notepad' : 'nano');
+    const extraArgs = parts.slice(1);
+    spawnRes = spawnSync(cmd, [...extraArgs, tempFile], {
       stdio: 'inherit',
-      shell: isWin
+      shell: false
     });
   } finally {
     resumeProtection();
@@ -263,7 +293,7 @@ export async function promptReviewWorkflow({
   if (quotaManager) {
     try {
       const dash = typeof quotaManager.getDashboardData === 'function'
-        ? await quotaManager.getDashboardData()
+        ? await quotaManager.getDashboardData(quotaManager.cwd)
         : null;
       if (dash) {
         const pct = Number.isFinite(dash.dailyRemainingPct) ? dash.dailyRemainingPct : 100;
@@ -348,7 +378,8 @@ export async function promptReviewWorkflow({
     }
 
     return {
-      action: 'retry',
+      action: 'fix_critic',
+      selectedIssueIndices: selectedIndices,
       content: draftContent,
       feedback: formatCriticFixFeedback(criticIssues, selectedIndices)
     };
@@ -400,7 +431,7 @@ export async function promptReviewWorkflow({
       });
     } catch (err) {
       if (err.name === 'ExitPromptError') {
-        return { action: 'accept', content: draftContent };
+        return { action: 'back', content: draftContent };
       }
       throw err;
     }

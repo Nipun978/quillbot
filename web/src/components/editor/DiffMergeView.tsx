@@ -16,7 +16,7 @@ interface DiffMergeViewProps {
 export function DiffMergeView({
   original,
   modified,
-  theme = 'vesper',
+  theme = 'quillbot-dark',
   editableModified = true,
   onChangeModified
 }: DiffMergeViewProps) {

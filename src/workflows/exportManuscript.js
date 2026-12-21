@@ -9,7 +9,7 @@ import { resolveUiAdapter, isEscapeBack } from '../ui/uiAdapter.js';
  */
 export function extractChapterTitle(planContent = '', chapterNum = 1) {
   if (!planContent) return `Chapter ${chapterNum}`;
-  const match = planContent.match(/^# Chapter \d+:\s*(.+)$/m);
+  const match = planContent.match(/^#\s*Chapter\s+\d+\s*[:\-–—]\s*(.+)$/im);
   if (match && match[1].trim()) {
     return match[1].trim();
   }
@@ -30,13 +30,13 @@ export function cleanChapterProse(rawContent = '', { useSceneBreaks = false } = 
 
   // 2. Separate beats and clean spacing
   const beatParts = cleaned
-    .split(/<!-- BEAT \d+ -->/g)
+    .split(/<!--\s*BEAT\s+\d+\s*-->/gi)
     .map((part) => part.trim())
     .filter(Boolean);
 
   if (beatParts.length === 0) {
     // If no beat markers were present, simply clean whatever prose exists
-    cleaned = cleaned.replace(/<!-- BEAT \d+ -->/g, '').trim();
+    cleaned = cleaned.replace(/<!--\s*BEAT\s+\d+\s*-->/gi, '').trim();
     return cleaned.replace(/\n{3,}/g, '\n\n');
   }
 
@@ -174,8 +174,8 @@ export async function runExportWorkflow({
     currentArg = '';
   }
 
-  const isTxt = Boolean(currentArg && (currentArg.toLowerCase().includes('txt') || currentArg.toLowerCase().includes('--txt')));
-  const useSceneBreaks = Boolean(currentArg && (currentArg.toLowerCase().includes('scene-break') || currentArg.toLowerCase().includes('--scene-breaks')));
+  const isTxt = Boolean(currentArg && /(?:^|\s)(?:--?)?txt(?:\s|$)/i.test(currentArg));
+  const useSceneBreaks = Boolean(currentArg && /(?:^|\s)(?:--?)?scene-breaks?(?:\s|$)/i.test(currentArg));
   const targetChapterNums = parseChapterSelection(currentArg);
 
   const projectDir = path.join(cwd, 'project');
@@ -275,9 +275,17 @@ export async function runExportWorkflow({
   if (targetChapterNums && targetChapterNums.length === 1) {
     fileName = `${sanitized}-chapter-${String(targetChapterNums[0]).padStart(2, '0')}.${ext}`;
   } else if (targetChapterNums && targetChapterNums.length > 1) {
-    const minCh = Math.min(...targetChapterNums);
-    const maxCh = Math.max(...targetChapterNums);
-    fileName = `${sanitized}-chapters-${String(minCh).padStart(2, '0')}-to-${String(maxCh).padStart(2, '0')}.${ext}`;
+    const sortedUnique = Array.from(new Set(targetChapterNums)).sort((a, b) => a - b);
+    const isContiguous = sortedUnique.every((n, idx) => idx === 0 || n === sortedUnique[idx - 1] + 1);
+    if (isContiguous) {
+      const minCh = sortedUnique[0];
+      const maxCh = sortedUnique[sortedUnique.length - 1];
+      fileName = `${sanitized}-chapters-${String(minCh).padStart(2, '0')}-to-${String(maxCh).padStart(2, '0')}.${ext}`;
+    } else if (sortedUnique.length <= 5) {
+      fileName = `${sanitized}-chapters-${sortedUnique.map((n) => String(n).padStart(2, '0')).join('-')}.${ext}`;
+    } else {
+      fileName = `${sanitized}-chapters-selected-${sortedUnique.length}.${ext}`;
+    }
   }
   const outputPath = path.join(exportDir, fileName);
 

@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { AGENT_INTENT_ROUTER_SYSTEM_PROMPT } from '../llm/prompts.js';
 import { loadState } from '../config/stateManager.js';
-import { resolveUiAdapter } from '../ui/uiAdapter.js';
+import { resolveUiAdapter, isEscapeBack } from '../ui/uiAdapter.js';
 import {
   isTrivialGreeting,
   runGeneralQuery,
@@ -525,18 +525,18 @@ export async function runAutonomousAgent({
     return { intent, chapterNum: targetChapter, completed: Boolean(planRes?.completed) };
   }
 
-  // 3. Story Bible Create / Edit (receives @chapter / @plan attachments!)
+  // 3. Story Bible Create / Edit (input-first, entry-only generation & review, receives @chapter / @plan attachments!)
   if (intent === 'bible_create' || intent === 'bible_edit') {
     const instruction = (routed.bibleInstruction || routed.guidance || trimmed).trim();
     const targetFile = routed.bibleFile || pickDefaultBibleFile(instruction, projectSummary.bibleFiles);
     const tracker = new AgentPlanTracker({
       ui: activeUi,
-      title: `${intent === 'bible_create' ? 'Create' : 'Update'} Story Bible: ${targetFile}`,
+      title: `${intent === 'bible_create' ? 'Create' : 'Add / Update'} Entry in story-bible/${targetFile}`,
       intent,
       summary: routed.summary || `Update story-bible/${targetFile}`,
       steps: [
-        { id: 'draft', label: `Draft update for story-bible/${targetFile}`, status: 'in_progress' },
-        { id: 'approve', label: 'Human verification & save with backup + RAG sync', status: 'pending' }
+        { id: 'draft', label: `Confirm input & draft entry only for story-bible/${targetFile}`, status: 'waiting_approval' },
+        { id: 'approve', label: 'Review entry only & merge safely with backup + RAG sync', status: 'pending' }
       ]
     });
 
@@ -551,6 +551,8 @@ export async function runAutonomousAgent({
       bibleRes = await handleBibleCreate({
         arg: targetFile,
         initialDescription: instruction,
+        confirmInputFirst: true,
+        entryOnly: true,
         onPhase,
         editorContext: scopedEditorContext,
         cwd,
@@ -565,6 +567,8 @@ export async function runAutonomousAgent({
         arg: targetFile,
         initialInstructions: instruction,
         editModeOverride: 'ai',
+        confirmInputFirst: true,
+        entryOnly: true,
         onPhase,
         editorContext: scopedEditorContext,
         cwd,
@@ -575,23 +579,39 @@ export async function runAutonomousAgent({
         ui: activeUi
       });
     }
-    tracker.setStep('draft', 'done');
-    tracker.setStep('approve', bibleRes?.saved === false ? 'failed' : 'done');
-    return { intent, bibleFile: targetFile, completed: bibleRes?.saved !== false };
+    tracker.setStep('draft', bibleRes?.cancelled ? 'skipped' : 'done');
+    tracker.setStep('approve', bibleRes?.saved === false ? (bibleRes?.cancelled ? 'skipped' : 'failed') : 'done');
+    return { intent, bibleFile: targetFile, completed: Boolean(bibleRes?.saved) };
   }
 
-  // 4. Export Manuscript
+  // 4. Export Manuscript (input-first confirmation of scope & format)
   if (intent === 'export_manuscript') {
-    const exportArg = (routed.exportArg || 'all').trim();
+    let exportArg = (routed.exportArg || 'all').trim();
     const tracker = new AgentPlanTracker({
       ui: activeUi,
       title: `Export Manuscript (${exportArg})`,
       intent,
       summary: routed.summary || `Export chapters (${exportArg})`,
       steps: [
-        { id: 'export', label: `Compile clean manuscript (${exportArg})`, status: 'in_progress' }
+        { id: 'confirm', label: 'Confirm export scope & format (e.g. all, 1-3 txt --scene-breaks)', status: 'waiting_approval' },
+        { id: 'export', label: 'Compile clean manuscript', status: 'pending' }
       ]
     });
+    if (activeUi.isInteractive) {
+      const confirmed = await activeUi.promptText({
+        message: 'Confirm export scope & format (e.g. "all", "1-3", "2 txt", "all --scene-breaks"):',
+        defaultValue: exportArg,
+        prefill: 'editable'
+      });
+      if (isEscapeBack(confirmed)) {
+        tracker.setStep('confirm', 'skipped', 'Cancelled');
+        tracker.setStep('export', 'skipped');
+        return { intent, completed: false, cancelled: true };
+      }
+      exportArg = (confirmed || exportArg).trim() || 'all';
+    }
+    tracker.setStep('confirm', 'done', exportArg);
+    tracker.setStep('export', 'in_progress', exportArg);
     const exportRes = await runExportWorkflow({
       arg: exportArg,
       cwd,
@@ -607,17 +627,45 @@ export async function runAutonomousAgent({
     return { intent, exportRes, completed: Boolean(exportRes) };
   }
 
-  // 5. Initialize Story Bible
+  // 5. Initialize Story Bible (input-first confirmation of synopsis)
   if (intent === 'init_project') {
+    let initSynopsis = (routed.synopsis || trimmed).trim();
+    const tracker = new AgentPlanTracker({
+      ui: activeUi,
+      title: 'Initialize Story Bible',
+      intent,
+      summary: routed.summary || 'Confirm synopsis and initialize Story Bible',
+      steps: [
+        { id: 'confirm', label: 'Confirm or refine story synopsis', status: 'waiting_approval' },
+        { id: 'init', label: 'Run Story Bible initialization workflow', status: 'pending' }
+      ]
+    });
+    if (activeUi.isInteractive) {
+      const confirmed = await activeUi.promptText({
+        message: 'Confirm or refine your story synopsis before generating the Story Bible:',
+        defaultValue: initSynopsis,
+        prefill: 'editable',
+        multiline: true
+      });
+      if (isEscapeBack(confirmed) || !String(confirmed || '').trim()) {
+        tracker.setStep('confirm', 'skipped', 'Cancelled');
+        tracker.setStep('init', 'skipped');
+        return { intent, completed: false, cancelled: true };
+      }
+      initSynopsis = String(confirmed).trim();
+    }
+    tracker.setStep('confirm', 'done');
+    tracker.setStep('init', 'in_progress');
     await runInitProjectWorkflow({
       cwd,
       groqClient,
       vectorStore,
       embedder,
       config,
-      synopsis: (routed.synopsis || trimmed).trim(),
+      synopsis: initSynopsis,
       ui: activeUi
     });
+    tracker.setStep('init', 'done');
     return { intent, completed: true };
   }
 

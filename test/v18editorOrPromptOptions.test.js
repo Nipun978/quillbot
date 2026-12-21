@@ -79,7 +79,7 @@ Atmospheric and grounded.
         }
       },
       vectorStore: fakeVectorStore,
-      embedder: { embedQuery: async () => [0.1, 0.2] },
+      embedder: { embedQuery: async () => [0.1, 0.2], embedTexts: async (texts) => texts.map(() => [0.1, 0.2]) },
       reranker: { rerank: async ({ candidates }) => candidates || [] },
       config: { editor: 'notepad', models: { large: 'openai/gpt-oss-120b', small: 'openai/gpt-oss-20b' } }
     });
@@ -168,7 +168,7 @@ test('2. Prose Edit: Editing an existing written beat commits prose, condenses w
         hybridSearch: async () => [],
         syncFile: async () => {}
       },
-      embedder: { embedQuery: async () => [0.1, 0.2] },
+      embedder: { embedQuery: async () => [0.1, 0.2], embedTexts: async (texts) => texts.map(() => [0.1, 0.2]) },
       reranker: { rerank: async () => [] },
       config: {
         editor: 'notepad',

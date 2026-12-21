@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  BookOpen,
   Check,
   ChevronDown,
   Download,
@@ -12,6 +11,7 @@ import {
   Settings,
   Sun
 } from 'lucide-react';
+import quillbotIcon from '../../assets/quillbot-icon.png';
 import { THEME_OPTIONS, isDarkTheme, type LibraryProjectSummary, type ThemeMode } from '../../types/ide';
 
 interface TopBarProps {
@@ -69,8 +69,6 @@ export function TopBar({
   }, [themeMenuOpen, projectMenuOpen]);
 
   const activeMeta = THEME_OPTIONS.find((t) => t.id === theme) || THEME_OPTIONS[0];
-  const darkThemes = THEME_OPTIONS.filter((t) => t.group === 'dark');
-  const lightThemes = THEME_OPTIONS.filter((t) => t.group === 'light');
 
   return (
     <header
@@ -101,12 +99,11 @@ export function TopBar({
               <FolderKanban className="w-4 h-4" />
             </button>
           )}
-          <span
-            className="w-6 h-6 rounded-md flex items-center justify-center font-bold text-xs shadow-sm shrink-0"
-            style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
-          >
-            <BookOpen className="w-3.5 h-3.5" />
-          </span>
+          <img
+            src={quillbotIcon}
+            alt="Quillbot"
+            className="w-6 h-6 rounded-md shadow-sm shrink-0 object-cover"
+          />
           {isDesktop && onSwitchProject && projects.length > 0 ? (
             <div className="relative min-w-0" ref={projectMenuRef}>
               <button
@@ -221,88 +218,44 @@ export function TopBar({
 
           {themeMenuOpen && (
             <div
-              className="absolute right-0 top-9 w-60 rounded-lg border shadow-2xl p-1.5 z-50 text-xs space-y-2"
+              className="absolute right-0 top-9 w-52 rounded-lg border shadow-2xl p-1.5 z-50 text-xs space-y-0.5"
               style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
             >
-              <div>
-                <div
-                  className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider"
-                  style={{ color: 'var(--text-muted)' }}
-                >
-                  Dark Themes
-                </div>
-                <div className="space-y-0.5">
-                  {darkThemes.map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => {
-                        onChangeTheme(opt.id);
-                        setThemeMenuOpen(false);
-                      }}
-                      className="w-full px-2 py-1.5 rounded flex items-center justify-between text-left hover:bg-[var(--bg-hover)]"
-                      style={{
-                        background: theme === opt.id ? 'var(--accent-soft)' : 'transparent',
-                        color: 'var(--text-primary)'
-                      }}
-                    >
-                      <span className="flex items-center gap-2">
-                        <span className="flex items-center -space-x-1">
-                          {opt.swatches.map((hex, i) => (
-                            <span
-                              key={i}
-                              className="w-2.5 h-2.5 rounded-full border border-black/30"
-                              style={{ background: hex }}
-                            />
-                          ))}
-                        </span>
-                        <span>{opt.label}</span>
-                      </span>
-                      {theme === opt.id && <Check className="w-3.5 h-3.5" style={{ color: 'var(--accent-hover)' }} />}
-                    </button>
-                  ))}
-                </div>
+              <div
+                className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                Theme
               </div>
-
-              <div className="border-t pt-1.5" style={{ borderColor: 'var(--border)' }}>
-                <div
-                  className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider"
-                  style={{ color: 'var(--text-muted)' }}
+              {THEME_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    onChangeTheme(opt.id);
+                    setThemeMenuOpen(false);
+                  }}
+                  className="w-full px-2 py-1.5 rounded flex items-center justify-between text-left hover:bg-[var(--bg-hover)]"
+                  style={{
+                    background: theme === opt.id ? 'var(--accent-soft)' : 'transparent',
+                    color: 'var(--text-primary)'
+                  }}
                 >
-                  Light Themes
-                </div>
-                <div className="space-y-0.5">
-                  {lightThemes.map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => {
-                        onChangeTheme(opt.id);
-                        setThemeMenuOpen(false);
-                      }}
-                      className="w-full px-2 py-1.5 rounded flex items-center justify-between text-left hover:bg-[var(--bg-hover)]"
-                      style={{
-                        background: theme === opt.id ? 'var(--accent-soft)' : 'transparent',
-                        color: 'var(--text-primary)'
-                      }}
-                    >
-                      <span className="flex items-center gap-2">
-                        <span className="flex items-center -space-x-1">
-                          {opt.swatches.map((hex, i) => (
-                            <span
-                              key={i}
-                              className="w-2.5 h-2.5 rounded-full border border-black/20"
-                              style={{ background: hex }}
-                            />
-                          ))}
-                        </span>
-                        <span>{opt.label}</span>
-                      </span>
-                      {theme === opt.id && <Check className="w-3.5 h-3.5" style={{ color: 'var(--accent-hover)' }} />}
-                    </button>
-                  ))}
-                </div>
-              </div>
+                  <span className="flex items-center gap-2">
+                    <span className="flex items-center -space-x-1">
+                      {opt.swatches.map((hex, i) => (
+                        <span
+                          key={i}
+                          className="w-2.5 h-2.5 rounded-full border border-black/25"
+                          style={{ background: hex }}
+                        />
+                      ))}
+                    </span>
+                    <span>{opt.label}</span>
+                  </span>
+                  {theme === opt.id && <Check className="w-3.5 h-3.5" style={{ color: 'var(--accent-hover)' }} />}
+                </button>
+              ))}
             </div>
           )}
         </div>

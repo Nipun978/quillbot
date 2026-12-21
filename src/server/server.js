@@ -21,6 +21,7 @@ import { runPlanChapterWorkflow } from '../workflows/planChapter.js';
 import { runWriteChapterWorkflow } from '../workflows/writeChapter.js';
 import { runExportWorkflow } from '../workflows/exportManuscript.js';
 import { runAutonomousAgent } from '../workflows/autonomousAgent.js';
+import { runInlineProseAssist } from '../workflows/inlineAssist.js';
 import { WebUiAdapter } from './webUiAdapter.js';
 import {
   ensureAuthorTasteFile,
@@ -113,6 +114,7 @@ export function createIdeServer({
         const { fullPath } = resolveSafeWorkspacePath(cwd, relPath);
         const latestContent = await fs.readFile(fullPath, 'utf8');
         const baselineContent = lastAnalyzedContentMap.get(relPath) ?? '';
+        const bgController = new AbortController();
         const res = await learnFromAuthorChange({
           cwd,
           groqClient,
@@ -124,7 +126,9 @@ export function createIdeServer({
           scope: 'writing',
           beforeContent: baselineContent,
           afterContent: latestContent,
-          contextLabel: relPath
+          contextLabel: relPath,
+          signal: bgController.signal,
+          onRetryWait: null
         });
         if (res.learned) {
           lastAnalyzedContentMap.set(relPath, latestContent);
@@ -264,6 +268,12 @@ export function createIdeServer({
     res.json({ ok: true });
   });
 
+  if (standalone) {
+    app.get('/api/desktop/state', (_req, res) => {
+      res.json({ isDesktop: false, standalone: true });
+    });
+  }
+
   app.get('/api/bootstrap', asyncRoute(async (_req, res) => {
     res.json(await buildBootstrapPayload());
   }));
@@ -279,7 +289,12 @@ export function createIdeServer({
   }));
 
   app.get('/api/config/api-key', (_req, res) => {
-    res.json({ groqApiKey: activeConfig?.groqApiKey || '' });
+    const masked = maskConfigForUi(activeConfig || {});
+    res.json({
+      groqApiKey: '',
+      hasGroqApiKey: Boolean(masked.hasGroqApiKey),
+      maskedGroqApiKey: masked.maskedGroqApiKey || ''
+    });
   });
 
   app.post('/api/onboarding/probe', asyncRoute(async (req, res) => {
@@ -395,8 +410,17 @@ export function createIdeServer({
   app.patch('/api/file/rename', asyncRoute(async (req, res) => {
     const { oldPath, newPath } = req.body || {};
     const renamed = await renameWorkspaceEntry(cwd, oldPath, newPath);
-    if (vectorStore && typeof vectorStore.deleteBySourcePath === 'function') {
-      await vectorStore.deleteBySourcePath(renamed.oldPath);
+    if (vectorStore) {
+      let isDir = false;
+      try {
+        const { fullPath } = resolveSafeWorkspacePath(cwd, renamed.newPath);
+        isDir = (await fs.stat(fullPath)).isDirectory();
+      } catch {}
+      if (isDir && typeof vectorStore.deleteBySourcePrefix === 'function') {
+        await vectorStore.deleteBySourcePrefix(renamed.oldPath);
+      } else if (typeof vectorStore.deleteBySourcePath === 'function') {
+        await vectorStore.deleteBySourcePath(renamed.oldPath);
+      }
     }
     broadcast('workspace:filesChanged', { paths: [renamed.oldPath, renamed.newPath], source: 'api' });
     performSync('rename').catch(() => {});
@@ -440,6 +464,50 @@ export function createIdeServer({
     res.json(result);
   }));
 
+  app.post('/api/editor/assist', asyncRoute(async (req, res) => {
+    const {
+      mode,
+      path: chapterPath,
+      content = '',
+      selectionStart = 0,
+      selectionEnd = 0,
+      selectedText = '',
+      instruction = '',
+      currentDraft = '',
+      round = 1
+    } = req.body || {};
+
+    const result = await runInlineProseAssist({
+      mode,
+      chapterPath,
+      fullContent: content,
+      selectionStart,
+      selectionEnd,
+      selectedText,
+      instruction,
+      currentDraft,
+      round,
+      cwd,
+      groqClient,
+      vectorStore,
+      embedder,
+      reranker,
+      config: activeConfig
+    });
+
+    if (groqClient?.quotaManager?.getDashboardData) {
+      try {
+        const quota = await groqClient.quotaManager.getDashboardData(cwd);
+        broadcast('quota:updated', {
+          model: activeConfig?.models?.large || 'openai/gpt-oss-120b',
+          quota
+        });
+      } catch {}
+    }
+
+    res.json(result);
+  }));
+
   app.get('/api/sessions', asyncRoute(async (_req, res) => {
     const current = conversationMgr?.getCurrentSessionState ? conversationMgr.getCurrentSessionState() : null;
     const archived = conversationMgr?.listArchivedSessions ? await conversationMgr.listArchivedSessions() : [];
@@ -452,16 +520,21 @@ export function createIdeServer({
     try {
       running.adapter?.abort();
     } catch {}
+    let finished = false;
     if (running.promise) {
-      await Promise.race([
-        running.promise.catch(() => {}),
-        new Promise((resolve) => setTimeout(resolve, 1500))
+      const sentinel = Symbol('timeout');
+      const raceRes = await Promise.race([
+        running.promise.then(() => true, () => true),
+        new Promise((resolve) => setTimeout(() => resolve(sentinel), 1500))
       ]);
+      finished = raceRes !== sentinel;
+    } else {
+      finished = true;
     }
-    if (activeWorkflow?.sessionId === running.sessionId) {
+    if (finished && activeWorkflow?.sessionId === running.sessionId) {
       activeWorkflow = null;
     }
-    return true;
+    return finished;
   }
 
   app.post('/api/sessions/new', asyncRoute(async (_req, res) => {
@@ -874,11 +947,17 @@ export function createIdeServer({
     const { event, data = {} } = msg || {};
 
     if (event === 'prompt:respond') {
-      activeWorkflow?.adapter?.resolveRequest(data.requestId, data.payload);
+      if (!data.sessionId || data.sessionId === activeWorkflow?.sessionId) {
+        activeWorkflow?.adapter?.resolveRequest(data.requestId, data.payload);
+      }
     } else if (event === 'cooldown:skip') {
-      activeWorkflow?.adapter?.skipCooldown(data.requestId);
+      if (!data.sessionId || data.sessionId === activeWorkflow?.sessionId) {
+        activeWorkflow?.adapter?.skipCooldown(data.requestId);
+      }
     } else if (event === 'workflow:cancel') {
-      activeWorkflow?.adapter?.abort();
+      if (!data.sessionId || data.sessionId === activeWorkflow?.sessionId) {
+        activeWorkflow?.adapter?.abort();
+      }
     } else if (event === 'chat:send') {
       executeInteractiveCommand({
         commandText: data.text,

@@ -238,6 +238,32 @@ async function createMainWindow(startUrl) {
     mainWindow = null;
   });
 
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        shell.openExternal(url).catch(() => {});
+      }
+    } catch {}
+    return { action: 'deny' };
+  });
+
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    try {
+      const allowedOrigin = new URL(startUrl).origin;
+      const targetOrigin = new URL(targetUrl).origin;
+      if (targetOrigin !== allowedOrigin) {
+        event.preventDefault();
+        const parsed = new URL(targetUrl);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          shell.openExternal(targetUrl).catch(() => {});
+        }
+      }
+    } catch {
+      event.preventDefault();
+    }
+  });
+
   await mainWindow.loadURL(startUrl);
 }
 

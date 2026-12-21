@@ -193,7 +193,7 @@ ${formatChunks(tier1Chunks)}
 
 ### 2. PRECEDING SCENE CONTINUITY:
 ${pastChapterSummaries ? `Past Chapter Summaries:\n${pastChapterSummaries}\n` : ''}
-${chapterSummary ? `Current Chapter Summary:\n${chapterSummary}\n` : ''}
+${chapterSummary ? `Current Chapter Summary (whole-chapter background only — do NOT require events from other beats inside Target Beat ${beat?.num}):\n${chapterSummary}\n` : ''}
 ${lastProseSnippet ? `Verbatim Preceding Scene Tail:\n"...${lastProseSnippet}"\n` : '(Opening of chapter)'}
 
 ### 3. CHAPTER & BEAT WRITING INSTRUCTIONS:
@@ -214,10 +214,10 @@ ${beatClarifications ? `Author Beat Clarifications:\n${beatClarifications}\n` : 
 ${beatProse}
 
 Audit the drafted Beat Prose against:
-1. Plan adherence (were planned events, character actions, and planned dialogue lines executed? Note: prose renders dialogue in standard literary novel format, NOT planning tags).
+1. Plan adherence (were planned events, character actions, and planned dialogue lines from the Target Beat Outline executed? Note: prose renders dialogue in standard literary novel format, NOT planning tags. Do NOT flag events that belong to other beats in the Current Chapter Summary or Surrounding Beats.)
 2. Author's Notes & Purpose (was the specific emotional texture, subtext, and creative vision achieved?)
 3. Beat & Chapter Instructions adherence (were pacing, tone, and emotional distance constraints followed?)
-4. Grammar, spelling, and syntax flaws (including robotic/ungrammatical tags like "said personifying" or "said matter-of-fact")
+4. Grammar, spelling, broken/split words (e.g., mid-word line breaks like "Har\n\nin"), and syntax flaws (including robotic/ungrammatical tags like "said personifying" or "said matter-of-fact")
 5. Story Bible canon and scene continuity
 6. Ungrounded physical inventions (check whether the prose manufactured new physical props, unprompted characters, unmentioned room furnishings, or ungrounded physical actions not derived from the plan. Allow natural prose connective tissue).
 
@@ -273,9 +273,11 @@ Return your evaluation strictly as the JSON schema requested in your instruction
       return true;
     });
 
+    const discardedHallucinations = rawIssues.length - issues.length;
+    const onlyDiscardedHallucinations = discardedHallucinations > 0 && issues.length === 0;
     const hasPlanDiscrepancyIssue = issues.some((i) => (i.category || i.type) === 'plan_discrepancy' || (i.category || i.type) === 'raw_dialogue_tags_leaked' || (i.category || i.type) === 'ungrounded_physical_invention');
     const checklist = result.checklist && typeof result.checklist === 'object' ? {
-      planFollowed: hasPlanDiscrepancyIssue ? false : Boolean(result.checklist.planFollowed !== false || !hasPlanDiscrepancyIssue),
+      planFollowed: hasPlanDiscrepancyIssue ? false : (onlyDiscardedHallucinations ? true : Boolean(result.checklist.planFollowed !== false)),
       authorVisionMet: Boolean(result.checklist.authorVisionMet !== false),
       instructionsFollowed: Boolean(result.checklist.instructionsFollowed !== false),
       grammarCorrect: Boolean(result.checklist.grammarCorrect !== false)
@@ -322,8 +324,8 @@ Return your evaluation strictly as the JSON schema requested in your instruction
     }
 
     const allChecklistPassed = Object.values(checklist).every(Boolean);
-    const passed = Boolean(result.passed === true || (issues.length === 0 && allChecklistPassed)) && !leakedMatch;
-    const severity = leakedMatch ? 'major' : (result.severity || (passed ? 'none' : 'minor'));
+    const passed = Boolean((onlyDiscardedHallucinations || result.passed !== false) && issues.length === 0 && allChecklistPassed) && !leakedMatch;
+    const severity = leakedMatch ? 'major' : (passed ? 'none' : (result.severity || 'minor'));
 
     return {
       passed,
@@ -1129,7 +1131,7 @@ ${isRevision ? `Write the revised and improved narrative prose for Beat ${beat.n
 
           if (criticResult.skipped) {
             criticSpinner.warn(`Continuity Critic skipped (${criticResult.skipReason || 'API/JSON error'}) — review manually.`);
-          } else if (criticResult.passed || !criticResult.issues || criticResult.issues.length === 0) {
+          } else if (criticResult.passed && (!criticResult.issues || criticResult.issues.length === 0)) {
             if (criticResult.missingCanon) {
               criticSpinner.warn('Continuity Critic: Passed beat check, but 0 Story Bible canon chunks were retrieved.');
             } else {
@@ -1491,7 +1493,7 @@ export async function runFullChapterEditWorkflow({
       }
     } else {
       await fs.writeFile(chapterFile, review.content.trim() + '\n', 'utf8');
-      await pruneCondensedBeatsNotIn(chapterNum, [], cwd);
+      activeUi.notify('warn', 'No `<!-- BEAT N -->` markers found in updated chapter. Existing condensed beat memory was preserved to prevent data loss.');
     }
     activeUi.notify('success', `\nChapter ${chapterNum} updated in ${relChapterPath}`);
     const tasteRes = await learnFromAuthorChange({
@@ -1739,7 +1741,7 @@ Revise and polish Chapter ${chapterNum} according to the editorial direction. El
         }
       } else {
         await fs.writeFile(chapterFile, review.content.trim() + '\n', 'utf8');
-        await pruneCondensedBeatsNotIn(chapterNum, [], cwd);
+        activeUi.notify('warn', 'No `<!-- BEAT N -->` markers found in revised chapter. Existing condensed beat memory was preserved to prevent data loss.');
       }
       activeUi.notify('success', `\nChapter ${chapterNum} updated in ${relChapterPath}`);
       activeUi.emitMeta('files_changed', { paths: [relChapterPath, relCondensedPath] });

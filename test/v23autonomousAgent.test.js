@@ -342,6 +342,11 @@ test('runAutonomousAgent delivers @chapter attachments to Q&A and Story Bible ed
     const adapter = new WebUiAdapter({
       sessionId: 'mention-test',
       emit: (event, data) => {
+        if (event === 'prompt:request') {
+          setImmediate(() => {
+            adapter.resolveRequest(data.requestId, { value: data.defaultValue || 'Add Captain Lyra from chapter 1.' });
+          });
+        }
         if (event === 'review:request') {
           setImmediate(() => {
             adapter.resolveRequest(data.requestId, { action: 'accept', content: data.draftContent });
@@ -367,9 +372,9 @@ test('runAutonomousAgent delivers @chapter attachments to Q&A and Story Bible ed
       },
       async chatCompletion({ workflow, messages }) {
         if (workflow === 'IMPROVISE_GENERAL_QUERY') return 'Captain Lyra amber sextant';
-        if (workflow === 'EDIT_BIBLE_FILE') {
+        if (workflow === 'EDIT_BIBLE_FILE' || workflow === 'CREATE_BIBLE_ENTRY') {
           bibleEditUserPrompt = messages.find((m) => m.role === 'user')?.content || '';
-          return '# Characters\n\n## Maren\nCartographer.\n\n## Captain Lyra\nCarries an amber sextant.\n';
+          return '## Captain Lyra\nCarries an amber sextant.';
         }
         return '';
       },
