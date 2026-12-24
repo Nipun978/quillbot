@@ -192,6 +192,8 @@ export function getDefaultConfig() {
       continuityTailWords: 350,
       slidingChatWindowTurns: 8,
       enableContinuityCritic: true,
+      enablePlanCritic: true,
+      defaultWriteGranularity: 'full_beat',
       enableTasteLearning: true
     },
     defaultPlanningCreativity: 'balanced',
@@ -243,7 +245,15 @@ export async function loadConfig(cwd = process.cwd()) {
         creativity: 'off',
         enableTasteLearning: parsed.generation?.enableTasteLearning !== undefined
           ? Boolean(parsed.generation.enableTasteLearning)
-          : defaults.generation.enableTasteLearning
+          : defaults.generation.enableTasteLearning,
+        enablePlanCritic: parsed.generation?.enablePlanCritic !== undefined
+          ? Boolean(parsed.generation.enablePlanCritic)
+          : defaults.generation.enablePlanCritic,
+        defaultWriteGranularity: ['full_beat', 'step_by_step', 'skeleton_first'].includes(
+          parsed.generation?.defaultWriteGranularity
+        )
+          ? parsed.generation.defaultWriteGranularity
+          : defaults.generation.defaultWriteGranularity
       }
     };
     if (!config.groqApiKey && process.env.GROQ_API_KEY) {

@@ -25,6 +25,7 @@ interface FileExplorerProps {
   onOpenFile: (relPath: string, jumpBeatNum?: number) => void;
   onCreateFile: (relPath: string) => Promise<void>;
   onCreateChapter: (chapterNum: number) => Promise<void>;
+  onRenameChapter?: (chapterNum: number, newTitle: string) => Promise<void>;
   onRenameEntry: (oldPath: string, newPath: string) => Promise<void>;
   onDeleteEntry: (relPath: string) => Promise<void>;
   onUploadReference: (filename: string, content: string) => Promise<void>;
@@ -92,6 +93,7 @@ export function FileExplorer({
   onOpenFile,
   onCreateFile,
   onCreateChapter,
+  onRenameChapter,
   onRenameEntry,
   onDeleteEntry,
   onUploadReference,
@@ -106,6 +108,9 @@ export function FileExplorer({
   const [newName, setNewName] = useState('');
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
+  const [renamingChapterNum, setRenamingChapterNum] = useState<number | null>(null);
+  const [chapterTitleDraft, setChapterTitleDraft] = useState('');
+  const submittingChapterRenameRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const submittingCreateRef = useRef(false);
   const submittingRenameRef = useRef(false);
@@ -368,51 +373,106 @@ export function FileExplorer({
     });
   };
 
+  const handleConfirmChapterRename = async () => {
+    if (submittingChapterRenameRef.current) return;
+    const chNum = renamingChapterNum;
+    const trimmed = chapterTitleDraft.trim();
+    if (!chNum || !trimmed || !onRenameChapter) {
+      setRenamingChapterNum(null);
+      return;
+    }
+    submittingChapterRenameRef.current = true;
+    try {
+      await onRenameChapter(chNum, trimmed);
+      setRenamingChapterNum(null);
+    } catch (err: any) {
+      window.alert(err?.message || 'Failed to rename chapter');
+    } finally {
+      submittingChapterRenameRef.current = false;
+    }
+  };
+
   const renderChapterCard = (ch: ChapterEntry) => {
     const isExpanded = search.trim() ? true : (expandedChapters[ch.num] ?? ch.num === tree?.activeChapter);
+    const isRenamingCh = renamingChapterNum === ch.num;
 
     return (
       <div key={ch.dirName} className="mb-1">
         <div
-          onClick={() => setExpandedChapters((prev) => ({ ...prev, [ch.num]: !isExpanded }))}
+          onClick={() => {
+            if (isRenamingCh) return;
+            setExpandedChapters((prev) => ({ ...prev, [ch.num]: !isExpanded }));
+          }}
           className="group flex items-center justify-between px-2 py-1 rounded cursor-pointer text-xs hover:bg-[var(--bg-hover)]"
           style={{ color: 'var(--text-primary)' }}
         >
-          <div className="flex items-center gap-1.5 min-w-0">
+          <div className="flex items-center gap-1.5 min-w-0 flex-1">
             {isExpanded ? <ChevronDown className="w-3.5 h-3.5 shrink-0" /> : <ChevronRight className="w-3.5 h-3.5 shrink-0" />}
-            <span className="font-medium truncate">
-              Ch {ch.num}: {ch.title !== `Chapter ${ch.num}` ? ch.title : ch.dirName}
-            </span>
+            {isRenamingCh ? (
+              <input
+                autoFocus
+                value={chapterTitleDraft}
+                onClick={(e) => e.stopPropagation()}
+                onChange={(e) => setChapterTitleDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleConfirmChapterRename();
+                  if (e.key === 'Escape') setRenamingChapterNum(null);
+                }}
+                onBlur={handleConfirmChapterRename}
+                className="w-full min-w-0 px-1.5 py-0.5 rounded border text-xs outline-none"
+                style={{ background: 'var(--bg-input)', borderColor: 'var(--accent)', color: 'var(--text-primary)' }}
+              />
+            ) : (
+              <span className="font-medium truncate">
+                Ch {ch.num}: {ch.title !== `Chapter ${ch.num}` ? ch.title : ch.dirName}
+              </span>
+            )}
           </div>
-          <div className="flex items-center gap-1 ml-1 shrink-0">
-            <span className="text-[10px] tabular-nums shrink-0 group-hover:hidden" style={{ color: 'var(--text-muted)' }}>
-              {ch.proseWords > 0
-                ? `${ch.proseWords} ${ch.proseWords === 1 ? 'word' : 'words'}`
-                : `${ch.plannedBeats.length} ${ch.plannedBeats.length === 1 ? 'beat' : 'beats'}`}
-            </span>
-            <button
-              type="button"
-              title={`Export Chapter ${ch.num}`}
-              onClick={(e) => {
-                e.stopPropagation();
-                onExportChapter(ch.num);
-              }}
-              className="hidden group-hover:inline-flex p-0.5 rounded hover:bg-[var(--bg-elevated)] hover:text-[var(--cyan)]"
-            >
-              <Download className="w-3 h-3" />
-            </button>
-            <button
-              type="button"
-              title={`Delete ${ch.dirName} folder (backs up files)`}
-              onClick={(e) => {
-                e.stopPropagation();
-                handleDelete(ch.path);
-              }}
-              className="hidden group-hover:inline-flex p-0.5 rounded hover:bg-[var(--bg-elevated)] hover:text-red-400"
-            >
-              <Trash2 className="w-3 h-3" />
-            </button>
-          </div>
+          {!isRenamingCh && (
+            <div className="flex items-center gap-1 ml-1 shrink-0">
+              <span className="text-[10px] tabular-nums shrink-0 group-hover:hidden" style={{ color: 'var(--text-muted)' }}>
+                {ch.proseWords > 0
+                  ? `${ch.proseWords} ${ch.proseWords === 1 ? 'word' : 'words'}`
+                  : `${ch.plannedBeats.length} ${ch.plannedBeats.length === 1 ? 'beat' : 'beats'}`}
+              </span>
+              {onRenameChapter && (
+                <button
+                  type="button"
+                  title={`Rename Chapter ${ch.num}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setRenamingChapterNum(ch.num);
+                    setChapterTitleDraft(ch.title !== `Chapter ${ch.num}` ? ch.title : '');
+                  }}
+                  className="hidden group-hover:inline-flex p-0.5 rounded hover:bg-[var(--bg-elevated)] hover:text-[var(--accent-hover)]"
+                >
+                  <Pencil className="w-3 h-3" />
+                </button>
+              )}
+              <button
+                type="button"
+                title={`Export Chapter ${ch.num}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onExportChapter(ch.num);
+                }}
+                className="hidden group-hover:inline-flex p-0.5 rounded hover:bg-[var(--bg-elevated)] hover:text-[var(--cyan)]"
+              >
+                <Download className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                title={`Delete ${ch.dirName} folder (backs up files)`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleDelete(ch.path);
+                }}
+                className="hidden group-hover:inline-flex p-0.5 rounded hover:bg-[var(--bg-elevated)] hover:text-red-400"
+              >
+                <Trash2 className="w-3 h-3" />
+              </button>
+            </div>
+          )}
         </div>
 
         {isExpanded && (

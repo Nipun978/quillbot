@@ -47,6 +47,7 @@ const IMMEDIATE_SLASH_COMMANDS = new Set(['/sync', '/status', '/help', '/new', '
 
 const SLASH_COMMANDS = [
   { cmd: '/write', desc: 'Write or edit chapter beats sequentially or targeted' },
+  { cmd: '/butterfly', desc: 'Audit cross-chapter continuity ripples from a chapter & beat' },
   { cmd: '/plan', desc: 'Plan chapter beats, edit single beat, or add beat' },
   { cmd: '/bible', desc: 'Query, create, edit, list, or save Story Bible lore' },
   { cmd: '/init', desc: 'Seed Story Bible files from synopsis' },
@@ -715,51 +716,33 @@ export function ChatSidebar({
 
       {/* Composer */}
       <div className="p-2.5 border-t space-y-2 shrink-0 relative" style={{ borderColor: 'var(--border)' }}>
-        {/* Compact Quick Actions Strip when conversation has started */}
-        {timeline.length > 0 && (
-          <div className="space-y-1.5">
-            <button
-              type="button"
-              onClick={() => setShowQuickBar((v) => !v)}
-              className="inline-flex items-center gap-1 text-[10px] font-medium px-1.5 py-0.5 rounded border hover:bg-[var(--bg-hover)]"
-              style={{
-                background: 'var(--bg-elevated)',
-                borderColor: 'var(--border)',
-                color: 'var(--text-secondary)'
-              }}
-            >
-              <Sparkles className="w-2.5 h-2.5" style={{ color: 'var(--accent-hover)' }} />
-              <span>Quick Actions</span>
-              {showQuickBar ? <ChevronDown className="w-2.5 h-2.5" /> : <ChevronUp className="w-2.5 h-2.5" />}
-            </button>
-            {showQuickBar && (
-              <div className="flex flex-wrap gap-1">
-                {QUICK_ACTIONS.map((qa) => {
-                  const Icon = qa.icon;
-                  return (
-                    <button
-                      key={qa.id}
-                      type="button"
-                      disabled={isRunning}
-                      onClick={() => {
-                        handleQuickAction(qa);
-                        setShowQuickBar(false);
-                      }}
-                      title={qa.description}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded border text-[10px] hover:bg-[var(--bg-hover)] disabled:opacity-40"
-                      style={{
-                        background: 'var(--bg-elevated)',
-                        borderColor: 'var(--border)',
-                        color: 'var(--text-primary)'
-                      }}
-                    >
-                      <Icon className="w-2.5 h-2.5" style={{ color: 'var(--cyan)' }} />
-                      <span>{qa.shortLabel}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
+        {/* Expanded Quick Actions tray (renders above the single chip row) */}
+        {timeline.length > 0 && showQuickBar && (
+          <div className="flex flex-wrap gap-1">
+            {QUICK_ACTIONS.map((qa) => {
+              const Icon = qa.icon;
+              return (
+                <button
+                  key={qa.id}
+                  type="button"
+                  disabled={isRunning}
+                  onClick={() => {
+                    handleQuickAction(qa);
+                    setShowQuickBar(false);
+                  }}
+                  title={qa.description}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded border text-[10px] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                  style={{
+                    background: 'var(--bg-elevated)',
+                    borderColor: 'var(--border)',
+                    color: 'var(--text-primary)'
+                  }}
+                >
+                  <Icon className="w-2.5 h-2.5" style={{ color: 'var(--cyan)' }} />
+                  <span>{qa.shortLabel}</span>
+                </button>
+              );
+            })}
           </div>
         )}
         {/* Slash Autocomplete Menu */}
@@ -817,8 +800,24 @@ export function ChatSidebar({
           </div>
         )}
 
-        {/* Context Chips */}
+        {/* Context Chips + Inline Quick Actions Toggle */}
         <div className="flex flex-wrap items-center gap-1">
+          {timeline.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowQuickBar((v) => !v)}
+              className="inline-flex items-center gap-1 text-[10px] font-medium px-1.5 py-0.5 rounded border hover:bg-[var(--bg-hover)] shrink-0"
+              style={{
+                background: showQuickBar ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                borderColor: showQuickBar ? 'var(--accent)' : 'var(--border)',
+                color: showQuickBar ? 'var(--accent-hover)' : 'var(--text-secondary)'
+              }}
+            >
+              <Sparkles className="w-2.5 h-2.5" style={{ color: 'var(--accent-hover)' }} />
+              <span>Quick Actions</span>
+              {showQuickBar ? <ChevronDown className="w-2.5 h-2.5" /> : <ChevronUp className="w-2.5 h-2.5" />}
+            </button>
+          )}
           {activeTab && !activeTab.specialKind && (
             <button
               type="button"

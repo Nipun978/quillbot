@@ -284,6 +284,31 @@ export class WebUiAdapter {
     this.emitMeta('agent_plan', planState);
   }
 
+  async confirmPreFlight({
+    title = 'Confirm Action',
+    summary = '',
+    intent = '',
+    targetLabel = '',
+    contextFiles = []
+  }) {
+    const res = await this._awaitClientResponse('prompt:request', {
+      kind: 'preflight',
+      message: stripAnsi(summary || title),
+      title: stripAnsi(title),
+      intent,
+      targetLabel: stripAnsi(targetLabel),
+      contextFiles: Array.isArray(contextFiles) ? contextFiles : [],
+      allowBack: false
+    });
+    if (res?.cancelled) {
+      return { decision: 'cancel' };
+    }
+    const decision = ['proceed', 'adjust', 'question', 'cancel'].includes(res?.decision || res?.value)
+      ? (res.decision || res.value)
+      : 'proceed';
+    return { decision };
+  }
+
   async promptReferenceMaterials({ cwd, vectorStore, embedder, config }) {
     const res = await this._awaitClientResponse('prompt:request', {
       kind: 'references',

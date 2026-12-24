@@ -29,11 +29,63 @@ export class ConversationManager {
       if (!Array.isArray(this.current.timeline)) {
         this.current.timeline = this._turnsToTimelineEntries(this.current.turns);
       }
+      if (!Array.isArray(this.current.workflowLog)) {
+        this.current.workflowLog = [];
+      }
     } catch {
       this.current = this._createNewSession();
       await this.saveCurrent();
     }
     return this;
+  }
+
+  async recordWorkflowEvent({
+    workflow = 'workflow',
+    summary = '',
+    chapterNum = null,
+    beatNum = null,
+    filePath = ''
+  } = {}) {
+    const cleanSummary = String(summary || '').trim();
+    if (!cleanSummary) return null;
+    if (!this.current) await this.init();
+    if (!Array.isArray(this.current.workflowLog)) {
+      this.current.workflowLog = [];
+    }
+    const entry = {
+      id: `wf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: new Date().toISOString(),
+      workflow: String(workflow || 'workflow'),
+      summary: cleanSummary,
+      ...(chapterNum !== null && chapterNum !== undefined ? { chapterNum } : {}),
+      ...(beatNum !== null && beatNum !== undefined ? { beatNum } : {}),
+      ...(filePath ? { filePath } : {})
+    };
+    this.current.workflowLog.push(entry);
+    if (this.current.workflowLog.length > 12) {
+      this.current.workflowLog = this.current.workflowLog.slice(-12);
+    }
+    // Add compact assistant turn so RAG & router retain immediate situational awareness
+    if (!Array.isArray(this.current.turns)) {
+      this.current.turns = [];
+    }
+    this.current.turns.push({
+      role: 'assistant',
+      content: `[Workflow] ${cleanSummary}`,
+      timestamp: entry.timestamp,
+      synthetic: true
+    });
+    const maxWindow = this.config?.generation?.slidingChatWindowTurns || 8;
+    if (this.current.turns.length > maxWindow * 2 + 8) {
+      this.current.turns = this.current.turns.slice(-(maxWindow * 2));
+    }
+    await this.saveCurrent();
+    return entry;
+  }
+
+  getRecentWorkflowEvents(limit = 5) {
+    if (!Array.isArray(this.current?.workflowLog)) return [];
+    return this.current.workflowLog.slice(-Math.max(1, limit));
   }
 
   _turnsToTimelineEntries(turns = []) {
@@ -58,7 +110,8 @@ export class ConversationManager {
       updatedAt: now.toISOString(),
       rollingSummary: '',
       turns: [],
-      timeline: []
+      timeline: [],
+      workflowLog: []
     };
   }
 
@@ -411,7 +464,8 @@ export class ConversationManager {
       updatedAt: this.current.updatedAt,
       rollingSummary: this.current.rollingSummary || '',
       turns,
-      timeline
+      timeline,
+      workflowLog: Array.isArray(this.current.workflowLog) ? this.current.workflowLog : []
     };
   }
 }

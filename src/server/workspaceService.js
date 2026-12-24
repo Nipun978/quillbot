@@ -488,6 +488,61 @@ export async function createChapterScaffold(cwd, chapterNum) {
   return { chapterNum: num, path: relDir };
 }
 
+export async function renameChapterTitle(cwd, chapterNum, rawNewTitle) {
+  const num = Number(chapterNum);
+  if (!Number.isInteger(num) || num < 1) {
+    throw new Error('Chapter number must be a positive integer.');
+  }
+  const newTitle = String(rawNewTitle || '').replace(/\r?\n/g, ' ').trim();
+  if (!newTitle) {
+    throw new Error('Chapter title cannot be empty.');
+  }
+  const padded = String(num).padStart(2, '0');
+  const relPlan = `project/chapter-${padded}/plan.md`;
+  const { fullPath: planFull } = resolveSafeWorkspacePath(cwd, relPlan, { forWrite: true });
+  await assertRealPathInsideRoot(cwd, planFull);
+
+  const changedPaths = [];
+  let planExists = false;
+  let planContent = '';
+  try {
+    planContent = await fs.readFile(planFull, 'utf8');
+    planExists = true;
+  } catch {}
+
+  await fs.mkdir(path.dirname(planFull), { recursive: true });
+  const headingLine = `# Chapter ${num}: ${newTitle}`;
+  let updatedPlan = '';
+  if (planExists) {
+    await createBackup(planFull, cwd);
+    if (/^#\s+Chapter\s+\d+[^\n]*$/m.test(planContent)) {
+      updatedPlan = planContent.replace(/^#\s+Chapter\s+\d+[^\n]*$/m, headingLine);
+    } else if (/^#\s+[^\n]*$/m.test(planContent)) {
+      updatedPlan = planContent.replace(/^#\s+[^\n]*$/m, headingLine);
+    } else {
+      updatedPlan = `${headingLine}\n\n${planContent}`;
+    }
+  } else {
+    updatedPlan = `${headingLine}\n\n## Chapter Summary\n\n## Beats\n`;
+  }
+  await fs.writeFile(planFull, updatedPlan, 'utf8');
+  changedPaths.push(relPlan);
+
+  const relChapter = `project/chapter-${padded}/chapter.md`;
+  try {
+    const { fullPath: chFull } = resolveSafeWorkspacePath(cwd, relChapter, { forWrite: true });
+    const chContent = await fs.readFile(chFull, 'utf8');
+    if (/^#\s+Chapter\s+\d+\s*:[^\n]*$/m.test(chContent)) {
+      await createBackup(chFull, cwd);
+      const updatedCh = chContent.replace(/^#\s+Chapter\s+\d+\s*:[^\n]*$/m, headingLine);
+      await fs.writeFile(chFull, updatedCh, 'utf8');
+      changedPaths.push(relChapter);
+    }
+  } catch {}
+
+  return { chapterNum: num, title: newTitle, changedPaths };
+}
+
 /**
  * Renames or moves a workspace file/folder safely inside cwd.
  */

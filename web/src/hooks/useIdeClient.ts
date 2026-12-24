@@ -2,9 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ArchivedSessionSummary,
   BootstrapState,
+  ButterflyResult,
   ConversationSession,
+  CriticAuditResponse,
   DependencyCheckStatus,
   DesktopState,
+  InlineAssistProgressEvent,
   InlineAssistRequest,
   InlineAssistResponse,
   LibraryProjectSummary,
@@ -138,6 +141,15 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
       apiJson<{ oldPath: string; newPath: string }>('/api/file/rename', {
         method: 'PATCH',
         body: JSON.stringify({ oldPath, newPath })
+      }),
+    []
+  );
+
+  const renameChapter = useCallback(
+    (chapterNum: number, title: string) =>
+      apiJson<{ chapterNum: number; title: string; changedPaths: string[] }>('/api/chapter/rename', {
+        method: 'PATCH',
+        body: JSON.stringify({ chapterNum, title })
       }),
     []
   );
@@ -421,6 +433,162 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
     []
   );
 
+  const runInlineAssistStream = useCallback(
+    async (
+      payload: InlineAssistRequest,
+      onProgress: (evt: InlineAssistProgressEvent) => void,
+      signal?: AbortSignal
+    ): Promise<InlineAssistResponse> => {
+      const res = await fetch('/api/editor/assist', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/x-ndjson'
+        },
+        body: JSON.stringify({ ...payload, stream: true }),
+        signal
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body?.error || `HTTP ${res.status}`);
+      }
+      const reader = res.body?.getReader();
+      if (!reader) {
+        return res.json();
+      }
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let finalResult: InlineAssistResponse | null = null;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const evt = JSON.parse(line) as InlineAssistProgressEvent;
+          onProgress(evt);
+          if (evt.type === 'result' && evt.data) finalResult = evt.data;
+          if (evt.type === 'error') throw new Error(evt.error || 'Inline assist failed.');
+          if (evt.type === 'cancelled') {
+            const err = new Error('Cancelled.');
+            err.name = 'AbortError';
+            throw err;
+          }
+        }
+      }
+      if (!finalResult) throw new Error('Stream ended without a proposal.');
+      return finalResult;
+    },
+    []
+  );
+
+  const runEditorCritic = useCallback(
+    (payload: { path: string; beatNum?: number; content?: string }) =>
+      apiJson<CriticAuditResponse>('/api/editor/critic', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const runButterflyCheckStream = useCallback(
+    async (
+      payload: { chapterNum: number; beatNum: number; fileType?: 'chapter' | 'plan'; beforeContent?: string; afterContent?: string },
+      onProgress?: (evt: { type: string; message?: string; remaining?: number; total?: number }) => void,
+      signal?: AbortSignal
+    ): Promise<ButterflyResult> => {
+      const res = await fetch('/api/butterfly/check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
+        body: JSON.stringify({ ...payload, stream: true }),
+        signal
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body?.error || `HTTP ${res.status}`);
+      }
+      const reader = res.body?.getReader();
+      if (!reader) return res.json();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let finalResult: ButterflyResult | null = null;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const evt = JSON.parse(line);
+          onProgress?.(evt);
+          if (evt.type === 'result' && evt.data) finalResult = evt.data as ButterflyResult;
+          if (evt.type === 'error') throw new Error(evt.error || 'Butterfly check failed.');
+          if (evt.type === 'cancelled') {
+            const err = new Error('Cancelled.');
+            err.name = 'AbortError';
+            throw err;
+          }
+        }
+      }
+      if (!finalResult) throw new Error('Butterfly check ended without results.');
+      return finalResult;
+    },
+    []
+  );
+
+  const saveButterflyReport = useCallback(
+    (payload: ButterflyResult) =>
+      apiJson<{ relativePath: string; fileName: string; markdown: string }>('/api/butterfly/report', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const learnTaste = useCallback(
+    (payload: {
+      path?: string;
+      scope?: 'writing' | 'planning';
+      changeKind?: string;
+      beforeContent?: string;
+      afterContent?: string;
+      feedbackText?: string;
+      contextLabel?: string;
+    }) =>
+      apiJson<any>('/api/taste/learn', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const updateTasteEntry = useCallback(
+    (payload: {
+      lessonId: string;
+      scope: 'writing' | 'planning';
+      intent: string;
+      tasteLesson: string;
+      exactChanges?: Array<{ category: string; before: string; after: string }>;
+    }) =>
+      apiJson<any>('/api/taste/entry', {
+        method: 'PATCH',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const undoTasteLesson = useCallback(
+    (lessonId?: string) =>
+      apiJson<any>('/api/taste/undo', {
+        method: 'POST',
+        body: JSON.stringify({ lessonId })
+      }),
+    []
+  );
+
   return useMemo(() => ({
     wsConnected,
     sendWs,
@@ -433,6 +601,7 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
     createEntry,
     createChapter,
     renameEntry,
+    renameChapter,
     deleteEntry,
     uploadReference,
     triggerSync,
@@ -458,7 +627,14 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
     deleteLibraryProject,
     revealPathInExplorer,
     saveGlobalDefaults,
-    requestInlineAssist
+    requestInlineAssist,
+    runInlineAssistStream,
+    runEditorCritic,
+    runButterflyCheckStream,
+    saveButterflyReport,
+    learnTaste,
+    updateTasteEntry,
+    undoTasteLesson
   }), [
     wsConnected,
     sendWs,
@@ -471,6 +647,7 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
     createEntry,
     createChapter,
     renameEntry,
+    renameChapter,
     deleteEntry,
     uploadReference,
     triggerSync,
@@ -496,7 +673,14 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
     deleteLibraryProject,
     revealPathInExplorer,
     saveGlobalDefaults,
-    requestInlineAssist
+    requestInlineAssist,
+    runInlineAssistStream,
+    runEditorCritic,
+    runButterflyCheckStream,
+    saveButterflyReport,
+    learnTaste,
+    updateTasteEntry,
+    undoTasteLesson
   ]);
 }
 

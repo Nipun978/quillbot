@@ -7,7 +7,7 @@ import { markdown } from '@codemirror/lang-markdown';
 import { syntaxHighlighting, HighlightStyle } from '@codemirror/language';
 import { tags } from '@lezer/highlight';
 import { isDarkTheme, type EditorContextSelection, type SelectionAnchorCoords, type ThemeMode } from '../../types/ide';
-import { markdownTableField, obsidianLivePreviewExtension } from './obsidianLivePreview';
+import { beatActionsFacet, markdownTableField, obsidianLivePreviewExtension } from './obsidianLivePreview';
 
 export interface CodeMirrorEditorHandle {
   scrollToPattern: (regex: RegExp) => void;
@@ -79,6 +79,8 @@ interface CodeMirrorEditorProps {
   onSelectionCoords?: (coords: SelectionAnchorCoords | null) => void;
   onQuickWrite?: (coords: SelectionAnchorCoords) => void;
   onSave?: () => void;
+  onBeatCritic?: (beatNum: number) => void;
+  onBeatButterfly?: (beatNum: number) => void;
 }
 
 const markdownHighlight = HighlightStyle.define([
@@ -128,7 +130,9 @@ export const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, CodeMirrorEdi
       onSelectionChange,
       onSelectionCoords,
       onQuickWrite,
-      onSave
+      onSave,
+      onBeatCritic,
+      onBeatButterfly
     },
     ref
   ) {
@@ -137,11 +141,14 @@ export const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, CodeMirrorEdi
     const themeCompRef = useRef(new Compartment());
     const inlineCompRef = useRef(new Compartment());
     const readOnlyCompRef = useRef(new Compartment());
+    const beatActionsCompRef = useRef(new Compartment());
     const onChangeRef = useRef(onChange);
     const onSelectionRef = useRef(onSelectionChange);
     const onSelectionCoordsRef = useRef(onSelectionCoords);
     const onQuickWriteRef = useRef(onQuickWrite);
     const onSaveRef = useRef(onSave);
+    const onBeatCriticRef = useRef(onBeatCritic);
+    const onBeatButterflyRef = useRef(onBeatButterfly);
     const showHintRef = useRef(showQuickWriteHint);
     const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const filePathRef = useRef(filePath);
@@ -152,6 +159,8 @@ export const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, CodeMirrorEdi
     onSelectionCoordsRef.current = onSelectionCoords;
     onQuickWriteRef.current = onQuickWrite;
     onSaveRef.current = onSave;
+    onBeatCriticRef.current = onBeatCritic;
+    onBeatButterflyRef.current = onBeatButterfly;
     showHintRef.current = showQuickWriteHint;
     filePathRef.current = filePath;
 
@@ -420,6 +429,13 @@ export const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, CodeMirrorEdi
           syntaxHighlighting(markdownHighlight),
           EditorView.lineWrapping,
           themeCompRef.current.of(buildCursorTheme(isDarkTheme(theme))),
+          beatActionsCompRef.current.of(
+            beatActionsFacet.of({
+              enabled: Boolean(onBeatCriticRef.current || onBeatButterflyRef.current),
+              onCritic: onBeatCriticRef.current ? (b) => onBeatCriticRef.current?.(b) : undefined,
+              onButterfly: onBeatButterflyRef.current ? (b) => onBeatButterflyRef.current?.(b) : undefined
+            })
+          ),
           inlineCompRef.current.of(inlineMode ? [obsidianLivePreviewExtension(), markdownTableField] : []),
           quickWriteGhostField,
           saveKeymap,
@@ -543,6 +559,20 @@ export const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, CodeMirrorEdi
         effects: readOnlyCompRef.current.reconfigure(EditorState.readOnly.of(readOnly))
       });
     }, [readOnly]);
+
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      view.dispatch({
+        effects: beatActionsCompRef.current.reconfigure(
+          beatActionsFacet.of({
+            enabled: Boolean(onBeatCritic || onBeatButterfly),
+            onCritic: onBeatCritic ? (b) => onBeatCriticRef.current?.(b) : undefined,
+            onButterfly: onBeatButterfly ? (b) => onBeatButterflyRef.current?.(b) : undefined
+          })
+        )
+      });
+    }, [Boolean(onBeatCritic), Boolean(onBeatButterfly)]);
 
     return <div ref={containerRef} className="h-full w-full overflow-hidden" />;
   }

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Check, Loader2, RefreshCw, Sparkles, X } from 'lucide-react';
-import type { InlineAssistMode } from '../../types/ide';
+import type { InlineAssistMode, InlineAssistProgressEvent } from '../../types/ide';
 
 const PRESET_CHIPS: Record<InlineAssistMode, string[]> = {
   quick_write: [
@@ -32,11 +32,17 @@ interface InlineAssistPopoverProps {
   originalText: string;
   anchor: { top: number; bottom: number; left: number };
   containerRect: DOMRect | null;
-  onGenerate: (instruction: string, currentDraft: string, round: number) => Promise<{
+  onGenerate: (
+    instruction: string,
+    currentDraft: string,
+    round: number,
+    onProgress?: (evt: InlineAssistProgressEvent) => void,
+    signal?: AbortSignal
+  ) => Promise<{
     proposal: string;
     citedFiles: string[];
   }>;
-  onApprove: (finalText: string) => Promise<void> | void;
+  onApprove: (finalText: string, instruction: string) => Promise<void> | void;
   onDiscard: () => void;
 }
 
@@ -60,6 +66,10 @@ export function InlineAssistPopover({
   const [loading, setLoading] = useState(false);
   const [approving, setApproving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [lastInstruction, setLastInstruction] = useState('');
+  const [waitState, setWaitState] = useState<{ remaining: number; total: number; message: string } | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
   const [position, setPosition] = useState<{ top: number; left: number; maxHeight: number }>({
     top: 16,
     left: 16,
@@ -118,23 +128,54 @@ export function InlineAssistPopover({
     if (!trimmed || loading) return;
     setLoading(true);
     setError(null);
+    setWaitState(null);
+    setStatusMessage('Preparing request…');
     const nextRound = stage === 'refine' ? round + 1 : 1;
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
     try {
       const res = await onGenerate(
         trimmed,
         stage === 'refine' ? workingDraft : '',
-        nextRound
+        nextRound,
+        (evt) => {
+          if (evt.type === 'waiting') {
+            setWaitState({
+              remaining: evt.remaining ?? 0,
+              total: Math.max(1, evt.total ?? evt.remaining ?? 1),
+              message: evt.message || `Waiting ${evt.remaining}s for rate limit…`
+            });
+          } else if (evt.type === 'status') {
+            setWaitState(null);
+            if (evt.message) setStatusMessage(evt.message);
+          }
+        },
+        ctrl.signal
       );
       setWorkingDraft(res.proposal);
       setCitedFiles(res.citedFiles || []);
+      setLastInstruction(trimmed);
       setRound(nextRound);
       setInstruction('');
+      setWaitState(null);
+      setStatusMessage(null);
       setStage('review');
     } catch (err: any) {
-      setError(err?.message || 'Generation failed. Please retry.');
+      setWaitState(null);
+      setStatusMessage(null);
+      if (err?.name === 'AbortError') {
+        setError('Generation cancelled — your prompt is preserved.');
+      } else {
+        setError(err?.message || 'Generation failed. Please retry.');
+      }
     } finally {
+      abortRef.current = null;
       setLoading(false);
     }
+  };
+
+  const handleCancelGeneration = () => {
+    abortRef.current?.abort();
   };
 
   const handleApprove = async () => {
@@ -142,7 +183,7 @@ export function InlineAssistPopover({
     setApproving(true);
     setError(null);
     try {
-      await onApprove(workingDraft);
+      await onApprove(workingDraft, lastInstruction);
     } catch (err: any) {
       setError(err?.message || 'Failed to save changes.');
       setApproving(false);
@@ -197,6 +238,43 @@ export function InlineAssistPopover({
 
       {/* Scrollable Body */}
       <div className="p-3 space-y-2.5 overflow-y-auto flex-1 min-h-0 text-xs">
+        {waitState && (
+          <div
+            className="px-2.5 py-2 rounded border text-[11px] space-y-1.5"
+            style={{
+              background: 'rgba(245,158,11,0.12)',
+              borderColor: 'var(--warn)',
+              color: 'var(--warn-text)'
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span>{waitState.message}</span>
+              <button
+                type="button"
+                onClick={handleCancelGeneration}
+                className="px-1.5 py-0.5 rounded border text-[10px] hover:bg-[var(--bg-hover)]"
+                style={{ borderColor: 'var(--warn)', color: 'var(--text-primary)' }}
+              >
+                Cancel
+              </button>
+            </div>
+            <div className="w-full h-1 rounded-full overflow-hidden" style={{ background: 'var(--bg-panel)' }}>
+              <div
+                className="h-full transition-all duration-700"
+                style={{
+                  width: `${Math.max(4, Math.min(100, ((waitState.total - waitState.remaining) / waitState.total) * 100))}%`,
+                  background: 'var(--warn)'
+                }}
+              />
+            </div>
+          </div>
+        )}
+        {!waitState && loading && statusMessage && (
+          <div className="text-[11px] flex items-center gap-1.5" style={{ color: 'var(--text-secondary)' }}>
+            <Loader2 className="w-3 h-3 animate-spin" />
+            <span>{statusMessage}</span>
+          </div>
+        )}
         {error && (
           <div
             className="px-2.5 py-1.5 rounded border text-[11px]"
@@ -345,11 +423,11 @@ export function InlineAssistPopover({
       >
         <button
           type="button"
-          onClick={onDiscard}
+          onClick={loading ? handleCancelGeneration : onDiscard}
           className="px-2.5 py-1 rounded border text-xs hover:bg-[var(--bg-hover)]"
           style={{ borderColor: 'var(--border)', color: 'var(--text-secondary)' }}
         >
-          Discard
+          {loading ? 'Cancel' : 'Discard'}
         </button>
 
         <div className="flex items-center gap-1.5">

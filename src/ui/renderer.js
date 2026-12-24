@@ -103,6 +103,7 @@ export function printHelp() {
   console.log(chalk.dim('  Press "/" at the prompt to open the command menu, or type any question directly to search all project files.\n'));
   const commands = [
     ['/write', 'Write or edit beats sequentially or targeted beat-by-beat'],
+    ['/butterfly', 'Audit cross-chapter continuity ripples from a chapter & beat'],
     ['/plan', 'Plan or revise chapter beats, or add new beats'],
     ['/bible', 'Query Story Bible canon files, or create/edit/list/save lore'],
     ['/export', 'Export specific chapter, range (e.g. 1-3), or entire manuscript'],

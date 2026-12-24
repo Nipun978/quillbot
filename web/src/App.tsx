@@ -4,6 +4,8 @@ import {
   normalizeThemeMode,
   type AgentPlanState,
   type BootstrapState,
+  type ButterflyIssue,
+  type ButterflyResult,
   type ChatTimelineEntry,
   type ConversationSession,
   type ConversationTurn,
@@ -13,9 +15,12 @@ import {
   type DocumentEditRequestData,
   type EditorContextSelection,
   type EditorViewMode,
+  type InlineAssistMode,
   type OpenTab,
   type PromptRequestData,
   type ReviewRequestData,
+  type TasteLessonNotice,
+  type TasteSuggestion,
   type ThemeMode,
   type WorkspaceTree
 } from './types/ide';
@@ -25,10 +30,12 @@ import { StatusBar } from './components/layout/StatusBar';
 import { FileExplorer } from './components/sidebar/FileExplorer';
 import { EditorPane, isMarkdownFilePath } from './components/editor/EditorPane';
 import { ChatSidebar } from './components/chat/ChatSidebar';
+import { ButterflyCard } from './components/chat/ButterflyCard';
 import { OnboardingModal } from './components/modals/OnboardingModal';
 import { SettingsModal } from './components/modals/SettingsModal';
 import { ExportModal } from './components/modals/ExportModal';
 import { QuickOpenModal } from './components/modals/QuickOpenModal';
+import { TasteToast } from './components/modals/TasteToast';
 import { DependencySetupView } from './components/desktop/DependencySetupView';
 import { LibraryHubView } from './components/desktop/LibraryHubView';
 
@@ -97,6 +104,22 @@ export default function App() {
   const [showExport, setShowExport] = useState(false);
   const [exportInitialChapter, setExportInitialChapter] = useState<number | null>(null);
   const [showQuickOpen, setShowQuickOpen] = useState(false);
+
+  // Author Taste Toast & Butterfly Engine UI State
+  const [tasteSuggestion, setTasteSuggestion] = useState<TasteSuggestion | null>(null);
+  const [tasteLesson, setTasteLesson] = useState<TasteLessonNotice | null>(null);
+  const [tasteLoading, setTasteLoading] = useState(false);
+  const [butterflySuggest, setButterflySuggest] = useState<{
+    chapterNum: number;
+    beatNum: number;
+    fileType: 'chapter' | 'plan';
+    beforeContent?: string;
+    afterContent?: string;
+  } | null>(null);
+  const [butterflyResult, setButterflyResult] = useState<ButterflyResult | null>(null);
+  const [butterflyStatus, setButterflyStatus] = useState<string | null>(null);
+  const [butterflyDismissed, setButterflyDismissed] = useState<Set<string>>(new Set());
+  const [butterflyResolved, setButterflyResolved] = useState<Set<string>>(new Set());
 
   // Desktop Shell State (Setup Wizard & Workspace Library Hub)
   const [desktopState, setDesktopState] = useState<DesktopState | null>(null);
@@ -468,6 +491,18 @@ export default function App() {
         });
       } else if (type === 'open_modal' && payload.modal === 'settings') {
         setShowSettings(true);
+      } else if (type === 'butterfly_suggest') {
+        setButterflySuggest({
+          chapterNum: payload.chapterNum,
+          beatNum: payload.beatNum,
+          fileType: payload.fileType === 'plan' ? 'plan' : 'chapter',
+          beforeContent: payload.beforeContent,
+          afterContent: payload.afterContent
+        });
+      } else if (type === 'butterfly_result') {
+        setButterflyResult(payload as ButterflyResult);
+        setButterflyDismissed(new Set());
+        setButterflyResolved(new Set());
       } else if (type === 'files_changed') {
         const changedPaths: string[] = Array.isArray(payload.paths) ? payload.paths : [];
         refreshTreeAndStatus();
@@ -478,10 +513,33 @@ export default function App() {
       return;
     }
 
+    if (event === 'taste:suggest') {
+      setTasteSuggestion({
+        path: String(data.path || ''),
+        scope: data.scope === 'planning' ? 'planning' : 'writing',
+        changedWords: Number(data.changedWords) || 0,
+        diffPreview: data.diffPreview,
+        beforeContent: String(data.beforeContent || ''),
+        afterContent: String(data.afterContent || '')
+      });
+      return;
+    }
+
     if (event === 'taste:updated') {
       const tastePath = typeof data.path === 'string' && data.path ? data.path : '.quillbot/author-taste.md';
       refreshTreeAndStatus();
       syncOpenTabsWithDisk([tastePath]);
+      if (data.lessonId && (data.tasteLesson || data.intent)) {
+        setTasteLesson({
+          lessonId: String(data.lessonId),
+          scope: data.scope === 'planning' ? 'planning' : 'writing',
+          sourcePath: data.sourcePath,
+          intent: String(data.intent || ''),
+          tasteLesson: String(data.tasteLesson || ''),
+          exactChanges: Array.isArray(data.exactChanges) ? data.exactChanges : undefined,
+          autonomous: Boolean(data.autonomous)
+        });
+      }
       return;
     }
 
@@ -1386,6 +1444,11 @@ export default function App() {
                   onOpenFile={openFile}
                   onCreateFile={handleCreateFile}
                   onCreateChapter={handleCreateChapter}
+                  onRenameChapter={async (chapterNum, newTitle) => {
+                    const res = await client.renameChapter(chapterNum, newTitle);
+                    await refreshTreeAndStatus();
+                    await syncOpenTabsWithDisk(res.changedPaths || []);
+                  }}
                   onRenameEntry={handleRenameEntry}
                   onDeleteEntry={handleDeleteEntry}
                   onUploadReference={handleUploadReference}
@@ -1430,8 +1493,44 @@ export default function App() {
               onSubmitSpecialTab={handleSubmitSpecialTab}
               onSelectionChange={setSelection}
               onTriggerCommand={triggerCommand}
-              onInlineAssist={client.requestInlineAssist}
-              onCommitInlineAssist={handleCommitInlineAssist}
+              onInlineAssist={(payload, onProgress, signal) =>
+                client.runInlineAssistStream(payload, onProgress || (() => {}), signal)
+              }
+              onCommitInlineAssist={async (tabId, nextContent, meta?: { originalText?: string; finalText?: string; instruction?: string; mode?: InlineAssistMode }) => {
+                await handleCommitInlineAssist(tabId, nextContent);
+                if (meta?.finalText && meta?.instruction && bootstrap?.config?.generation?.enableTasteLearning !== false) {
+                  client.learnTaste({
+                    path: activeTab?.path || '',
+                    scope: 'writing',
+                    changeKind: 'inline_assist_approve',
+                    beforeContent: meta.originalText || '',
+                    afterContent: meta.finalText,
+                    feedbackText: meta.instruction,
+                    contextLabel: `Inline ${meta.mode || 'assist'}`
+                  }).catch(() => {});
+                }
+              }}
+              onAuditCritic={client.runEditorCritic}
+              onRunButterfly={({ chapterNum, beatNum, fileType, content }) => {
+                setButterflyStatus(`Running Butterfly Check from Ch ${chapterNum} Beat ${beatNum}…`);
+                client
+                  .runButterflyCheckStream(
+                    { chapterNum, beatNum, fileType, afterContent: content },
+                    (evt) => {
+                      if (evt.message) setButterflyStatus(evt.message);
+                    }
+                  )
+                  .then((res) => {
+                    setButterflyStatus(null);
+                    setButterflyResult(res);
+                    setButterflyDismissed(new Set());
+                    setButterflyResolved(new Set());
+                  })
+                  .catch((err) => {
+                    setButterflyStatus(null);
+                    appendTimeline({ kind: 'log', level: 'error', content: `Butterfly Check failed: ${err?.message || 'Error'}` });
+                  });
+              }}
               pendingJumpBeat={pendingJumpBeat}
               onHandledJump={() => setPendingJumpBeat(null)}
             />
@@ -1483,8 +1582,165 @@ export default function App() {
       <StatusBar
         status={bootstrap}
         wsConnected={client.wsConnected}
+        presentStatus={(() => {
+          if (!tree) return '';
+          if (!bootstrap?.hasStoryBible) return 'Setup · No Story Bible yet';
+          const activeChNum = tree.activeChapter || 1;
+          const activeCh = tree.chapters.find((c) => c.num === activeChNum) || tree.chapters[tree.chapters.length - 1] || null;
+          if (!activeCh || activeCh.plannedBeats.length === 0) return `Ch ${activeChNum} · Needs plan`;
+          const writtenSet = new Set(activeCh.writtenBeatNums || []);
+          const nextUnwritten = activeCh.plannedBeats.find((b) => !writtenSet.has(b.num));
+          if (nextUnwritten) return `Ch ${activeCh.num} · Beat ${nextUnwritten.num} planned · Ready to write`;
+          return `Ch ${activeCh.num} · ${activeCh.writtenBeatNums.length} beat(s) written`;
+        })()}
         onSync={() => client.triggerSync()}
         onRefreshStatus={refreshStatusOnly}
+      />
+
+      {/* Post-Edit Butterfly Prompt (never burns tokens automatically) */}
+      {butterflySuggest && !butterflyResult && !butterflyStatus && (
+        <div
+          className="fixed bottom-12 left-5 z-40 max-w-sm rounded-lg border shadow-xl p-3 text-xs space-y-2"
+          style={{ background: 'var(--bg-elevated)', borderColor: 'var(--accent)', color: 'var(--text-primary)' }}
+        >
+          <div className="font-semibold">
+            Run Butterfly Check after editing Ch {butterflySuggest.chapterNum} Beat {butterflySuggest.beatNum}?
+          </div>
+          <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+            Scans earlier and later beats via <code>.condensed/</code> for ripple conflicts.
+          </div>
+          <div className="flex items-center justify-end gap-1.5">
+            <button
+              type="button"
+              onClick={() => setButterflySuggest(null)}
+              className="px-2.5 py-1 rounded border text-[11px] hover:bg-[var(--bg-hover)]"
+              style={{ borderColor: 'var(--border)', color: 'var(--text-secondary)' }}
+            >
+              Skip
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const target = butterflySuggest;
+                setButterflySuggest(null);
+                setButterflyStatus(`Scanning ripples from Ch ${target.chapterNum} Beat ${target.beatNum}…`);
+                client
+                  .runButterflyCheckStream(
+                    target,
+                    (evt) => {
+                      if (evt.message) setButterflyStatus(evt.message);
+                    }
+                  )
+                  .then((res) => {
+                    setButterflyStatus(null);
+                    setButterflyResult(res);
+                    setButterflyDismissed(new Set());
+                    setButterflyResolved(new Set());
+                  })
+                  .catch((err) => {
+                    setButterflyStatus(null);
+                    appendTimeline({ kind: 'log', level: 'error', content: `Butterfly Check failed: ${err?.message || 'Error'}` });
+                  });
+              }}
+              className="px-2.5 py-1 rounded text-[11px] font-medium"
+              style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
+            >
+              Run Butterfly Check
+            </button>
+          </div>
+        </div>
+      )}
+
+      {butterflyStatus && (
+        <div
+          className="fixed bottom-12 left-5 z-40 max-w-sm rounded-lg border shadow-xl px-3 py-2 text-xs flex items-center gap-2"
+          style={{ background: 'var(--bg-elevated)', borderColor: 'var(--accent)', color: 'var(--text-primary)' }}
+        >
+          <span className="w-2 h-2 rounded-full animate-pulse" style={{ background: 'var(--accent)' }} />
+          <span>{butterflyStatus}</span>
+        </div>
+      )}
+
+      {butterflyResult && (
+        <div className="fixed bottom-12 left-5 z-40 w-[min(460px,calc(100vw-40px))]">
+          <ButterflyCard
+            result={butterflyResult}
+            dismissedIds={butterflyDismissed}
+            resolvedIds={butterflyResolved}
+            onIgnore={(id) => setButterflyDismissed((prev) => new Set(prev).add(id))}
+            onJumpManual={(issue: ButterflyIssue) => {
+              const padded = String(issue.chapterNum).padStart(2, '0');
+              const relPath = `project/chapter-${padded}/${issue.fileType}.md`;
+              openFile(relPath).then(() => {
+                setPendingJumpBeat({ path: relPath, beatNum: issue.beatNum });
+              });
+            }}
+            onFixWithAi={(issue: ButterflyIssue) => {
+              const cmd = issue.fileType === 'plan'
+                ? `/plan ${issue.chapterNum} ${issue.beatNum}${issue.fixPrompt ? ` ${issue.fixPrompt}` : ''}`
+                : `/write ${issue.chapterNum} ${issue.beatNum}${issue.fixPrompt ? ` ${issue.fixPrompt}` : ''}`;
+              setButterflyResolved((prev) => new Set(prev).add(issue.id));
+              triggerCommand(cmd);
+            }}
+            onReviewLater={async (res) => {
+              try {
+                const saved = await client.saveButterflyReport(res);
+                appendTimeline({
+                  kind: 'assistant',
+                  content: saved.markdown
+                });
+                appendTimeline({
+                  kind: 'log',
+                  level: 'success',
+                  content: `Saved Butterfly Report to \`${saved.relativePath}\``
+                });
+                setButterflyResult(null);
+              } catch (err: any) {
+                appendTimeline({ kind: 'log', level: 'error', content: `Failed to save report: ${err?.message || 'Error'}` });
+              }
+            }}
+            onClose={() => setButterflyResult(null)}
+          />
+        </div>
+      )}
+
+      <TasteToast
+        suggestion={tasteSuggestion}
+        lesson={tasteLesson}
+        loading={tasteLoading}
+        onAcceptSuggestion={async (s) => {
+          setTasteLoading(true);
+          try {
+            await client.learnTaste({
+              path: s.path,
+              scope: s.scope,
+              changeKind: 'manual_save',
+              beforeContent: s.beforeContent,
+              afterContent: s.afterContent,
+              contextLabel: s.path
+            });
+            setTasteSuggestion(null);
+          } finally {
+            setTasteLoading(false);
+          }
+        }}
+        onDismissSuggestion={() => setTasteSuggestion(null)}
+        onDismissLesson={() => setTasteLesson(null)}
+        onUndoLesson={async (lessonId) => {
+          await client.undoTasteLesson(lessonId);
+          setTasteLesson(null);
+          refreshTreeAndStatus();
+          syncOpenTabsWithDisk(['.quillbot/author-taste.md']);
+        }}
+        onSaveEditedLesson={async (payload) => {
+          await client.updateTasteEntry(payload);
+          setTasteLesson((prev) =>
+            prev && prev.lessonId === payload.lessonId
+              ? { ...prev, intent: payload.intent, tasteLesson: payload.tasteLesson }
+              : prev
+          );
+          syncOpenTabsWithDisk(['.quillbot/author-taste.md']);
+        }}
       />
 
       {showOnboarding && bootstrap && (

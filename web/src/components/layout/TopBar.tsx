@@ -12,6 +12,7 @@ import {
   Sun
 } from 'lucide-react';
 import quillbotIcon from '../../assets/quillbot-icon.png';
+import quillbotIconLight from '../../assets/quillbot-icon-light.png';
 import { THEME_OPTIONS, isDarkTheme, type LibraryProjectSummary, type ThemeMode } from '../../types/ide';
 
 interface TopBarProps {
@@ -100,7 +101,7 @@ export function TopBar({
             </button>
           )}
           <img
-            src={quillbotIcon}
+            src={isDarkTheme(theme) ? quillbotIcon : quillbotIconLight}
             alt="Quillbot"
             className="w-6 h-6 rounded-md shadow-sm shrink-0 object-cover"
           />

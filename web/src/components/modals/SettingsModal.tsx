@@ -55,6 +55,10 @@ export function SettingsModal({
     cfg.generation?.defaultReasoningEffort || 'medium'
   );
   const [enableCritic, setEnableCritic] = useState(cfg.generation?.enableContinuityCritic ?? true);
+  const [enablePlanCritic, setEnablePlanCritic] = useState(cfg.generation?.enablePlanCritic ?? true);
+  const [writeGranularity, setWriteGranularity] = useState<'full_beat' | 'step_by_step' | 'skeleton_first'>(
+    cfg.generation?.defaultWriteGranularity || 'full_beat'
+  );
   const [enableTasteLearning, setEnableTasteLearning] = useState(
     cfg.generation?.enableTasteLearning ?? true
   );
@@ -122,6 +126,8 @@ export function SettingsModal({
         defaultPlanningCreativity: 'balanced',
         defaultReasoningEffort: isPaid ? reasoningEffort : reasoningEffort === 'high' ? 'medium' : reasoningEffort,
         enableContinuityCritic: enableCritic,
+        enablePlanCritic,
+        defaultWriteGranularity: writeGranularity,
         enableTasteLearning
       }
     };
@@ -381,6 +387,20 @@ export function SettingsModal({
             </div>
           </div>
 
+          <div className="space-y-1">
+            <label className="font-semibold">Default Beat Drafting Mode (/write)</label>
+            <select
+              value={writeGranularity}
+              onChange={(e) => setWriteGranularity(e.target.value as 'full_beat' | 'step_by_step' | 'skeleton_first')}
+              className="w-full rounded-md border px-3 py-2 outline-none focus:border-[var(--accent)]"
+              style={{ background: 'var(--bg-input)', borderColor: 'var(--border)' }}
+            >
+              <option value="full_beat">Full Beat (default — draft entire beat in one pass)</option>
+              <option value="step_by_step">Step-by-Step (1–2 outline steps at a time)</option>
+              <option value="skeleton_first">Skeleton First (blocking &amp; dialogue anchors, tweak, then dramatize)</option>
+            </select>
+          </div>
+
           <label
             className="flex items-center justify-between rounded-lg border px-3 py-2.5 cursor-pointer select-none"
             style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)' }}
@@ -388,7 +408,7 @@ export function SettingsModal({
             <div>
               <div className="font-semibold">Enable Continuity Critic</div>
               <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                Automatically checks plans and prose against Story Bible canon before presenting drafts
+                Automatically checks chapter prose against Story Bible canon before presenting drafts
               </div>
             </div>
             <input
@@ -403,9 +423,26 @@ export function SettingsModal({
             style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)' }}
           >
             <div>
+              <div className="font-semibold">Enable Plan Critic (LLM Check)</div>
+              <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                Deterministic 0-token checks always run; toggle the small-model speaker alignment &amp; prop check
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={enablePlanCritic}
+              onChange={(e) => setEnablePlanCritic(e.target.checked)}
+            />
+          </label>
+
+          <label
+            className="flex items-center justify-between rounded-lg border px-3 py-2.5 cursor-pointer select-none"
+            style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)' }}
+          >
+            <div>
               <div className="font-semibold">Enable Author Taste Learning</div>
               <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                Learns your writing taste and creative intent from chapter prose edits and feedback into <code>.quillbot/author-taste.md</code>
+                Manual save asks before saving; autosave learns silently after 20s debounce on both <code>chapter.md</code> and <code>plan.md</code>
               </div>
             </div>
             <input

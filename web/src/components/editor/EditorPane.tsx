@@ -4,10 +4,12 @@ import remarkGfm from 'remark-gfm';
 import {
   AlertTriangle,
   Check,
+  CheckCircle2,
   Expand,
   Eye,
   FileText,
   GitCompare,
+  Loader2,
   PencilLine,
   Save,
   Sparkles,
@@ -15,9 +17,11 @@ import {
   X
 } from 'lucide-react';
 import type {
+  CriticAuditResponse,
   EditorContextSelection,
   EditorViewMode,
   InlineAssistMode,
+  InlineAssistProgressEvent,
   InlineAssistRequest,
   InlineAssistResponse,
   OpenTab,
@@ -80,8 +84,18 @@ interface EditorPaneProps {
   onSubmitSpecialTab: (tab: OpenTab, submitted: boolean) => void;
   onSelectionChange: (selection: EditorContextSelection | null) => void;
   onTriggerCommand: (cmd: string) => void;
-  onInlineAssist?: (payload: InlineAssistRequest) => Promise<InlineAssistResponse>;
-  onCommitInlineAssist?: (tabId: string, nextContent: string) => Promise<void>;
+  onInlineAssist?: (
+    payload: InlineAssistRequest,
+    onProgress?: (evt: InlineAssistProgressEvent) => void,
+    signal?: AbortSignal
+  ) => Promise<InlineAssistResponse>;
+  onCommitInlineAssist?: (
+    tabId: string,
+    nextContent: string,
+    meta?: { originalText?: string; finalText?: string; instruction?: string; mode?: InlineAssistMode }
+  ) => Promise<void>;
+  onAuditCritic?: (payload: { path: string; beatNum: number; content: string }) => Promise<CriticAuditResponse>;
+  onRunButterfly?: (payload: { chapterNum: number; beatNum: number; fileType: 'chapter' | 'plan'; content: string }) => void;
   pendingJumpBeat?: { path: string; beatNum: number } | null;
   onHandledJump?: () => void;
 }
@@ -106,6 +120,8 @@ export function EditorPane({
   onTriggerCommand,
   onInlineAssist,
   onCommitInlineAssist,
+  onAuditCritic,
+  onRunButterfly,
   pendingJumpBeat,
   onHandledJump
 }: EditorPaneProps) {
@@ -115,6 +131,10 @@ export function EditorPane({
   const [savingId, setSavingId] = useState<string | null>(null);
   const [showReviewDiff, setShowReviewDiff] = useState(false);
   const [selCoords, setSelCoords] = useState<SelectionAnchorCoords | null>(null);
+  const [criticLoading, setCriticLoading] = useState(false);
+  const [criticReport, setCriticReport] = useState<CriticAuditResponse | null>(null);
+  const [criticError, setCriticError] = useState<string | null>(null);
+  const [selectedBeatByTab, setSelectedBeatByTab] = useState<Record<string, number>>({});
   const [activeAssist, setActiveAssist] = useState<{
     mode: InlineAssistMode;
     tabId: string;
@@ -131,11 +151,14 @@ export function EditorPane({
   useEffect(() => {
     setSelCoords(null);
     setActiveAssist(null);
+    setCriticReport(null);
+    setCriticError(null);
   }, [activeTab?.id, activeTab?.viewMode]);
 
   useEffect(() => {
     if (!activeTab || !pendingJumpBeat) return;
     if (activeTab.path !== pendingJumpBeat.path) return;
+    setSelectedBeatByTab((prev) => ({ ...prev, [activeTab.id]: pendingJumpBeat.beatNum }));
     if (activeTab.viewMode === 'preview') {
       queuedBeatRef.current = pendingJumpBeat.beatNum;
       onChangeTabViewMode(activeTab.id, 'inline');
@@ -177,6 +200,7 @@ export function EditorPane({
 
   const handleJumpBeat = (beatNum: number) => {
     if (!activeTab) return;
+    setSelectedBeatByTab((prev) => ({ ...prev, [activeTab.id]: beatNum }));
     if (activeTab.viewMode === 'preview') {
       queuedBeatRef.current = beatNum;
       onChangeTabViewMode(activeTab.id, 'inline');
@@ -428,19 +452,24 @@ export function EditorPane({
         </div>
       )}
 
-      {/* Sub-header Line: Beat Jump Pills on Left + Source / Preview / Split / Save on Right */}
+      {/* Sub-header Line: Single-line Beat Jump Pills on Left + Inline Edit / Read Only / Autosave / Save on Right */}
       {!activeTab.specialKind && (
         <div
-          className="px-3 py-1.5 border-b flex flex-wrap items-center justify-between gap-2 shrink-0"
+          className="px-3 py-1.5 border-b flex items-center justify-between gap-2 flex-nowrap shrink-0"
           style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)' }}
         >
-          <div className="min-w-0 flex-1">
+          <div className="min-w-0 flex-1 overflow-hidden">
             {activeTab.fileKind === 'plan' || activeTab.fileKind === 'chapter' ? (
               <BeatBar
                 filePath={activeTab.path}
                 fileKind={activeTab.fileKind}
                 beats={activeTab.beats || []}
-                activeBeat={activeBeat}
+                activeBeat={
+                  selectedBeatByTab[activeTab.id] ??
+                  ((activeTab.beats || []).some((b) => b.num === activeBeat)
+                    ? activeBeat
+                    : ((activeTab.beats || [])[0]?.num ?? activeBeat))
+                }
                 onJumpToBeat={handleJumpBeat}
               />
             ) : (
@@ -450,10 +479,10 @@ export function EditorPane({
             )}
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0 flex-nowrap">
             {isMarkdownTab && (
               <div
-                className="flex items-center rounded border p-0.5"
+                className="flex items-center rounded border p-0.5 shrink-0"
                 style={{ borderColor: 'var(--border)', background: 'var(--bg-panel)' }}
               >
                 {(
@@ -467,7 +496,7 @@ export function EditorPane({
                     type="button"
                     onClick={() => onChangeTabViewMode(activeTab.id, mode)}
                     title={label}
-                    className="px-1.5 py-0.5 rounded text-[11px] flex items-center gap-1"
+                    className="px-1.5 py-0.5 rounded text-[11px] flex items-center gap-1 whitespace-nowrap"
                     style={{
                       background: effectiveViewMode === mode ? 'var(--accent-soft)' : 'transparent',
                       color: effectiveViewMode === mode ? 'var(--accent-hover)' : 'var(--text-muted)'
@@ -519,6 +548,88 @@ export function EditorPane({
         </div>
       )}
 
+      {/* On-Demand Critic Results Drawer */}
+      {!activeTab.specialKind && (criticLoading || criticReport || criticError) && (
+        <div
+          className="px-3 py-2 border-b text-xs space-y-1.5 max-h-48 overflow-y-auto shrink-0"
+          style={{
+            background: criticError ? 'rgba(239,68,68,0.08)' : criticReport?.passed ? 'var(--success-bg)' : 'var(--bg-elevated)',
+            borderColor: criticError ? 'var(--danger)' : criticReport?.passed ? 'var(--success-border)' : 'var(--warn)'
+          }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 font-semibold text-[11px]">
+              {criticLoading ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" style={{ color: 'var(--cyan)' }} />
+                  <span>Running {activeTab.fileKind === 'plan' ? 'Plan' : 'Continuity'} Critic audit…</span>
+                </>
+              ) : criticError ? (
+                <>
+                  <AlertTriangle className="w-3.5 h-3.5" style={{ color: 'var(--danger)' }} />
+                  <span style={{ color: 'var(--danger)' }}>{criticError}</span>
+                </>
+              ) : criticReport?.passed ? (
+                <>
+                  <CheckCircle2 className="w-3.5 h-3.5" style={{ color: 'var(--success)' }} />
+                  <span style={{ color: 'var(--success-text)' }}>
+                    {criticReport.kind === 'plan' ? 'Plan' : 'Continuity'} Critic · Ch {criticReport.chapterNum} Beat {criticReport.beatNum}: PASSED
+                  </span>
+                </>
+              ) : (
+                <>
+                  <AlertTriangle className="w-3.5 h-3.5" style={{ color: 'var(--warn)' }} />
+                  <span>
+                    {criticReport?.kind === 'plan' ? 'Plan' : 'Continuity'} Critic · Ch {criticReport?.chapterNum} Beat {criticReport?.beatNum}: {criticReport?.issues?.length || 0} issue(s) ({criticReport?.severity})
+                  </span>
+                </>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setCriticReport(null);
+                setCriticError(null);
+              }}
+              className="p-0.5 rounded hover:bg-[var(--bg-hover)]"
+              style={{ color: 'var(--text-muted)' }}
+              aria-label="Close critic results"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          {criticReport?.checklist && (
+            <div className="flex flex-wrap gap-1.5">
+              {Object.entries(criticReport.checklist).map(([k, ok]) => (
+                <span
+                  key={k}
+                  className="text-[10px] px-1.5 py-0.5 rounded border"
+                  style={{
+                    borderColor: ok ? 'var(--success-border)' : 'var(--danger)',
+                    color: ok ? 'var(--success-text)' : 'var(--danger)',
+                    background: 'var(--bg-panel)'
+                  }}
+                >
+                  {ok ? '✓' : '✗'} {k}
+                </span>
+              ))}
+            </div>
+          )}
+          {criticReport?.issues && criticReport.issues.length > 0 && (
+            <ul className="space-y-1 pl-1">
+              {criticReport.issues.map((iss, idx) => (
+                <li key={idx} className="text-[11px] leading-snug">
+                  <span className="font-semibold">[{iss.category || iss.type || 'issue'}]</span> {iss.description}
+                  {iss.fixSuggestion && (
+                    <span className="ml-1" style={{ color: 'var(--cyan)' }}>→ {iss.fixSuggestion}</span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
       {/* Obsidian-style Markdown Formatting Toolbar for Inline Mode */}
       {!activeTab.specialKind && isMarkdownTab && effectiveViewMode === 'inline' && (
         <MarkdownToolbar
@@ -567,6 +678,40 @@ export function EditorPane({
               onSelectionCoords={isChapterTab ? setSelCoords : undefined}
               onQuickWrite={isChapterTab ? (coords) => openInlineAssist('quick_write', coords) : undefined}
               onSave={() => handleSave(activeTab)}
+              onBeatCritic={
+                !activeTab.specialKind && (activeTab.fileKind === 'chapter' || activeTab.fileKind === 'plan') && onAuditCritic
+                  ? async (beatNum) => {
+                      setCriticLoading(true);
+                      setCriticError(null);
+                      try {
+                        const res = await onAuditCritic({
+                          path: activeTab.path,
+                          beatNum,
+                          content: activeTab.content
+                        });
+                        setCriticReport(res);
+                      } catch (err: any) {
+                        setCriticError(err?.message || 'Critic audit failed.');
+                      } finally {
+                        setCriticLoading(false);
+                      }
+                    }
+                  : undefined
+              }
+              onBeatButterfly={
+                !activeTab.specialKind && (activeTab.fileKind === 'chapter' || activeTab.fileKind === 'plan') && onRunButterfly
+                  ? (beatNum) => {
+                      const m = activeTab.path.match(/chapter-(\d+)/i);
+                      const ch = m ? parseInt(m[1], 10) : 1;
+                      onRunButterfly({
+                        chapterNum: ch,
+                        beatNum,
+                        fileType: activeTab.fileKind === 'plan' ? 'plan' : 'chapter',
+                        content: activeTab.content
+                      });
+                    }
+                  : undefined
+              }
             />
           </div>
         )}
@@ -613,21 +758,25 @@ export function EditorPane({
             originalText={activeAssist.originalText}
             anchor={activeAssist.anchor}
             containerRect={bodyRect}
-            onGenerate={async (instruction, currentDraft, round) => {
-              const res = await onInlineAssist({
-                mode: activeAssist.mode,
-                path: activeAssist.filePath,
-                content: activeAssist.baseContent,
-                selectionStart: activeAssist.from,
-                selectionEnd: activeAssist.to,
-                selectedText: activeAssist.originalText,
-                instruction,
-                currentDraft,
-                round
-              });
+            onGenerate={async (instruction, currentDraft, round, onProgress, signal) => {
+              const res = await onInlineAssist(
+                {
+                  mode: activeAssist.mode,
+                  path: activeAssist.filePath,
+                  content: activeAssist.baseContent,
+                  selectionStart: activeAssist.from,
+                  selectionEnd: activeAssist.to,
+                  selectedText: activeAssist.originalText,
+                  instruction,
+                  currentDraft,
+                  round
+                },
+                onProgress,
+                signal
+              );
               return { proposal: res.proposal, citedFiles: res.citedFiles || [] };
             }}
-            onApprove={async (finalText) => {
+            onApprove={async (finalText, instruction) => {
               const base = activeAssist.baseContent;
               const prefix = base.slice(0, activeAssist.from);
               const suffix = base.slice(activeAssist.to);
@@ -642,7 +791,12 @@ export function EditorPane({
               cmRef.current?.replaceRange(activeAssist.from, activeAssist.to, insertText);
               onChangeTabContent(activeAssist.tabId, nextContent);
               if (onCommitInlineAssist) {
-                await onCommitInlineAssist(activeAssist.tabId, nextContent);
+                await onCommitInlineAssist(activeAssist.tabId, nextContent, {
+                  originalText: activeAssist.originalText,
+                  finalText,
+                  instruction,
+                  mode: activeAssist.mode
+                });
               }
               setActiveAssist(null);
               setSelCoords(null);

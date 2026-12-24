@@ -84,7 +84,8 @@ export async function runInlineProseAssist({
   embedder = null,
   reranker = null,
   config = {},
-  signal = null
+  signal = null,
+  onProgress = null
 }) {
   const cleanMode = String(mode || '').trim().toLowerCase();
   if (!VALID_INLINE_MODES.has(cleanMode)) {
@@ -245,7 +246,60 @@ ${modePrompt}`;
         ? 'INLINE_REWRITE'
         : 'INLINE_EXPAND';
 
-  const rawProposal = await groqClient.chatCompletion({
+  const resolvedLarge = groqClient?.resolveModel?.('large') || config?.models?.large || 'openai/gpt-oss-120b';
+
+  // Graceful Free-tier TPM / cooldown buffering with live progress ticks & AbortSignal support
+  if (groqClient?.quotaManager?.enforceSmartRateLimit && !isPaid) {
+    const cooldownSeconds = Number(config?.cooldownSeconds) > 0 ? Math.min(Number(config.cooldownSeconds), 15) : 0;
+    await groqClient.quotaManager.enforceSmartRateLimit({
+      modelKey: 'large',
+      resolvedModel: resolvedLarge,
+      cooldownSeconds,
+      isPaid,
+      estimatedTokens: cleanMode === 'expand' ? 1800 : 1200,
+      signal,
+      onWait: async (remaining, total, waitSignal) => {
+        for (let s = remaining; s > 0; s--) {
+          if (waitSignal?.aborted || signal?.aborted) {
+            const abortErr = new Error('Inline assist cancelled.');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+          }
+          onProgress?.({
+            type: 'waiting',
+            remaining: s,
+            total,
+            reason: 'tpm_buffer',
+            message: `Free-tier rate limit buffer — generating in ${s}s...`
+          });
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+        }
+      }
+    });
+  }
+
+  onProgress?.({ type: 'status', message: `Generating ${cleanMode.replace('_', ' ')} draft...` });
+
+  const handleRetryWait = async (targetWait, modelName) => {
+    for (let s = targetWait; s > 0; s--) {
+      if (signal?.aborted) {
+        const abortErr = new Error('Inline assist cancelled.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+      onProgress?.({
+        type: 'waiting',
+        remaining: s,
+        total: targetWait,
+        reason: 'rate_limit_429',
+        message: `Rate limit reached (429) on ${modelName} — retrying in ${s}s...`
+      });
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  };
+
+  let rawProposal = '';
+  rawProposal = await groqClient.chatCompletion({
     model: 'large',
     messages: [
       { role: 'system', content: systemPrompt },
@@ -255,9 +309,11 @@ ${modePrompt}`;
     maxTokens,
     reasoningEffort: 'medium',
     signal,
+    onRetryWait: handleRetryWait,
     sessionId: `inline_${cleanMode}_ch${chapterNum || 1}`,
     workflow: workflowName
   });
+  groqClient?.quotaManager?.recordGenerationEnd?.();
 
   const proposal = cleanInlineAssistOutput(rawProposal);
   if (!proposal) {

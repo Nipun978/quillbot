@@ -438,38 +438,42 @@ test('4. Server PUT /api/file debounced taste learning triggers ONLY on chapter.
     const port = srv.server.address().port;
     const baseUrl = `http://127.0.0.1:${port}`;
 
-    // Editing plan.md or story-bible/*.md must NOT trigger taste learning
-    await fetch(`${baseUrl}/api/file`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        path: relPlan,
-        content: '# Chapter 1\n\n## Beats\n\n### Beat 1: New Outline\n1. Debu arrives at dawn carrying a coiled hemp rope and lantern across the slick stone.',
-        sync: false
-      })
-    });
+    // Editing story-bible/*.md must NEVER trigger taste learning (even on autosave)
     await fetch(`${baseUrl}/api/file`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         path: relBible,
+        reason: 'autosave',
         content: '# Characters\n\n## Debu\nVeteran ferryman who knows every current, sandbar, and toll booth along the northern river bend.',
         sync: false
       })
     });
+    // Manual save of chapter.md must NOT silently burn LLM tokens (emits taste:suggest instead)
+    await fetch(`${baseUrl}/api/file`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        path: relChapter,
+        reason: 'manual',
+        content: '<!-- BEAT 1 -->\nDebu hauled the cedar skiff ashore beside the rusted iron ring through the cold salt fog.',
+        sync: false
+      })
+    });
     await new Promise((resolve) => setTimeout(resolve, 120));
-    assert.equal(tasteLearnedCalls, 0, 'Edits to plan.md and story-bible must not trigger taste learning');
+    assert.equal(tasteLearnedCalls, 0, 'Manual saves and story-bible edits must not silently burn taste LLM calls');
 
     // Read chapter.md first (sets baseline)
     const getRes = await fetch(`${baseUrl}/api/file?path=${encodeURIComponent(relChapter)}`);
     assert.equal(getRes.status, 200);
 
-    // Save substantial edit to chapter.md (> 12 words changed)
+    // Autosave substantial edit to chapter.md (> 8 words changed) -> debounced autonomous taste learning
     const putRes = await fetch(`${baseUrl}/api/file`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         path: relChapter,
+        reason: 'autosave',
         content: '<!-- BEAT 1 -->\nDebu hauled the cedar skiff ashore, lashed the frayed hemp line twice around the rusted iron ring, and listened intently for approaching oars upstream through the cold salt fog.',
         sync: false
       })
@@ -479,6 +483,20 @@ test('4. Server PUT /api/file debounced taste learning triggers ONLY on chapter.
     // Wait for debounced learning
     await new Promise((resolve) => setTimeout(resolve, 160));
     assert.equal(tasteLearnedCalls, 1);
+
+    // Autosave substantial edit to plan.md (> 8 words changed) -> debounced planning taste learning
+    await fetch(`${baseUrl}/api/file`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        path: relPlan,
+        reason: 'autosave',
+        content: '# Chapter 1\n\n## Beats\n\n### Beat 1: New Outline\n1. Debu arrives at dawn carrying a coiled hemp rope and lantern across the slick stone.',
+        sync: false
+      })
+    });
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    assert.equal(tasteLearnedCalls, 2);
 
     const tasteFile = await fs.readFile(path.join(tmpDir, AUTHOR_TASTE_REL_PATH), 'utf8');
     assert.match(tasteFile, /Use brisk active verbs/);

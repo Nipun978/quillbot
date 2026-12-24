@@ -8,9 +8,11 @@ import { truncateAtSentenceBoundary } from './configManager.js';
 import { syncAllFiles } from '../rag/fileSync.js';
 
 export const AUTHOR_TASTE_REL_PATH = '.quillbot/author-taste.md';
+export const TASTE_UNDO_REL_PATH = '.quillbot/.taste-undo.json';
 export const TASTE_SCOPES = ['writing', 'planning'];
 export const EMPTY_LOG_PLACEHOLDER = '- (No edit lessons recorded yet.)';
 const MAX_LOG_ENTRIES = 40;
+const MAX_UNDO_SNAPSHOTS = 15;
 const MAX_RECENT_EXACT_CHANGES = 3;
 const MAX_RECENT_EXACT_CHANGES_WORDS = 180;
 const ALLOWED_CHANGE_CATEGORIES = new Set([
@@ -338,7 +340,7 @@ export function parseExistingLogEntries(rawMarkdown = '', scope = 'writing') {
 export function parseLogEntryStructured(entryMarkdown = '') {
   const text = String(entryMarkdown || '').trim();
   if (!text) return null;
-  const headerMatch = text.match(/^#{3,4}\s+\[([^\]]+)\]\s+(.+)$/m);
+  const headerMatch = text.match(/^#{3,4}\s+\[([^\]]+)\]\s+(.+?)(?:\s*<!--\s*lesson:[^>]+-->)?\s*$/m);
   const date = headerMatch ? headerMatch[1].trim() : '';
   const source = headerMatch ? headerMatch[2].trim() : '';
   const intentMatch = text.match(/-\s+\*\*Trying to Achieve:\*\*\s*(.+)/i);
@@ -462,7 +464,11 @@ export async function learnFromAuthorChange({
   const targetScope = resolveTasteScope(changeKind, scope);
   const cleanFeedback = String(feedbackText || '').trim();
   const { diffText, changedWords } = computeCompactDiff(beforeContent, afterContent);
-  const minWords = changeKind === 'ide_save' ? 12 : 8;
+  const minWords = changeKind === 'ide_save' || changeKind === 'manual_save'
+    ? 8
+    : changeKind === 'inline_assist_approve'
+      ? 4
+      : 8;
 
   if (!cleanFeedback && changedWords < minWords) {
     return { learned: false, reason: 'below_threshold', changedWords };
@@ -519,14 +525,37 @@ Analyze what the author was trying to achieve, extract generalizable craft lesso
       : DEFAULT_WRITING_PROFILE_PLACEHOLDER
   );
   const nextProfileSection = normalizeScopeProfileMarkdown(parsed.updatedProfileMarkdown, fallbackProfile);
+  const lessonId = `taste-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  let entryMarkdown = '';
 
   await withTasteLock(cwd, async () => {
     const tastePath = getAuthorTastePath(cwd);
     await fs.mkdir(path.dirname(tastePath), { recursive: true });
     let existingRaw = '';
+    let hadFile = false;
     try {
       existingRaw = await fs.readFile(tastePath, 'utf8');
+      hadFile = true;
     } catch {}
+
+    // Persist undo snapshot before mutating author-taste.md
+    const undoPath = path.join(cwd, TASTE_UNDO_REL_PATH);
+    let snapshots = [];
+    try {
+      const undoRaw = await fs.readFile(undoPath, 'utf8');
+      const parsedUndo = JSON.parse(undoRaw);
+      if (Array.isArray(parsedUndo)) snapshots = parsedUndo;
+    } catch {}
+    snapshots.unshift({
+      lessonId,
+      scope: targetScope,
+      sourcePath: targetLabel,
+      hadFile,
+      previousContent: existingRaw,
+      createdAt: new Date().toISOString()
+    });
+    snapshots = snapshots.slice(0, MAX_UNDO_SNAPSHOTS);
+    await fs.writeFile(undoPath, JSON.stringify(snapshots, null, 2), 'utf8');
 
     const otherScope = targetScope === 'planning' ? 'writing' : 'planning';
     const existingOtherProfile = extractProfileSection(existingRaw, otherScope);
@@ -539,7 +568,8 @@ Analyze what the author was trying to achieve, extract generalizable craft lesso
     const sourceSuffix = targetScope === 'planning' && !String(targetLabel).includes(changeKind)
       ? ` (${changeKind})`
       : '';
-    const newEntry = `#### [${dateStr}] ${targetLabel}${sourceSuffix}\n- **Trying to Achieve:** ${intent || 'Refined creative direction.'}\n- **Taste Lesson:** ${tasteLesson || 'Applied authorial craft preference.'}${exactChangeLines}`;
+    const newEntry = `#### [${dateStr}] ${targetLabel}${sourceSuffix} <!-- lesson:${lessonId} -->\n- **Trying to Achieve:** ${intent || 'Refined creative direction.'}\n- **Taste Lesson:** ${tasteLesson || 'Applied authorial craft preference.'}${exactChangeLines}`;
+    entryMarkdown = newEntry;
     const updatedTargetEntries = [newEntry, ...existingTargetEntries].slice(0, MAX_LOG_ENTRIES);
 
     const writingBlock = targetScope === 'writing'
@@ -564,12 +594,154 @@ Analyze what the author was trying to achieve, extract generalizable craft lesso
 
   return {
     learned: true,
+    lessonId,
+    scope: targetScope,
+    path: AUTHOR_TASTE_REL_PATH,
+    sourcePath: targetLabel,
+    intent,
+    tasteLesson,
+    exactChanges,
+    entryMarkdown,
+    changedWords
+  };
+}
+
+export async function updateTasteEntry({
+  cwd = process.cwd(),
+  lessonId,
+  scope = 'writing',
+  intent = '',
+  tasteLesson = '',
+  exactChanges = null,
+  vectorStore = null,
+  embedder = null,
+  config = {}
+} = {}) {
+  if (!lessonId) {
+    return { updated: false, reason: 'missing_lesson_id' };
+  }
+  const targetScope = scope === 'planning' ? 'planning' : 'writing';
+  let found = false;
+
+  await withTasteLock(cwd, async () => {
+    const tastePath = getAuthorTastePath(cwd);
+    let existingRaw = '';
+    try {
+      existingRaw = await fs.readFile(tastePath, 'utf8');
+    } catch {
+      return;
+    }
+
+    const otherScope = targetScope === 'planning' ? 'writing' : 'planning';
+    const targetProfile = extractProfileSection(existingRaw, targetScope);
+    const otherProfile = extractProfileSection(existingRaw, otherScope);
+    const targetEntries = parseExistingLogEntries(existingRaw, targetScope);
+    const otherEntries = parseExistingLogEntries(existingRaw, otherScope);
+
+    const marker = `<!-- lesson:${lessonId} -->`;
+    const updatedTargetEntries = targetEntries.map((entry) => {
+      if (!entry.includes(marker)) return entry;
+      found = true;
+      const parsed = parseLogEntryStructured(entry) || {};
+      const headerLine = entry.split(/\r?\n/)[0];
+      const nextIntent = String(intent !== undefined ? intent : parsed.intent || '').trim();
+      const nextLesson = String(tasteLesson !== undefined ? tasteLesson : parsed.tasteLesson || '').trim();
+      const nextChanges = Array.isArray(exactChanges)
+        ? sanitizeExactChanges(exactChanges, true)
+        : (parsed.exactChanges || []);
+      const changeLines = nextChanges.length > 0
+        ? `\n- **Exact Changes:**\n${nextChanges.map((c) => `  - **[${c.category}]** Before: ${c.before} -> After: ${c.after}`).join('\n')}`
+        : '';
+      return `${headerLine}\n- **Trying to Achieve:** ${nextIntent || 'Refined creative direction.'}\n- **Taste Lesson:** ${nextLesson || 'Applied authorial craft preference.'}${changeLines}`;
+    });
+
+    if (!found) return;
+
+    const writingBlock = targetScope === 'writing'
+      ? formatScopeSection({ scope: 'writing', profileSection: targetProfile, entries: updatedTargetEntries })
+      : formatScopeSection({ scope: 'writing', profileSection: otherProfile, entries: otherEntries });
+    const planningBlock = targetScope === 'planning'
+      ? formatScopeSection({ scope: 'planning', profileSection: targetProfile, entries: updatedTargetEntries })
+      : formatScopeSection({ scope: 'planning', profileSection: otherProfile, entries: otherEntries });
+
+    await fs.writeFile(tastePath, `# Author Taste & Creative Intent Profile\n\n${writingBlock}\n${planningBlock}`, 'utf8');
+  });
+
+  if (!found) {
+    return { updated: false, reason: 'not_found' };
+  }
+
+  if (vectorStore && embedder) {
+    try {
+      await syncAllFiles({ cwd, vectorStore, embedder, config });
+    } catch {}
+  }
+
+  return {
+    updated: true,
+    lessonId,
     scope: targetScope,
     path: AUTHOR_TASTE_REL_PATH,
     intent,
     tasteLesson,
-    exactChanges,
-    changedWords
+    exactChanges: Array.isArray(exactChanges) ? sanitizeExactChanges(exactChanges, true) : undefined
+  };
+}
+
+export async function undoLastTasteLesson({
+  cwd = process.cwd(),
+  lessonId = '',
+  vectorStore = null,
+  embedder = null,
+  config = {}
+} = {}) {
+  let undone = null;
+
+  await withTasteLock(cwd, async () => {
+    const undoPath = path.join(cwd, TASTE_UNDO_REL_PATH);
+    let snapshots = [];
+    try {
+      const undoRaw = await fs.readFile(undoPath, 'utf8');
+      const parsed = JSON.parse(undoRaw);
+      if (Array.isArray(parsed)) snapshots = parsed;
+    } catch {
+      return;
+    }
+    if (snapshots.length === 0) return;
+
+    const idx = lessonId
+      ? snapshots.findIndex((s) => s.lessonId === lessonId)
+      : 0;
+    if (idx === -1) return;
+
+    undone = snapshots[idx];
+    snapshots.splice(idx, 1);
+
+    const tastePath = getAuthorTastePath(cwd);
+    if (undone.hadFile) {
+      await fs.mkdir(path.dirname(tastePath), { recursive: true });
+      await fs.writeFile(tastePath, undone.previousContent || DEFAULT_AUTHOR_TASTE_TEMPLATE, 'utf8');
+    } else {
+      await fs.writeFile(tastePath, DEFAULT_AUTHOR_TASTE_TEMPLATE, 'utf8');
+    }
+    await fs.writeFile(undoPath, JSON.stringify(snapshots, null, 2), 'utf8');
+  });
+
+  if (!undone) {
+    return { undone: false, reason: 'no_snapshot' };
+  }
+
+  if (vectorStore && embedder) {
+    try {
+      await syncAllFiles({ cwd, vectorStore, embedder, config });
+    } catch {}
+  }
+
+  return {
+    undone: true,
+    lessonId: undone.lessonId,
+    scope: undone.scope,
+    path: AUTHOR_TASTE_REL_PATH
   };
 }
 

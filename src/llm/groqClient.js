@@ -15,7 +15,9 @@ const UTILITY_REASONING_WORKFLOWS = new Set([
   'BIBLE_SAVE_EXTRACT',
   'CHAPTER_SUMMARY',
   'LEARN_AUTHOR_TASTE',
-  'AGENT_INTENT_ROUTER'
+  'AGENT_INTENT_ROUTER',
+  'PLAN_CRITIC',
+  'BUTTERFLY_AUDIT'
 ]);
 
 function isReasoningModel(modelId = '') {
@@ -224,8 +226,9 @@ export class GroqClient {
           const waitSeconds = Math.ceil(parseFloat(retryHeader || msgMatch?.[1] || '8'));
           const targetWait = waitSeconds + 1;
 
-          if (typeof this.onRetryWait === 'function') {
-            await this.onRetryWait(targetWait, model, waitSeconds, attempt, signal);
+          const retryHandler = onRetryWait !== undefined ? onRetryWait : this.onRetryWait;
+          if (typeof retryHandler === 'function') {
+            await retryHandler(targetWait, model, waitSeconds, attempt, signal);
           } else {
             await this._countdownWait(targetWait, model, waitSeconds, signal);
           }

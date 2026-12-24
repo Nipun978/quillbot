@@ -276,7 +276,8 @@ quillbot --version | --help       # Print version or CLI usage
 | `/init` | `/init [synopsis]` | Seed `story-bible/` canon files from a synopsis |
 | `/bible` | `/bible [query \| save \| create \| edit \| list]` | Query or manage Story Bible lore |
 | `/plan` | `/plan [chapter] [beat \| add] [guidance]` | Plan full chapter, revise one beat, or add a beat |
-| `/write` | `/write [chapter] [beat] [notes]` | Draft or edit prose beat-by-beat with Continuity Critic |
+| `/write` | `/write [chapter] [beat] [notes]` | Draft or edit prose beat-by-beat (`Full Beat`, `Step-by-Step`, or `Skeleton First`) with Continuity Critic |
+| `/butterfly` | `/butterfly [chapter] [beat] [plan]` | Run Butterfly Engine outward-ripple continuity audit across `.condensed/` beats |
 | `/export` | `/export [chapter \| range \| all] [txt] [--scene-breaks]` | Compile clean `.md` or `.txt` manuscripts |
 | `/sync` | `/sync` | Incremental SHA-256 sync to LanceDB + BM25 rebuild |
 | `/status` | `/status` | View active chapter/beat, tracked files, chunk count & quota |
@@ -330,7 +331,7 @@ npm run ui:dev  # Concurrent backend + Vite HMR dev server (port 5173)
 npm run ui:install# Install Web IDE frontend dependencies (`web/node_modules`)
 npm run ui:build# Type-check & build `web/dist/`
 npm run setup   # One-step install (backend + Web IDE) and frontend build
-npm test        # Run all 31 Node test files (212 tests, 30s per-test timeout)
+npm test        # Run all 34 Node test files (230 tests, 30s per-test timeout)
 ```
 
 ### Common Troubleshooting

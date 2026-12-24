@@ -1,6 +1,6 @@
 # Quillbot — Technical Project Documentation & Critical Analysis (`project.md`)
 
-**Version:** 3.0.1-beta (plus working-tree v3.1 / v22 Author Taste & Zero-Invention refinements; `package.json` reports `1.0.0`)  
+**Version:** 3.1.0 (aligned across `package.json`, `web/package.json`, and Electron packaging)  
 **Date of Analysis:** December 2026  
 **Runtime Target:** Node.js `>=20.0.0` (ESM) | Platform: Windows, Linux, macOS  
 **Core Technologies:** Groq SDK (`openai/gpt-oss-120b`, `openai/gpt-oss-20b`), Express + WebSocket (`ws`), React 18 + TypeScript + Tailwind CSS + CodeMirror 6, LanceDB, Apache Arrow, Ollama (`embeddinggemma`), ONNX / HuggingFace Transformers (`ms-marco-MiniLM-L-6-v2`), Inquirer Prompts, Chokidar
@@ -348,14 +348,18 @@ The repository contains **27 test files** with **189 test cases** executed via t
 
 ## 8. Critical Technical Analysis & Architectural Assessment
 
-### 8.1 Progress Since v2.0.5 (Previously Recommended Items Now Resolved)
-- **Extracted Parser Module:** Beat and chapter parsing now live cleanly in [`src/parsers/planParser.js`](file:///f:/quillbot/src/parsers/planParser.js) with tolerant `##`/`### Beat N` matching and Unicode dialogue extraction.
-- **Dynamic Embedding Dimensions:** [`src/rag/embedder.js`](file:///f:/quillbot/src/rag/embedder.js) and [`src/server/server.js`](file:///f:/quillbot/src/server/server.js) now detect and persist actual model dimensions via `/api/embed`.
-- **Interactive Diff Viewer & Visual Studio:** The Web IDE provides side-by-side `DiffMergeView` for review edits and disk conflicts, alongside an Obsidian-inspired 3-pane authoring environment.
-- **Author Taste Feedback Loop:** Closed the loop between manual author edits and future LLM generations via `.quillbot/author-taste.md` without altering user canon files.
+### 8.1 Completed in v3.1.0 (Author-Centric HITL, Butterfly Engine & Modular Workflows)
+- **Modular Workflow Decomposition:** `planChapter.js`, `writeChapter.js`, and `chatBible.js` now serve as thin public re-export facades over focused submodules under `src/workflows/{plan,write,bible}/` (`context.js`, `critic.js`, `steps.js`, `workflow.js`).
+- **Autonomous Agent & Desktop Shell Documented:** Added `src/workflows/autonomousAgent.js` (conversation-aware intent routing, confidence gate `< 0.7`, visible router-failure recovery, interactive Pre-Flight Contract on natural-language mutating intents), `src/workflows/inlineAssist.js` (TPM-aware Free-tier NDJSON countdown streaming with cancel support), `electron/` (`main.cjs`, `preload.cjs`), and `src/desktop/` (`desktopHost.js`, `libraryManager.js`, `dependencyManager.js`).
+- **Plan Critic & On-Demand Critic:** Deterministic 0-token checks (verbatim `Author's Original Notes` quotes, `Speaker to Listener (cue): "..."` format, unknown capitalized character detection) plus optional 20B speaker-alignment/invention audit (`enablePlanCritic`). On-demand `POST /api/editor/critic` runs both Plan and Continuity Critics directly from the Web IDE editor toolbar.
+- **Butterfly Engine (`src/workflows/butterflyEngine.js`):** Batched outward-ripple continuity auditor over `.condensed/chapters/chapter-XX/chapter-so-far.md` and `.condensed/story-so-far.md` (Waves 1–3, skipping zero-overlap distant chapters deterministically). Offers interactive per-issue `Fix with AI` / `Jump & Edit Manually` / `Ignore` plus `Review Later` saving Markdown reports to `.quillbot/reports/` and chat.
+- **Adjustable Part-by-Part Drafting Granularity:** `/write` supports `Full Beat`, `Step-by-Step` (1–2 `outlineSteps` segments per review), and `Skeleton First` (lean blocking + dialogue anchors → author review/edit → prose dramatization), with remembered default (`defaultWriteGranularity`).
+- **Bidirectional Taste Learning & Transparency:** Manual saves (`Ctrl+S`) on `chapter.md` and `plan.md` (≥ 8 changed words) show a non-blocking toast (`Save Lesson / Dismiss`); autosaves run 20s-debounced autonomous learning silently. Every recorded lesson (including Inline Assist approvals) exposes `Review & Edit` and `Undo` backed by `.quillbot/.taste-undo.json`.
+- **P0 Correctness & Symmetry Fixes:** `planChapter.js` respects explicit `Finish`/`Esc` stops (`autoStartWrite` never overrides); Story Bible create/edit locked to `temperature: 0.1`; `tier2` excerpts shared symmetrically between beat writer and critic (and full-chapter edits); scoped RAG re-runs on `[R]etry`/`[F]ix` feedback; `conversationMgr.recordWorkflowEvent` maintains compact rolling workflow memory.
+- **Resume / Next-Step Bar:** Zero-token `ResumeBar` shows active chapter/beat progress with one-click `Write Beat N`, `Plan Next Beat`, `Audit Critic`, `Butterfly`, and `Export`.
+- **Test Coverage:** Expanded to 34 test files / 230 tests passing (`npm test`).
 
-### 8.2 Remaining Technical Debt & Residual Risks
-1. **Large Monolithic Workflow Files:** [`src/workflows/planChapter.js`](file:///f:/quillbot/src/workflows/planChapter.js) (1,870 lines), [`src/workflows/writeChapter.js`](file:///f:/quillbot/src/workflows/writeChapter.js) (1,734 lines), and [`src/workflows/chatBible.js`](file:///f:/quillbot/src/workflows/chatBible.js) (1,227 lines) still combine prompt assembly, business logic, interactive step state machines, and file I/O.
-2. **Package Metadata Version Drift:** [`package.json`](file:///f:/quillbot/package.json) and [`web/package.json`](file:///f:/quillbot/web/package.json) still specify `"version": "1.0.0"` while repository releases are tagged `v3.0.1 beta`.
-3. **TTY Keypress Test Timing Sensitivity:** Interactive CLI tests using fixed `setInterval` keypress emitters (notably `test/v22coreRefinements.test.js` test 7) can race against prompt render timing under heavy load. Replacing fixed timers with prompt-output listeners or `UiAdapter` mocks would eliminate flakiness.
-4. **CPU Reranking Latency:** Synchronous ONNX cross-encoder inference over 20 candidate chunks still adds ~1–2.5s latency on slower CPUs during retrieval.
+### 8.2 Remaining Technical Debt & Future Opportunities
+1. **TTY Keypress Test Timing Sensitivity:** Interactive CLI tests using fixed `setInterval` keypress emitters can race against prompt render timing under heavy load. Replacing fixed timers with prompt-output listeners or `UiAdapter` mocks would eliminate flakiness.
+2. **CPU Reranking Latency:** Synchronous ONNX cross-encoder inference over 20 candidate chunks adds ~1–2.5s latency on slower CPUs during retrieval.
+3. **Web Bundle Code Splitting:** `web/dist/` main chunk exceeds 500 kB; dynamic imports for CodeMirror / modals can reduce initial load time further.

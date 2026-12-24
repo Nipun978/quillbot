@@ -138,6 +138,31 @@ export function createCliUiAdapter() {
       this.emitMeta('agent_plan', planState);
     },
 
+    async confirmPreFlight({
+      title = 'Confirm Action',
+      summary = '',
+      intent = '',
+      targetLabel = '',
+      contextFiles = []
+    }) {
+      if (!process.stdin?.isTTY) {
+        return { decision: 'proceed' };
+      }
+      const ctxNote = contextFiles.length > 0 ? ` [context: ${contextFiles.join(', ')}]` : '';
+      const choice = await this.select({
+        message: `${title}${targetLabel ? ` → ${targetLabel}` : ''}${summary ? `\n  ${summary}` : ''}${ctxNote}`,
+        choices: [
+          { name: 'Proceed with this action', value: 'proceed' },
+          { name: 'Adjust target (chapter / beat / file)', value: 'adjust' },
+          { name: 'Just answer as a question instead', value: 'question' },
+          { name: 'Cancel', value: 'cancel' }
+        ],
+        defaultValue: 'proceed'
+      });
+      if (isEscapeBack(choice) || choice === 'cancel') return { decision: 'cancel' };
+      return { decision: choice || 'proceed' };
+    },
+
     printPreview(title, content, { markdown = true } = {}) {
       if (title) {
         console.log('\n' + chalk.bold.magenta(title));

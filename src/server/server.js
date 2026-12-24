@@ -17,15 +17,20 @@ import { probeApiKey } from '../llm/quotaManager.js';
 import { syncAllFiles, getTrackedFiles } from '../rag/fileSync.js';
 import { runInitProjectWorkflow } from '../workflows/initProject.js';
 import { runBibleQuery } from '../workflows/chatBible.js';
-import { runPlanChapterWorkflow } from '../workflows/planChapter.js';
-import { runWriteChapterWorkflow } from '../workflows/writeChapter.js';
+import { runPlanChapterWorkflow, runPlanCritic } from '../workflows/planChapter.js';
+import { runWriteChapterWorkflow, auditChapterBeatOnDemand } from '../workflows/writeChapter.js';
 import { runExportWorkflow } from '../workflows/exportManuscript.js';
 import { runAutonomousAgent } from '../workflows/autonomousAgent.js';
 import { runInlineProseAssist } from '../workflows/inlineAssist.js';
+import { runButterflyCheck, saveButterflyReport } from '../workflows/butterflyEngine.js';
+import { parseBeatsFromPlan, parseChapterPlanHeader } from '../parsers/planParser.js';
 import { WebUiAdapter } from './webUiAdapter.js';
 import {
   ensureAuthorTasteFile,
   learnFromAuthorChange,
+  updateTasteEntry,
+  undoLastTasteLesson,
+  computeCompactDiff,
   AUTHOR_TASTE_REL_PATH
 } from '../config/tasteManager.js';
 import {
@@ -34,6 +39,7 @@ import {
   writeWorkspaceFile,
   createWorkspaceEntry,
   createChapterScaffold,
+  renameChapterTitle,
   renameWorkspaceEntry,
   deleteWorkspaceEntry,
   uploadReferenceFile,
@@ -95,7 +101,11 @@ export function createIdeServer({
   function isTasteEligiblePath(relPath = '') {
     const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
     if (!norm || norm === AUTHOR_TASTE_REL_PATH) return false;
-    return /^project\/chapter-\d+\/chapter\.(md|txt)$/i.test(norm);
+    return /^project\/chapter-\d+\/(chapter|plan)\.(md|txt)$/i.test(norm);
+  }
+
+  function getTasteScopeForPath(relPath = '') {
+    return /\/plan\.(md|txt)$/i.test(String(relPath || '')) ? 'planning' : 'writing';
   }
 
   function scheduleTasteLearningForFile(relPath) {
@@ -108,6 +118,7 @@ export function createIdeServer({
       clearTimeout(existingTimer);
     }
 
+    const scope = getTasteScopeForPath(relPath);
     const timer = setTimeout(async () => {
       tasteDebounceTimers.delete(relPath);
       try {
@@ -123,7 +134,7 @@ export function createIdeServer({
           config: activeConfig,
           sourcePath: relPath,
           changeKind: 'ide_save',
-          scope: 'writing',
+          scope,
           beforeContent: baselineContent,
           afterContent: latestContent,
           contextLabel: relPath,
@@ -135,8 +146,13 @@ export function createIdeServer({
           broadcast('workspace:filesChanged', { paths: [res.path], source: 'taste' });
           broadcast('taste:updated', {
             path: res.path,
+            lessonId: res.lessonId,
+            scope: res.scope,
+            sourcePath: relPath,
             intent: res.intent,
-            tasteLesson: res.tasteLesson
+            tasteLesson: res.tasteLesson,
+            exactChanges: res.exactChanges,
+            autonomous: true
           });
         }
       } catch {
@@ -387,7 +403,31 @@ export function createIdeServer({
     if (sync && /\.(md|txt)$/i.test(saved.path)) {
       performSync('save').catch(() => {});
     }
-    scheduleTasteLearningForFile(saved.path);
+
+    if (isTasteEligiblePath(saved.path) && activeConfig?.generation?.enableTasteLearning !== false) {
+      if (reason === 'autosave') {
+        scheduleTasteLearningForFile(saved.path);
+      } else {
+        // Manual save: cancel any pending autosave debounce & suggest non-blocking toast (never burns tokens silently)
+        const pendingTimer = tasteDebounceTimers.get(saved.path);
+        if (pendingTimer) {
+          clearTimeout(pendingTimer);
+          tasteDebounceTimers.delete(saved.path);
+        }
+        const baseline = lastAnalyzedContentMap.get(saved.path) ?? '';
+        const { diffText, changedWords } = computeCompactDiff(baseline, content, 1200);
+        if (changedWords >= 8 && diffText) {
+          broadcast('taste:suggest', {
+            path: saved.path,
+            scope: getTasteScopeForPath(saved.path),
+            changedWords,
+            diffPreview: diffText.slice(0, 600),
+            beforeContent: baseline,
+            afterContent: content
+          });
+        }
+      }
+    }
     res.json(saved);
   }));
 
@@ -405,6 +445,14 @@ export function createIdeServer({
       performSync('create').catch(() => {});
     }
     res.status(201).json(created);
+  }));
+
+  app.patch('/api/chapter/rename', asyncRoute(async (req, res) => {
+    const { chapterNum, title } = req.body || {};
+    const renamed = await renameChapterTitle(cwd, chapterNum, title);
+    broadcast('workspace:filesChanged', { paths: renamed.changedPaths, source: 'api' });
+    performSync('rename').catch(() => {});
+    res.json(renamed);
   }));
 
   app.patch('/api/file/rename', asyncRoute(async (req, res) => {
@@ -474,37 +522,298 @@ export function createIdeServer({
       selectedText = '',
       instruction = '',
       currentDraft = '',
-      round = 1
+      round = 1,
+      stream = false
     } = req.body || {};
 
-    const result = await runInlineProseAssist({
-      mode,
-      chapterPath,
-      fullContent: content,
-      selectionStart,
-      selectionEnd,
-      selectedText,
-      instruction,
-      currentDraft,
-      round,
+    const wantsNdjson = Boolean(stream) || String(req.headers.accept || '').includes('application/x-ndjson');
+    const abortController = new AbortController();
+    const onDisconnect = () => {
+      if (!res.writableEnded) abortController.abort();
+    };
+    res.on('close', onDisconnect);
+
+    const writeNdjson = (obj) => {
+      if (!res.writableEnded && wantsNdjson) {
+        res.write(`${JSON.stringify(obj)}\n`);
+      }
+    };
+
+    try {
+      if (wantsNdjson) {
+        res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.flushHeaders?.();
+      }
+
+      const result = await runInlineProseAssist({
+        mode,
+        chapterPath,
+        fullContent: content,
+        selectionStart,
+        selectionEnd,
+        selectedText,
+        instruction,
+        currentDraft,
+        round,
+        cwd,
+        groqClient,
+        vectorStore,
+        embedder,
+        reranker,
+        config: activeConfig,
+        signal: abortController.signal,
+        onProgress: wantsNdjson ? (evt) => writeNdjson(evt) : null
+      });
+
+      if (groqClient?.quotaManager?.getDashboardData) {
+        try {
+          const quota = await groqClient.quotaManager.getDashboardData(cwd);
+          broadcast('quota:updated', {
+            model: activeConfig?.models?.large || 'openai/gpt-oss-120b',
+            quota
+          });
+        } catch {}
+      }
+
+      if (wantsNdjson) {
+        writeNdjson({ type: 'result', data: result });
+        res.end();
+      } else {
+        res.json(result);
+      }
+    } catch (err) {
+      if (wantsNdjson) {
+        if (!res.writableEnded) {
+          writeNdjson({
+            type: err?.name === 'AbortError' ? 'cancelled' : 'error',
+            error: err?.message || 'Inline assist failed.'
+          });
+          res.end();
+        }
+      } else {
+        throw err;
+      }
+    } finally {
+      res.off('close', onDisconnect);
+    }
+  }));
+
+  app.post('/api/editor/critic', asyncRoute(async (req, res) => {
+    const { path: relPath, beatNum = 1, content = '' } = req.body || {};
+    const { normalized, fullPath } = resolveSafeWorkspacePath(cwd, String(relPath || ''));
+    const chMatch = normalized.match(/^project\/chapter-(\d+)\/(chapter|plan)\.(md|txt)$/i);
+    if (!chMatch) {
+      res.status(400).json({ error: 'On-demand Critic is available for project/chapter-XX/chapter.md or plan.md.' });
+      return;
+    }
+    const chapterNum = parseInt(chMatch[1], 10);
+    const kind = chMatch[2].toLowerCase();
+    const targetBeat = Math.max(1, parseInt(beatNum, 10) || 1);
+
+    if (kind === 'plan') {
+      const planRaw = content || await fs.readFile(fullPath, 'utf8').catch(() => '');
+      const beats = parseBeatsFromPlan(planRaw);
+      const matched = beats.find((b) => b.num === targetBeat) || beats[0];
+      if (!matched) {
+        res.status(400).json({ error: 'No beats found in plan.md to audit.' });
+        return;
+      }
+      const header = parseChapterPlanHeader(planRaw);
+      const priorText = beats.filter((b) => b.num < matched.num).map((b) => b.rawBlock).join('\n\n');
+      const result = await runPlanCritic({
+        beatPlanMarkdown: matched.rawBlock,
+        authorOriginalNotes: matched.authorOriginalNotes || header.authorOriginalNotes || '',
+        authorGuidance: matched.authorNotes || '',
+        chapterSummary: header.chapterSummary || '',
+        priorBeatsText: priorText,
+        cwd,
+        groqClient,
+        config: activeConfig,
+        sessionId: `ondemand_plan_critic_ch${chapterNum}_b${matched.num}`
+      });
+      res.json({ ...result, chapterNum, beatNum: matched.num, beatTitle: matched.title || `Beat ${matched.num}` });
+      return;
+    }
+
+    const result = await auditChapterBeatOnDemand({
       cwd,
+      chapterNum,
+      beatNum: targetBeat,
+      chapterContent: content,
       groqClient,
       vectorStore,
       embedder,
       reranker,
       config: activeConfig
     });
+    res.json(result);
+  }));
 
-    if (groqClient?.quotaManager?.getDashboardData) {
-      try {
-        const quota = await groqClient.quotaManager.getDashboardData(cwd);
-        broadcast('quota:updated', {
-          model: activeConfig?.models?.large || 'openai/gpt-oss-120b',
-          quota
-        });
-      } catch {}
+  app.post('/api/butterfly/check', asyncRoute(async (req, res) => {
+    const {
+      chapterNum,
+      beatNum,
+      fileType = 'chapter',
+      beforeContent = '',
+      afterContent = '',
+      stream = false
+    } = req.body || {};
+
+    const wantsNdjson = Boolean(stream) || String(req.headers.accept || '').includes('application/x-ndjson');
+    const abortController = new AbortController();
+    const onDisconnect = () => {
+      if (!res.writableEnded) abortController.abort();
+    };
+    res.on('close', onDisconnect);
+
+    const writeNdjson = (obj) => {
+      if (!res.writableEnded && wantsNdjson) {
+        res.write(`${JSON.stringify(obj)}\n`);
+      }
+    };
+
+    try {
+      if (wantsNdjson) {
+        res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.flushHeaders?.();
+      }
+      const result = await runButterflyCheck({
+        cwd,
+        editedChapter: chapterNum,
+        editedBeat: beatNum,
+        fileType: fileType === 'plan' ? 'plan' : 'chapter',
+        beforeContent,
+        afterContent,
+        groqClient,
+        config: activeConfig,
+        vectorStore,
+        embedder,
+        signal: abortController.signal,
+        onProgress: wantsNdjson ? (evt) => writeNdjson(evt) : null
+      });
+      if (conversationMgr?.recordWorkflowEvent) {
+        await conversationMgr.recordWorkflowEvent({
+          workflow: 'butterfly_check',
+          summary: `Butterfly Check Ch ${result.editedChapter} Beat ${result.editedBeat}: ${result.issues.length} issue(s)`,
+          chapterNum: result.editedChapter,
+          beatNum: result.editedBeat
+        }).catch(() => {});
+      }
+      if (wantsNdjson) {
+        writeNdjson({ type: 'result', data: result });
+        res.end();
+      } else {
+        res.json(result);
+      }
+    } catch (err) {
+      if (wantsNdjson) {
+        if (!res.writableEnded) {
+          writeNdjson({
+            type: err?.name === 'AbortError' ? 'cancelled' : 'error',
+            error: err?.message || 'Butterfly Check failed.'
+          });
+          res.end();
+        }
+      } else {
+        throw err;
+      }
+    } finally {
+      res.off('close', onDisconnect);
     }
+  }));
 
+  app.post('/api/butterfly/report', asyncRoute(async (req, res) => {
+    const report = await saveButterflyReport(cwd, req.body || {});
+    if (conversationMgr?.appendTimelineEntry) {
+      await conversationMgr.appendTimelineEntry({
+        kind: 'assistant',
+        content: report.markdown
+      }).catch(() => {});
+    }
+    broadcast('workspace:filesChanged', { paths: [report.relativePath], source: 'butterfly' });
+    res.json(report);
+  }));
+
+  app.post('/api/taste/learn', asyncRoute(async (req, res) => {
+    const {
+      path: relPath = '',
+      scope = '',
+      changeKind = 'manual_save',
+      beforeContent = '',
+      afterContent = '',
+      feedbackText = '',
+      contextLabel = ''
+    } = req.body || {};
+
+    const resolvedScope = scope || getTasteScopeForPath(relPath);
+    const result = await learnFromAuthorChange({
+      cwd,
+      groqClient,
+      vectorStore,
+      embedder,
+      config: activeConfig,
+      sourcePath: relPath,
+      changeKind,
+      scope: resolvedScope,
+      beforeContent,
+      afterContent,
+      feedbackText,
+      contextLabel: contextLabel || relPath
+    });
+
+    if (result.learned) {
+      if (relPath && afterContent) {
+        lastAnalyzedContentMap.set(relPath, afterContent);
+      }
+      broadcast('workspace:filesChanged', { paths: [result.path], source: 'taste' });
+      broadcast('taste:updated', {
+        path: result.path,
+        lessonId: result.lessonId,
+        scope: result.scope,
+        sourcePath: relPath,
+        intent: result.intent,
+        tasteLesson: result.tasteLesson,
+        exactChanges: result.exactChanges,
+        autonomous: false
+      });
+    }
+    res.json(result);
+  }));
+
+  app.patch('/api/taste/entry', asyncRoute(async (req, res) => {
+    const { lessonId, scope = 'writing', intent, tasteLesson, exactChanges } = req.body || {};
+    const result = await updateTasteEntry({
+      cwd,
+      lessonId,
+      scope,
+      intent,
+      tasteLesson,
+      exactChanges,
+      vectorStore,
+      embedder,
+      config: activeConfig
+    });
+    if (result.updated) {
+      broadcast('workspace:filesChanged', { paths: [result.path], source: 'taste' });
+    }
+    res.json(result);
+  }));
+
+  app.post('/api/taste/undo', asyncRoute(async (req, res) => {
+    const { lessonId = '' } = req.body || {};
+    const result = await undoLastTasteLesson({
+      cwd,
+      lessonId,
+      vectorStore,
+      embedder,
+      config: activeConfig
+    });
+    if (result.undone) {
+      broadcast('workspace:filesChanged', { paths: [result.path], source: 'taste' });
+    }
     res.json(result);
   }));
 
@@ -806,6 +1115,30 @@ export function createIdeServer({
           config: activeConfig,
           ui: adapter
         });
+      } else if (lower === '/butterfly' || lower.startsWith('/butterfly ')) {
+        const arg = trimmed.slice(10).trim();
+        const parts = arg.split(/\s+/).filter(Boolean);
+        const st = await loadState(cwd);
+        const ch = parseInt(parts[0], 10) || st.activeChapter || 1;
+        const b = parseInt(parts[1], 10) || st.activeBeat || 1;
+        const fileType = parts.includes('plan') ? 'plan' : 'chapter';
+        const spin = adapter.spinner(`Running Butterfly Check from Ch ${ch} Beat ${b} (${fileType})...`).start();
+        const res = await runButterflyCheck({
+          cwd,
+          editedChapter: ch,
+          editedBeat: b,
+          fileType,
+          groqClient,
+          config: activeConfig,
+          vectorStore,
+          embedder,
+          signal: adapter.signal,
+          onProgress: (evt) => {
+            if (evt.message) spin.text = evt.message;
+          }
+        });
+        spin.succeed(`Butterfly Check complete: ${res.issues.length} issue(s) across ${res.wavesScanned} wave(s).`);
+        adapter.emitMeta('butterfly_result', res);
       } else if (lower === '/export' || lower.startsWith('/export ')) {
         const arg = trimmed.slice(7).trim();
         const exportRes = await runExportWorkflow({

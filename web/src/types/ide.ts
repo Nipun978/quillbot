@@ -48,6 +48,71 @@ export interface InlineAssistResponse {
   round: number;
 }
 
+export interface InlineAssistProgressEvent {
+  type: 'status' | 'waiting' | 'result' | 'error' | 'cancelled';
+  message?: string;
+  remaining?: number;
+  total?: number;
+  reason?: string;
+  data?: InlineAssistResponse;
+  error?: string;
+}
+
+export interface ButterflyIssue {
+  id: string;
+  chapterNum: number;
+  beatNum: number;
+  direction: 'upstream' | 'downstream' | 'same_chapter';
+  fileType: 'chapter' | 'plan';
+  severity: 'minor' | 'major';
+  conflict: string;
+  evidence?: string;
+  suggestedFix?: string;
+  fixPrompt?: string;
+  status?: 'open' | 'ignored' | 'fixed';
+}
+
+export interface ButterflyResult {
+  editedChapter: number;
+  editedBeat: number;
+  fileType: 'chapter' | 'plan';
+  wavesScanned: number;
+  skippedChapters: number[];
+  issues: ButterflyIssue[];
+}
+
+export interface CriticAuditResponse {
+  chapterNum: number;
+  beatNum: number;
+  beatTitle?: string;
+  kind?: 'prose' | 'plan';
+  passed: boolean;
+  severity: string;
+  skipped?: boolean;
+  skipReason?: string;
+  checklist?: Record<string, boolean>;
+  issues: CriticIssue[];
+}
+
+export interface TasteSuggestion {
+  path: string;
+  scope: 'writing' | 'planning';
+  changedWords: number;
+  diffPreview?: string;
+  beforeContent: string;
+  afterContent: string;
+}
+
+export interface TasteLessonNotice {
+  lessonId: string;
+  scope: 'writing' | 'planning';
+  sourcePath?: string;
+  intent: string;
+  tasteLesson: string;
+  exactChanges?: Array<{ category: string; before: string; after: string }>;
+  autonomous?: boolean;
+}
+
 export interface SelectionAnchorCoords {
   top: number;
   bottom: number;
@@ -131,6 +196,8 @@ export interface MaskedConfig {
     continuityTailWords: number;
     slidingChatWindowTurns: number;
     enableContinuityCritic: boolean;
+    enablePlanCritic?: boolean;
+    defaultWriteGranularity?: 'full_beat' | 'step_by_step' | 'skeleton_first';
     enableTasteLearning?: boolean;
   };
   defaultPlanningCreativity: string;
@@ -263,8 +330,12 @@ export interface CriticIssue {
 export interface PromptRequestData {
   sessionId: string;
   requestId: string;
-  kind: 'text' | 'select' | 'references' | 'clarification_step';
+  kind: 'text' | 'select' | 'references' | 'clarification_step' | 'preflight';
   message: string;
+  title?: string;
+  intent?: string;
+  targetLabel?: string;
+  contextFiles?: string[];
   defaultValue?: string;
   allowBack?: boolean;
   multiline?: boolean;

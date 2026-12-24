@@ -113,7 +113,7 @@ Driftwood and lanterns cover the wharf.
 
 test('Grounding Integrity: chatBible enforces MANUSCRIPT GROUNDING RULE and deduplicates tier 2 summaries', async () => {
   const fs = await import('node:fs/promises');
-  const chatBibleSrc = await fs.readFile('src/workflows/chatBible.js', 'utf8');
+  const chatBibleSrc = await fs.readFile('src/workflows/bible/workflow.js', 'utf8');
 
   // Verify manuscript grounding rule exists
   assert.ok(chatBibleSrc.includes('MANUSCRIPT GROUNDING RULE: You may ONLY state that a character, event, or object "appears in the written manuscript"'));

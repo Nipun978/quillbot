@@ -5,11 +5,12 @@ import type { BootstrapState } from '../../types/ide';
 interface StatusBarProps {
   status: BootstrapState | null;
   wsConnected: boolean;
+  presentStatus?: string;
   onSync: () => void;
   onRefreshStatus: () => void;
 }
 
-export function StatusBar({ status, wsConnected, onSync, onRefreshStatus }: StatusBarProps) {
+export function StatusBar({ status, wsConnected, presentStatus = '', onSync, onRefreshStatus }: StatusBarProps) {
   const [showQuota, setShowQuota] = useState(false);
   const lastHoverRefreshRef = useRef(0);
 
@@ -47,9 +48,9 @@ export function StatusBar({ status, wsConnected, onSync, onRefreshStatus }: Stat
         color: 'var(--text-secondary)'
       }}
     >
-      {/* Bottom Left: Live Connection Indicator Only */}
-      <div className="flex items-center gap-3 min-w-0">
-        <span className="flex items-center gap-1.5" title={wsConnected ? 'WebSocket connected' : 'Reconnecting...'}>
+      {/* Bottom Left: Live Connection Indicator + Present Status (text only, no buttons) */}
+      <div className="flex items-center gap-2.5 min-w-0">
+        <span className="flex items-center gap-1.5 shrink-0" title={wsConnected ? 'WebSocket connected' : 'Reconnecting...'}>
           {wsConnected ? (
             <Wifi className="w-3 h-3" style={{ color: 'var(--success)' }} />
           ) : (
@@ -57,6 +58,14 @@ export function StatusBar({ status, wsConnected, onSync, onRefreshStatus }: Stat
           )}
           <span>{wsConnected ? 'Live' : 'Reconnecting'}</span>
         </span>
+        {presentStatus && (
+          <>
+            <span className="w-px h-3 shrink-0" style={{ background: 'var(--border-strong)' }} />
+            <span className="truncate" style={{ color: 'var(--text-muted)' }}>
+              {presentStatus}
+            </span>
+          </>
+        )}
       </div>
 
       {/* Bottom Right: RAG Sync + Tier & Daily Usage Pill */}
@@ -88,43 +97,63 @@ export function StatusBar({ status, wsConnected, onSync, onRefreshStatus }: Stat
               setShowQuota((v) => !v);
             }}
             className="flex items-center gap-1.5 px-1.5 py-0.5 rounded transition-colors hover:bg-[var(--bg-hover)]"
-            title="Hover to inspect daily usage remaining"
+            title="Hover to compare Free Tier vs Paid Tier"
           >
-            <Activity className="w-3 h-3" style={{ color: 'var(--accent-hover)' }} />
+            <Activity className="w-3 h-3" style={{ color: isPaid ? 'var(--success)' : 'var(--accent-hover)' }} />
             <span className="font-medium">
-              {isPaid ? 'Paid Tier' : `Daily Left: ${dailyPct}%`}
+              {isPaid ? 'Paid Tier' : 'Free Tier'}
             </span>
           </button>
 
           {showQuota && (
             <div
-              className="absolute right-0 bottom-7 w-72 rounded-lg border shadow-2xl p-3 z-50 text-xs space-y-2.5"
+              className="absolute right-0 bottom-7 w-80 rounded-lg border shadow-2xl p-3 z-50 text-xs space-y-2.5"
               style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
             >
-              <div className="pb-2 border-b" style={{ borderColor: 'var(--border)' }}>
-                <div className="font-semibold text-[var(--text-primary)]">
-                  {isPaid ? 'Paid / Developer Tier' : 'Free Tier Daily Usage'}
+              <div className="pb-2 border-b flex items-center justify-between gap-2" style={{ borderColor: 'var(--border)' }}>
+                <div>
+                  <div className="font-semibold text-[var(--text-primary)]">Free Tier vs Paid Tier</div>
+                  <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                    Active plan: <strong style={{ color: isPaid ? 'var(--success)' : 'var(--accent-hover)' }}>{isPaid ? 'Paid / Developer' : 'Free'}</strong>
+                  </div>
                 </div>
-                <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  {isPaid ? 'Pay-As-You-Go (Uncapped daily quota)' : 'Free Plan (45s cooldown between generations)'}
-                </div>
+                {!isUncapped && (
+                  <span className="text-[10px] font-semibold tabular-nums px-1.5 py-0.5 rounded border" style={{ borderColor: 'var(--border)', color: barColor }}>
+                    {dailyPct}% left
+                  </span>
+                )}
               </div>
 
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-[11px]">
-                  <span style={{ color: 'var(--text-secondary)' }}>Daily Usage Left</span>
-                  <span className="font-semibold tabular-nums" style={{ color: barColor }}>
-                    {isUncapped ? '100% (Uncapped)' : `${dailyPct}%`}
-                  </span>
+              <div className="space-y-1.5 text-[11px]">
+                <div className="grid grid-cols-[1.2fr_1fr_1fr] gap-2 pb-1 border-b font-semibold text-[10px] uppercase tracking-wider" style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}>
+                  <span>Feature</span>
+                  <span style={{ color: !isPaid ? 'var(--accent-hover)' : undefined }}>Free</span>
+                  <span style={{ color: isPaid ? 'var(--success)' : undefined }}>Paid</span>
                 </div>
-                <div
-                  className="w-full h-2 rounded-full overflow-hidden"
-                  style={{ background: 'var(--bg-panel)' }}
-                >
-                  <div
-                    className="h-full rounded-full transition-all duration-300"
-                    style={{ width: `${dailyPct}%`, background: barColor }}
-                  />
+                <div className="grid grid-cols-[1.2fr_1fr_1fr] gap-2">
+                  <span style={{ color: 'var(--text-secondary)' }}>Core Story Bible</span>
+                  <span>Included</span>
+                  <span>Included</span>
+                </div>
+                <div className="grid grid-cols-[1.2fr_1fr_1fr] gap-2">
+                  <span style={{ color: 'var(--text-secondary)' }}>References &amp; Folders</span>
+                  <span style={{ color: 'var(--text-muted)' }}>Omitted</span>
+                  <span style={{ color: 'var(--success)' }}>Indexed</span>
+                </div>
+                <div className="grid grid-cols-[1.2fr_1fr_1fr] gap-2">
+                  <span style={{ color: 'var(--text-secondary)' }}>Reasoning Effort</span>
+                  <span>Low / Med</span>
+                  <span>Low / Med / High</span>
+                </div>
+                <div className="grid grid-cols-[1.2fr_1fr_1fr] gap-2">
+                  <span style={{ color: 'var(--text-secondary)' }}>Gen. Cooldown</span>
+                  <span>45s buffer</span>
+                  <span style={{ color: 'var(--success)' }}>0s (Skippable)</span>
+                </div>
+                <div className="grid grid-cols-[1.2fr_1fr_1fr] gap-2">
+                  <span style={{ color: 'var(--text-secondary)' }}>Daily Quota</span>
+                  <span>Capped</span>
+                  <span style={{ color: 'var(--success)' }}>Pay-as-you-go</span>
                 </div>
               </div>
             </div>

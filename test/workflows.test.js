@@ -75,7 +75,7 @@ test('completer autocompletes slash commands cleanly', () => {
   assert.equal(line1, '/w');
 
   const [hits2, line2] = completer('/b');
-  assert.deepEqual(hits2, ['/bible']);
+  assert.deepEqual(hits2, ['/bible', '/butterfly']);
   assert.equal(line2, '/b');
 
   const [allHits] = completer('/');

@@ -10,6 +10,7 @@ import { runPlanChapterWorkflow } from '../workflows/planChapter.js';
 import { runWriteChapterWorkflow } from '../workflows/writeChapter.js';
 import { runExportWorkflow } from '../workflows/exportManuscript.js';
 import { runAutonomousAgent } from '../workflows/autonomousAgent.js';
+import { runButterflyCheck, saveButterflyReport, formatButterflyMarkdownReport } from '../workflows/butterflyEngine.js';
 import { syncAllFiles, getTrackedFiles } from '../rag/fileSync.js';
 import { runOnboardingWizard } from '../config/configManager.js';
 import { enableStdinProtection, ensureStdinRaw } from './ttyManager.js';
@@ -20,6 +21,7 @@ export const SLASH_COMMANDS = [
   '/bible',
   '/plan',
   '/write',
+  '/butterfly',
   '/export',
   '/archive',
   '/load',
@@ -44,6 +46,7 @@ export async function showSlashCommandMenu() {
 
   const choices = [
     { name: `${chalk.bold.cyan('/write')}    ${chalk.dim('—')} Write or edit chapter beat-by-beat`, value: '/write' },
+    { name: `${chalk.bold.cyan('/butterfly')} ${chalk.dim('—')} Audit cross-chapter ripple conflicts via .condensed/`, value: '/butterfly' },
     { name: `${chalk.bold.cyan('/plan')}     ${chalk.dim('—')} Plan or edit chapter beats (full chapter or single beat)`, value: '/plan' },
     { name: `${chalk.bold.cyan('/bible')}    ${chalk.dim('—')} Story Bible canon (query, create, edit, list, save)`, value: '/bible' },
     { name: `${chalk.bold.cyan('/export')}   ${chalk.dim('—')} Export chapter, range (e.g. 1-3), or manuscript`, value: '/export' },
@@ -520,6 +523,41 @@ export async function startRepl({
           conversationMgr,
           config
         });
+        continue;
+      }
+
+      // Handle Butterfly Engine
+      if (input.startsWith('/butterfly')) {
+        const arg = input.slice(10).trim();
+        const parts = arg.split(/\s+/).filter(Boolean);
+        const state = await loadState(cwd);
+        const ch = parseInt(parts[0], 10) || state.activeChapter || 1;
+        const b = parseInt(parts[1], 10) || state.activeBeat || 1;
+        const fileType = parts.includes('plan') ? 'plan' : 'chapter';
+        const spin = createSpinner(`Running Butterfly Check from Ch ${ch} Beat ${b} (${fileType})...`).start();
+        try {
+          const res = await runButterflyCheck({
+            cwd,
+            editedChapter: ch,
+            editedBeat: b,
+            fileType,
+            groqClient,
+            config,
+            vectorStore,
+            embedder,
+            onProgress: (evt) => {
+              if (evt.message) spin.text = evt.message;
+            }
+          });
+          spin.succeed(`Butterfly Check complete: ${res.issues.length} issue(s) across ${res.wavesScanned} wave(s).`);
+          console.log(formatButterflyMarkdownReport(res));
+          if (res.issues.length > 0) {
+            const saved = await saveButterflyReport(cwd, res);
+            console.log(chalk.dim(`Saved report to ${saved.relativePath}\n`));
+          }
+        } catch (err) {
+          spin.fail(`Butterfly Check failed: ${err.message}`);
+        }
         continue;
       }
 

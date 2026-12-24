@@ -200,7 +200,9 @@ test('runAutonomousAgent plans beat-by-beat with autofill & per-beat clarificati
       origEmit(event, data);
       if (event === 'prompt:request') {
         setImmediate(() => {
-          if (data.kind === 'text') {
+          if (data.kind === 'preflight') {
+            adapter.resolveRequest(data.requestId, { decision: 'proceed' });
+          } else if (data.kind === 'text') {
             observedDefaults.push({ message: data.message, defaultValue: data.defaultValue });
             promptOrder.push(`text:${data.message.slice(0, 28)}`);
             adapter.resolveRequest(data.requestId, { value: data.defaultValue || 'Autofilled response' });
@@ -344,7 +346,11 @@ test('runAutonomousAgent delivers @chapter attachments to Q&A and Story Bible ed
       emit: (event, data) => {
         if (event === 'prompt:request') {
           setImmediate(() => {
-            adapter.resolveRequest(data.requestId, { value: data.defaultValue || 'Add Captain Lyra from chapter 1.' });
+            if (data.kind === 'preflight') {
+              adapter.resolveRequest(data.requestId, { decision: 'proceed' });
+            } else {
+              adapter.resolveRequest(data.requestId, { value: data.defaultValue || 'Add Captain Lyra from chapter 1.' });
+            }
           });
         }
         if (event === 'review:request') {

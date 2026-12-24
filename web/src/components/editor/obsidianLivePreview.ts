@@ -1,4 +1,4 @@
-import { type EditorState, Range, StateField } from '@codemirror/state';
+import { type EditorState, Facet, Range, StateField } from '@codemirror/state';
 import {
   Decoration,
   type DecorationSet,
@@ -7,6 +7,75 @@ import {
   type ViewUpdate,
   WidgetType
 } from '@codemirror/view';
+
+export interface BeatInlineActions {
+  enabled: boolean;
+  onCritic?: (beatNum: number) => void;
+  onButterfly?: (beatNum: number) => void;
+}
+
+export const beatActionsFacet = Facet.define<BeatInlineActions, BeatInlineActions>({
+  combine: (values) => values[values.length - 1] || { enabled: false }
+});
+
+function createBeatActionGroup(beatNum: number, actions: BeatInlineActions): HTMLElement {
+  const wrap = document.createElement('span');
+  wrap.className = 'cm-live-beat-actions';
+
+  if (actions.onCritic) {
+    const criticBtn = document.createElement('button');
+    criticBtn.type = 'button';
+    criticBtn.className = 'cm-live-beat-btn cm-live-beat-btn--critic';
+    criticBtn.textContent = 'Critic';
+    criticBtn.title = `Audit Beat ${beatNum} with Critic`;
+    criticBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    criticBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      actions.onCritic?.(beatNum);
+    });
+    wrap.appendChild(criticBtn);
+  }
+
+  if (actions.onButterfly) {
+    const bfBtn = document.createElement('button');
+    bfBtn.type = 'button';
+    bfBtn.className = 'cm-live-beat-btn cm-live-beat-btn--butterfly';
+    bfBtn.textContent = 'Butterfly';
+    bfBtn.title = `Run Butterfly Check from Beat ${beatNum}`;
+    bfBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    bfBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      actions.onButterfly?.(beatNum);
+    });
+    wrap.appendChild(bfBtn);
+  }
+
+  return wrap;
+}
+
+class BeatHeadingActionsWidget extends WidgetType {
+  constructor(private beatNum: number, private hasCritic: boolean, private hasButterfly: boolean) {
+    super();
+  }
+  eq(other: BeatHeadingActionsWidget) {
+    return this.beatNum === other.beatNum && this.hasCritic === other.hasCritic && this.hasButterfly === other.hasButterfly;
+  }
+  toDOM(view: EditorView) {
+    const actions = view.state.facet(beatActionsFacet);
+    return createBeatActionGroup(this.beatNum, actions);
+  }
+  ignoreEvent() {
+    return true;
+  }
+}
 
 class BulletWidget extends WidgetType {
   toDOM() {
@@ -26,17 +95,33 @@ class HrWidget extends WidgetType {
 }
 
 class BeatMarkerWidget extends WidgetType {
-  constructor(private beatNum: string) {
+  constructor(private beatNum: string, private showActions: boolean, private hasCritic: boolean, private hasButterfly: boolean) {
     super();
   }
   eq(other: BeatMarkerWidget) {
-    return this.beatNum === other.beatNum;
+    return (
+      this.beatNum === other.beatNum &&
+      this.showActions === other.showActions &&
+      this.hasCritic === other.hasCritic &&
+      this.hasButterfly === other.hasButterfly
+    );
   }
-  toDOM() {
+  toDOM(view: EditorView) {
+    const holder = document.createElement('span');
+    holder.style.display = 'inline-flex';
+    holder.style.alignItems = 'center';
     const badge = document.createElement('span');
     badge.className = 'cm-live-beat-pill';
     badge.textContent = `Beat ${this.beatNum}`;
-    return badge;
+    holder.appendChild(badge);
+    if (this.showActions) {
+      const actions = view.state.facet(beatActionsFacet);
+      holder.appendChild(createBeatActionGroup(parseInt(this.beatNum, 10) || 1, actions));
+    }
+    return holder;
+  }
+  ignoreEvent() {
+    return true;
   }
 }
 
@@ -209,9 +294,20 @@ function buildDecorations(view: EditorView): DecorationSet {
       // Quillbot beat marker: <!-- BEAT N -->
       const beatMatch = text.match(/^\s*<!--\s*BEAT\s+(\d+)\s*-->\s*$/i);
       if (beatMatch) {
+        const actions = view.state.facet(beatActionsFacet);
+        const showActs = Boolean(actions.enabled && (actions.onCritic || actions.onButterfly));
         if (!isActiveLine) {
           decos.push(
-            Decoration.replace({ widget: new BeatMarkerWidget(beatMatch[1]) }).range(line.from, line.to)
+            Decoration.replace({
+              widget: new BeatMarkerWidget(beatMatch[1], showActs, Boolean(actions.onCritic), Boolean(actions.onButterfly))
+            }).range(line.from, line.to)
+          );
+        } else if (showActs) {
+          decos.push(
+            Decoration.widget({
+              widget: new BeatHeadingActionsWidget(parseInt(beatMatch[1], 10) || 1, Boolean(actions.onCritic), Boolean(actions.onButterfly)),
+              side: 1
+            }).range(line.to)
           );
         }
         continue;
@@ -235,6 +331,20 @@ function buildDecorations(view: EditorView): DecorationSet {
           decos.push(Decoration.replace({}).range(line.from, line.from + headingMatch[0].length));
         }
         decorateInlineMarkdown(view, line.from, text, decos);
+
+        // Plan beat heading: ### Beat N: Title -> inline on-demand Critic & Butterfly buttons
+        const planBeatMatch = text.match(/^#{2,3}\s+Beat\s+(\d+)\b/i);
+        if (planBeatMatch) {
+          const actions = view.state.facet(beatActionsFacet);
+          if (actions.enabled && (actions.onCritic || actions.onButterfly)) {
+            decos.push(
+              Decoration.widget({
+                widget: new BeatHeadingActionsWidget(parseInt(planBeatMatch[1], 10) || 1, Boolean(actions.onCritic), Boolean(actions.onButterfly)),
+                side: 1
+              }).range(line.to)
+            );
+          }
+        }
         continue;
       }
 

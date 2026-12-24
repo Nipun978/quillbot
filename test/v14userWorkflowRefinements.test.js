@@ -189,7 +189,7 @@ test('6. Two-step Planning Guidance: Merges events outline and author notes/inst
 });
 
 test('7. Post-Beat Planning Menu: planChapter source code verifies currentBeatNum >= 1 triggers options menu', async () => {
-  const planChapterSource = await fs.readFile(path.join(process.cwd(), 'src/workflows/planChapter.js'), 'utf8');
+  const planChapterSource = await fs.readFile(path.join(process.cwd(), 'src/workflows/plan/workflow.js'), 'utf8');
   assert.match(planChapterSource, /if\s*\(currentBeatNum\s*>=\s*1\s*&&\s*process\.stdin\.isTTY\)/);
   assert.match(planChapterSource, /choices:\s*\[\s*\{\s*name:\s*`Plan Beat \$\{currentBeatNum \+ 1\}`/);
   assert.match(planChapterSource, /Start Writing Chapter/);

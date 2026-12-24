@@ -190,11 +190,34 @@ function normalizeAutofill(rawAutofill, fallbackGuidance = '') {
   return { chapterEvents, chapterNotes, beats };
 }
 
+export const VALID_AGENT_INTENTS = new Set([
+  'plan_and_write_chapter',
+  'plan_chapter',
+  'write_chapter',
+  'bible_create',
+  'bible_edit',
+  'bible_query',
+  'story_question',
+  'export_manuscript',
+  'init_project'
+]);
+
+const MUTATING_INTENTS = new Set([
+  'plan_and_write_chapter',
+  'plan_chapter',
+  'write_chapter',
+  'bible_create',
+  'bible_edit',
+  'init_project'
+]);
+
 export async function classifyAgentIntent({
   message,
   projectSummary,
   groqClient,
   editorContext = null,
+  recentTurns = [],
+  recentWorkflowEvents = [],
   signal = null
 }) {
   const ctxLines = [
@@ -215,13 +238,20 @@ export async function classifyAgentIntent({
     ctxLines.push(`Attached @Files: ${editorContext.mentionedFiles.join(', ')}`);
   }
 
+  const recentWfBlock = Array.isArray(recentWorkflowEvents) && recentWorkflowEvents.length > 0
+    ? `\nRecent Workflow Actions:\n${recentWorkflowEvents.slice(-4).map((e) => `- ${e.summary}`).join('\n')}`
+    : '';
+  const recentTurnBlock = Array.isArray(recentTurns) && recentTurns.length > 0
+    ? `\nRecent Conversation Turns:\n${recentTurns.slice(-4).map((t) => `${t.role}: ${String(t.content || '').slice(0, 180)}`).join('\n')}`
+    : '';
+
   const parsed = await groqClient.jsonCompletion({
     model: 'small',
     messages: [
       { role: 'system', content: AGENT_INTENT_ROUTER_SYSTEM_PROMPT },
       {
         role: 'user',
-        content: `Workspace State:\n${ctxLines.join('\n')}\n\nAuthor Message:\n${message}`
+        content: `Workspace State:\n${ctxLines.join('\n')}${recentWfBlock}${recentTurnBlock}\n\nAuthor Message:\n${message}`
       }
     ],
     temperature: 0.1,
@@ -232,8 +262,14 @@ export async function classifyAgentIntent({
     workflow: 'AGENT_INTENT_ROUTER'
   });
 
+  const rawIntent = String(parsed?.intent || '').trim();
+  const validIntent = VALID_AGENT_INTENTS.has(rawIntent) ? rawIntent : 'story_question';
+  const rawConf = typeof parsed?.confidence === 'number' && Number.isFinite(parsed.confidence)
+    ? parsed.confidence
+    : (VALID_AGENT_INTENTS.has(rawIntent) ? 0.75 : 0.4);
+
   return {
-    intent: parsed?.intent || 'story_question',
+    intent: validIntent,
     chapterNum: Number.isInteger(parsed?.chapterNum) && parsed.chapterNum > 0
       ? parsed.chapterNum
       : (parsed?.chapterNum ? parseInt(parsed.chapterNum, 10) || null : null),
@@ -247,7 +283,7 @@ export async function classifyAgentIntent({
     autofill: parsed?.autofill || null,
     exportArg: parsed?.exportArg || null,
     synopsis: parsed?.synopsis || null,
-    confidence: typeof parsed?.confidence === 'number' ? parsed.confidence : 0.7,
+    confidence: Math.max(0, Math.min(1, rawConf)),
     summary: parsed?.summary || ''
   };
 }
@@ -298,7 +334,10 @@ export async function runAutonomousAgent({
   const projectSummary = await gatherProjectContextSummary(cwd);
 
   let routed = intentOverride;
+  let routerFailed = false;
   if (!routed) {
+    const recentTurns = conversationMgr?.getRecentTurns ? conversationMgr.getRecentTurns(4) : [];
+    const recentWorkflowEvents = conversationMgr?.getRecentWorkflowEvents ? conversationMgr.getRecentWorkflowEvents(4) : [];
     const routeSpinner = activeUi.spinner('Understanding request and planning execution...').start();
     try {
       routed = await classifyAgentIntent({
@@ -306,12 +345,15 @@ export async function runAutonomousAgent({
         projectSummary,
         groqClient,
         editorContext: scopedEditorContext,
+        recentTurns,
+        recentWorkflowEvents,
         signal: activeUi.signal
       });
       routeSpinner.succeed(routed.summary || `Intent: ${routed.intent}`);
     } catch (err) {
       if (err?.name === 'AbortError') throw err;
-      routeSpinner.stop();
+      routeSpinner.warn(`Intent router unavailable (${err?.message || 'unknown error'}).`);
+      routerFailed = true;
       routed = {
         intent: 'story_question',
         chapterNum: null,
@@ -323,9 +365,106 @@ export async function runAutonomousAgent({
         autofill: null,
         exportArg: null,
         synopsis: null,
-        confidence: 0.5,
-        summary: 'Answer story question via Hybrid RAG'
+        confidence: 0,
+        summary: 'Intent router failed — ask user how to proceed'
       };
+    }
+  }
+
+  // Visible error handling when intent router fails (never silently swallow into story_question)
+  if (routerFailed && activeUi.isInteractive) {
+    const fallbackChoice = await activeUi.select({
+      message: 'Could not classify your request automatically. How would you like to proceed?',
+      choices: [
+        { name: 'Answer as a story / RAG question', value: 'story_question' },
+        { name: 'Cancel so I can rephrase or use a /command', value: 'cancel' }
+      ],
+      defaultValue: 'story_question'
+    });
+    if (isEscapeBack(fallbackChoice) || fallbackChoice === 'cancel') {
+      return { intent: 'cancelled', completed: false, cancelled: true };
+    }
+  }
+
+  // Confidence gate: when routing confidence is low (< 0.7), ask one quick disambiguation card
+  if (!intentOverride && !routerFailed && activeUi.isInteractive && routed.confidence < 0.7) {
+    const disambig = await activeUi.select({
+      message: `I'm not fully certain (${Math.round(routed.confidence * 100)}% confidence). Did you mean:`,
+      choices: [
+        { name: `${routed.summary || routed.intent} (detected intent)`, value: routed.intent },
+        { name: 'Just answer as a story / continuity question', value: 'story_question' },
+        { name: 'Look up strictly in Story Bible', value: 'bible_query' },
+        { name: 'Cancel', value: 'cancel' }
+      ],
+      defaultValue: routed.intent
+    });
+    if (isEscapeBack(disambig) || disambig === 'cancel') {
+      return { intent: 'cancelled', completed: false, cancelled: true };
+    }
+    routed.intent = disambig;
+  }
+
+  // Interactive Pre-Flight Contract for natural-language mutating intents (slash commands bypass this)
+  if (!intentOverride && MUTATING_INTENTS.has(routed.intent) && typeof activeUi.confirmPreFlight === 'function' && activeUi.isInteractive) {
+    const targetLabel = (() => {
+      if (routed.intent === 'bible_edit' || routed.intent === 'bible_create') {
+        const file = routed.bibleFile || pickDefaultBibleFile(routed.bibleInstruction || trimmed, projectSummary.bibleFiles);
+        return `story-bible/${file}`;
+      }
+      if (routed.intent === 'init_project') return 'story-bible/ (initialize all 4 canon files)';
+      const ch = routed.chapterNum || (routed.intent === 'plan_and_write_chapter' ? projectSummary.nextNewChapterNum : projectSummary.activeChapter) || 1;
+      if (routed.beatMode === 'add') return `Chapter ${ch} (add new beat)`;
+      if (routed.beatNum) return `Chapter ${ch}, Beat ${routed.beatNum}`;
+      return `Chapter ${ch}`;
+    })();
+    const contextFiles = [
+      ...(scopedEditorContext?.mentionedFiles || []),
+      ...(projectSummary.bibleFiles.slice(0, 2).map((f) => `story-bible/${f}`))
+    ];
+    const pf = await activeUi.confirmPreFlight({
+      title: `I read this as: ${routed.intent.replace(/_/g, ' ')}`,
+      summary: routed.summary || trimmed.slice(0, 120),
+      intent: routed.intent,
+      targetLabel,
+      contextFiles
+    });
+    if (pf?.decision === 'cancel') {
+      return { intent: 'cancelled', completed: false, cancelled: true };
+    }
+    if (pf?.decision === 'question') {
+      routed.intent = 'story_question';
+    } else if (pf?.decision === 'adjust') {
+      if (routed.intent === 'bible_edit' || routed.intent === 'bible_create') {
+        const nextFile = await activeUi.promptText({
+          message: 'Target Story Bible file:',
+          defaultValue: routed.bibleFile || pickDefaultBibleFile(routed.bibleInstruction || trimmed, projectSummary.bibleFiles),
+          prefill: 'editable'
+        });
+        if (!isEscapeBack(nextFile) && String(nextFile || '').trim()) {
+          routed.bibleFile = String(nextFile).trim().replace(/^story-bible\//i, '');
+        }
+      } else if (routed.intent !== 'init_project') {
+        const nextTarget = await activeUi.promptText({
+          message: 'Enter target chapter (and optional beat, e.g. "2" or "2 3" or "2 add"):',
+          defaultValue: `${routed.chapterNum || projectSummary.activeChapter || 1}${routed.beatMode === 'add' ? ' add' : routed.beatNum ? ` ${routed.beatNum}` : ''}`,
+          prefill: 'editable'
+        });
+        if (!isEscapeBack(nextTarget) && String(nextTarget || '').trim()) {
+          const parts = String(nextTarget).trim().split(/\s+/);
+          const parsedCh = parseInt(parts[0], 10);
+          if (Number.isFinite(parsedCh) && parsedCh > 0) routed.chapterNum = parsedCh;
+          if (parts[1] && /^add$/i.test(parts[1])) {
+            routed.beatMode = 'add';
+            routed.beatNum = null;
+          } else if (parts[1]) {
+            const parsedB = parseInt(parts[1], 10);
+            if (Number.isFinite(parsedB) && parsedB > 0) {
+              routed.beatMode = 'single';
+              routed.beatNum = parsedB;
+            }
+          }
+        }
+      }
     }
   }
 
@@ -339,7 +478,31 @@ export async function runAutonomousAgent({
         : (projectSummary.activeChapter || 1));
 
     const planExists = await checkPlanExists(cwd, targetChapter);
-    const needsPlanning = !planExists || (intent === 'plan_and_write_chapter' && Boolean(routed.guidance));
+    let needsPlanning = !planExists || (intent === 'plan_and_write_chapter' && Boolean(routed.guidance));
+    let planChapterArgOverride = String(targetChapter);
+
+    // Avoid double-menu friction when plan.md already exists and user asked to plan_and_write
+    if (planExists && intent === 'plan_and_write_chapter' && routed.guidance && activeUi.isInteractive) {
+      const existingPlanChoice = await activeUi.select({
+        message: `Chapter ${targetChapter} already has a plan.md. What would you like to do with your new notes?`,
+        choices: [
+          { name: `Append a new beat to Chapter ${targetChapter} plan`, value: 'add' },
+          { name: `Revise existing Chapter ${targetChapter} plan`, value: 'revise' },
+          { name: `Skip planning & write from existing Chapter ${targetChapter} plan`, value: 'write_only' },
+          { name: 'Cancel', value: 'cancel' }
+        ],
+        defaultValue: 'add'
+      });
+      if (isEscapeBack(existingPlanChoice) || existingPlanChoice === 'cancel') {
+        return { intent, chapterNum: targetChapter, completed: false, cancelled: true };
+      }
+      if (existingPlanChoice === 'write_only') {
+        needsPlanning = false;
+      } else if (existingPlanChoice === 'add') {
+        planChapterArgOverride = `${targetChapter} add`;
+      }
+    }
+
     const guidance = String(routed.guidance || '').trim();
     const autofill = normalizeAutofill(routed.autofill, guidance);
 
@@ -357,7 +520,7 @@ export async function runAutonomousAgent({
       });
 
       const planResult = await runPlanChapterWorkflow({
-        chapterArg: String(targetChapter),
+        chapterArg: planChapterArgOverride,
         cwd,
         groqClient,
         vectorStore,
@@ -579,6 +742,13 @@ export async function runAutonomousAgent({
         ui: activeUi
       });
     }
+    if (bibleRes?.saved && conversationMgr?.recordWorkflowEvent) {
+      await conversationMgr.recordWorkflowEvent({
+        workflow: intent,
+        summary: `${intent === 'bible_create' ? 'Created' : 'Updated'} story-bible/${targetFile}`,
+        filePath: `story-bible/${targetFile}`
+      });
+    }
     tracker.setStep('draft', bibleRes?.cancelled ? 'skipped' : 'done');
     tracker.setStep('approve', bibleRes?.saved === false ? (bibleRes?.cancelled ? 'skipped' : 'failed') : 'done');
     return { intent, bibleFile: targetFile, completed: Boolean(bibleRes?.saved) };
@@ -620,6 +790,13 @@ export async function runAutonomousAgent({
     });
     if (exportRes) {
       activeUi.emitMeta('export_result', exportRes);
+      if (conversationMgr?.recordWorkflowEvent) {
+        await conversationMgr.recordWorkflowEvent({
+          workflow: 'export_manuscript',
+          summary: `Exported ${exportRes.chaptersExported} chapter(s) to ${exportRes.relativePath}`,
+          filePath: exportRes.relativePath
+        });
+      }
       tracker.setStep('export', 'done', exportRes.relativePath);
     } else {
       tracker.setStep('export', 'failed', 'No matching written chapters');

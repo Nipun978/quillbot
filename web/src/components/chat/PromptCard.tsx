@@ -43,6 +43,82 @@ export function PromptCard({ prompt, onRespond }: PromptCardProps) {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [prompt.kind, prompt.requestId, textVal, onRespond]);
 
+  if (prompt.kind === 'preflight') {
+    return (
+      <div
+        className="rounded-lg border p-3 space-y-2.5 text-xs shadow-sm"
+        style={{ background: 'var(--bg-elevated)', borderColor: 'var(--accent)' }}
+      >
+        <div className="space-y-1">
+          <div className="text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--accent-hover)' }}>
+            Pre-Flight Confirmation
+          </div>
+          <div className="font-semibold text-[var(--text-primary)]">
+            {prompt.title || prompt.message}
+          </div>
+          {prompt.targetLabel && (
+            <div className="text-[11px] font-mono" style={{ color: 'var(--cyan)' }}>
+              Target: {prompt.targetLabel}
+            </div>
+          )}
+          {prompt.message && prompt.title && prompt.message !== prompt.title && (
+            <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+              {prompt.message}
+            </div>
+          )}
+          {Array.isArray(prompt.contextFiles) && prompt.contextFiles.length > 0 && (
+            <div className="flex flex-wrap gap-1 pt-0.5">
+              {prompt.contextFiles.map((f) => (
+                <span
+                  key={f}
+                  className="text-[10px] px-1.5 py-0.5 rounded border"
+                  style={{ borderColor: 'var(--border)', background: 'var(--bg-panel)', color: 'var(--text-muted)' }}
+                >
+                  {f}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+          <button
+            type="button"
+            onClick={() => submitOnce({ decision: 'proceed' })}
+            className="flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-medium"
+            style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
+          >
+            <Check className="w-3 h-3" />
+            Proceed
+          </button>
+          <button
+            type="button"
+            onClick={() => submitOnce({ decision: 'adjust' })}
+            className="px-2.5 py-1 rounded border text-[11px] hover:bg-[var(--bg-hover)]"
+            style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+          >
+            Adjust Target
+          </button>
+          <button
+            type="button"
+            onClick={() => submitOnce({ decision: 'question' })}
+            className="px-2.5 py-1 rounded border text-[11px] hover:bg-[var(--bg-hover)]"
+            style={{ borderColor: 'var(--border)', color: 'var(--text-secondary)' }}
+          >
+            Answer as Question
+          </button>
+          <button
+            type="button"
+            onClick={() => submitOnce({ decision: 'cancel' })}
+            className="px-2 py-1 rounded border text-[11px] hover:bg-[var(--bg-hover)] ml-auto"
+            style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+          >
+            Cancel
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   if (prompt.kind === 'clarification_step') {
     const stepNum = (prompt.index ?? 0) + 1;
     const totalNum = prompt.total ?? 1;
