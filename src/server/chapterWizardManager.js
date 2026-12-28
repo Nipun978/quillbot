@@ -424,7 +424,12 @@ export class ChapterWizardManager {
     this.cancelAndReset();
     const padded = padChapter(num);
     const chapterDir = path.join(this.cwd, 'project', `chapter-${padded}`);
-    await fs.mkdir(chapterDir, { recursive: true });
+
+    let chapterDirExisted = false;
+    try {
+      const st = await fs.stat(chapterDir);
+      chapterDirExisted = st.isDirectory();
+    } catch {}
 
     let existingPlan = '';
     let existingChapter = '';
@@ -432,6 +437,9 @@ export class ChapterWizardManager {
     try { existingPlan = await fs.readFile(path.join(chapterDir, 'plan.md'), 'utf8'); } catch {}
     try { existingChapter = await fs.readFile(path.join(chapterDir, 'chapter.md'), 'utf8'); } catch {}
     try { existingSummary = await fs.readFile(path.join(chapterDir, 'summary.md'), 'utf8'); } catch {}
+
+    const hadSavedFilesOnStart = Boolean(existingPlan.trim() || existingChapter.trim() || existingSummary.trim());
+    const isNewChapter = !hadSavedFilesOnStart && !chapterDirExisted;
 
     const header = existingPlan ? parseChapterPlanHeader(existingPlan) : null;
     const existingBeats = existingPlan ? parseBeatsFromPlan(existingPlan) : [];
@@ -481,6 +489,9 @@ export class ChapterWizardManager {
       minimized: false,
       chapterNum: num,
       chapterTitle: header?.title || '',
+      isNewChapter,
+      hadSavedFilesOnStart,
+      staleLaterFromBeat: null,
       phase,
       inputPage: 0,
       foundation: {
@@ -505,7 +516,6 @@ export class ChapterWizardManager {
     };
 
     this._emitState();
-    this.broadcast('workspace:filesChanged', { paths: [`project/chapter-${padded}`], source: 'wizard' });
     return this.getState();
   }
 
@@ -854,14 +864,26 @@ Generate the deterministic, complete scene blueprint for Beat ${beatNum} definin
       this._enqueue(`Planning Chapter ${this.state.chapterNum} Foundation`, () => this._runFoundationJob());
     }
 
-    this.state.phase = 'finishing_plan';
+    // Immediately enter progressive Plan Review — ready beats are editable while remaining jobs stream in!
+    this.state.phase = 'plan_review';
     this._emitState();
+    return this.getState();
+  }
 
-    // Wait for all queued planning jobs to finish cleanly
-    await this._waitForQueueIdle();
-    if (!this.state || this.abortController.signal.aborted) return this.getState();
+  async approvePlanForQuestions() {
+    if (!this.state) throw new Error('No active chapter wizard session.');
+    const stillPlanning =
+      this.state.foundation.status === 'queued' ||
+      this.state.foundation.status === 'generating' ||
+      this.state.beats.some((b) => b.planStatus === 'queued' || b.planStatus === 'generating');
+    if (stillPlanning) {
+      throw new Error('Wait for remaining plan sections to finish generating before approving.');
+    }
+    if (this.state.beats.length === 0) {
+      throw new Error('Add at least one beat before continuing.');
+    }
 
-    // Generate clarifying questions for the completed plan inside the wizard
+    // Generate clarifying questions strictly from the approved & author-edited plan
     await this._runPlanClarificationsJob();
     return this.getState();
   }
@@ -870,20 +892,19 @@ Generate the deterministic, complete scene blueprint for Beat ${beatNum} definin
     const config = this.getConfig();
     if (!config?.groqApiKey || !this.groqClient?.chatCompletion) {
       this.state.clarifications = { status: 'skipped', header: '', items: [] };
-      this.state.phase = 'plan_review';
-      this._emitState();
+      await this.approvePlanAndStartWriting();
       return;
     }
 
     const planPreview = await this._assembleChapterPlanMarkdown({ includeClarifications: false });
     if (parseBeatsFromPlan(planPreview).length === 0) {
       this.state.clarifications = { status: 'skipped', header: '', items: [] };
-      this.state.phase = 'plan_review';
-      this._emitState();
+      await this.approvePlanAndStartWriting();
       return;
     }
 
     this.state.clarifications = { status: 'generating', header: '', items: [] };
+    this.state.phase = 'clarifications';
     this._emitState();
 
     try {
@@ -921,16 +942,16 @@ Generate the deterministic, complete scene blueprint for Beat ${beatNum} definin
           items: parsed.items
         };
         this.state.phase = 'clarifications';
+        this._emitState();
       } else {
         this.state.clarifications = { status: 'skipped', header: '', items: [] };
-        this.state.phase = 'plan_review';
+        await this.approvePlanAndStartWriting();
       }
     } catch (err) {
       if (err?.name === 'AbortError') return;
       this.state.clarifications = { status: 'skipped', header: '', items: [] };
-      this.state.phase = 'plan_review';
+      await this.approvePlanAndStartWriting();
     }
-    this._emitState();
   }
 
   async submitClarifications({ items = [], skipAll = false } = {}) {
@@ -945,8 +966,8 @@ Generate the deterministic, complete scene blueprint for Beat ${beatNum} definin
       }));
       this.state.clarifications.status = 'done';
     }
-    this.state.phase = 'plan_review';
-    this._emitState();
+    // Pass answers straight into Write Beats WITHOUT regenerating the plan!
+    await this.approvePlanAndStartWriting();
     return this.getState();
   }
 
@@ -1045,7 +1066,9 @@ Generate the deterministic, complete scene blueprint for Beat ${beatNum} definin
     await this.savePlanOnly();
 
     this.state.phase = 'writing';
-    const firstUnwritten = this.state.beats.find((b) => b.writeStatus !== 'accepted');
+    this.state.staleLaterFromBeat = null;
+    const sorted = [...this.state.beats].sort((a, b) => a.num - b.num);
+    const firstUnwritten = sorted.find((b) => b.writeStatus !== 'accepted');
     if (!firstUnwritten) {
       this.state.phase = 'completed';
       this._emitState();
@@ -1055,9 +1078,19 @@ Generate the deterministic, complete scene blueprint for Beat ${beatNum} definin
     this.state.activeWriteBeatNum = firstUnwritten.num;
     this._emitState();
 
-    // Start active beat immediately (and automatically prefetch strictly 1 beat ahead once active finishes)
-    this._queueBeatWriteIfNeeded(firstUnwritten.num, '');
+    // Auto-queue ALL unwritten beats sequentially in the backend (no waiting for per-beat Accept!)
+    this._queueAllBeatsForWriting();
     return this.getState();
+  }
+
+  _queueAllBeatsForWriting() {
+    if (!this.state) return;
+    const sorted = [...this.state.beats].sort((a, b) => a.num - b.num);
+    for (const beat of sorted) {
+      if (beat.writeStatus === 'idle' || beat.writeStatus === 'error') {
+        this._queueBeatWriteIfNeeded(beat.num, '');
+      }
+    }
   }
 
   _queueBeatWriteIfNeeded(beatNum, feedback = '') {
@@ -1279,9 +1312,6 @@ Output ONLY the continuous narrative prose for Beat ${beatNum}. Do NOT include h
 
       beat.writeStatus = 'ready';
       this._emitState();
-
-      // Immediately prefetch strictly 1 beat ahead without waiting for author review!
-      this._maybePrefetchNextBeat(beatNum);
     } catch (err) {
       if (err?.name === 'AbortError') return;
       beat.writeStatus = 'error';
@@ -1290,13 +1320,184 @@ Output ONLY the continuous narrative prose for Beat ${beatNum}. Do NOT include h
     }
   }
 
-  _markNextBeatStaleIfNeeded(beatNum, reason) {
-    const nextBeat = this.state?.beats?.find((b) => b.num === beatNum + 1);
-    if (!nextBeat) return;
-    if (nextBeat.writeStatus === 'queued' || nextBeat.writeStatus === 'generating' || nextBeat.writeStatus === 'ready') {
-      nextBeat.staleContinuity = true;
-      nextBeat.staleReason = reason;
+  _markLaterBeatsStale(beatNum, reason) {
+    const later = (this.state?.beats || []).filter((b) => b.num > beatNum);
+    let flagged = false;
+    for (const lb of later) {
+      if (lb.writeStatus === 'queued' || lb.writeStatus === 'generating' || lb.writeStatus === 'ready' || lb.writeStatus === 'accepted') {
+        lb.staleContinuity = true;
+        lb.staleReason = reason;
+        flagged = true;
+      }
     }
+    if (flagged && this.state) {
+      const nextNum = beatNum + 1;
+      if (!this.state.staleLaterFromBeat || nextNum < this.state.staleLaterFromBeat) {
+        this.state.staleLaterFromBeat = nextNum;
+      }
+    }
+  }
+
+  _markNextBeatStaleIfNeeded(beatNum, reason) {
+    this._markLaterBeatsStale(beatNum, reason);
+  }
+
+  updateBeatWriteDraft({ beatNum, content } = {}) {
+    if (!this.state) throw new Error('No active chapter wizard session.');
+    const num = Number(beatNum);
+    const beat = this.state.beats.find((b) => b.num === num);
+    if (!beat) throw new Error(`Beat ${num} not found.`);
+    const nextText = String(content ?? '');
+    if (nextText !== (beat.writeDraft || '')) {
+      beat.writeDraft = nextText;
+      beat.provisionalSummary = buildProvisionalBeatSummary(num, beat.title, nextText);
+      this._markLaterBeatsStale(num, `Beat ${num} was edited after later beats were drafted.`);
+      this._emitState();
+    }
+    return this.getState();
+  }
+
+  async regenerateLaterBeats({ fromBeatNum } = {}) {
+    if (!this.state) throw new Error('No active chapter wizard session.');
+    const startNum = Number(fromBeatNum || this.state.staleLaterFromBeat);
+    if (!Number.isInteger(startNum) || startNum < 1) {
+      throw new Error('Valid fromBeatNum is required.');
+    }
+    const targets = [...this.state.beats]
+      .filter((b) => b.num >= startNum)
+      .sort((a, b) => a.num - b.num);
+    if (targets.length === 0) return this.getState();
+
+    this.state.staleLaterFromBeat = null;
+    for (const b of targets) {
+      b.staleContinuity = false;
+      b.staleReason = '';
+      b.writeError = '';
+      b.writeStatus = 'queued';
+    }
+    this._emitState();
+    for (const b of targets) {
+      this._enqueue(`Regenerating Beat ${b.num} for continuity`, () =>
+        this._runBeatWriteJob(b.num, 'Ensure seamless continuity with the revised preceding beat(s).')
+      );
+    }
+    return this.getState();
+  }
+
+  async acceptAllAndFinishChapter({ drafts = {} } = {}) {
+    if (!this.state) throw new Error('No active chapter wizard session.');
+    const sorted = [...this.state.beats].sort((a, b) => a.num - b.num);
+    if (sorted.length === 0) throw new Error('No beats to accept.');
+
+    const stillGenerating = sorted.some((b) => b.writeStatus === 'queued' || b.writeStatus === 'generating');
+    if (stillGenerating) {
+      throw new Error('Wait for all beats to finish generating before accepting the chapter.');
+    }
+
+    const config = this.getConfig();
+    const chNum = this.state.chapterNum;
+    const padded = padChapter(chNum);
+    const chapterDir = path.join(this.cwd, 'project', `chapter-${padded}`);
+    const chapterFile = path.join(chapterDir, 'chapter.md');
+    const summaryFile = path.join(chapterDir, 'summary.md');
+    const relChapterPath = this._relChapterPath(chNum);
+    const relCondensedPath = `.condensed/chapters/chapter-${padded}/chapter-so-far.md`;
+
+    await fs.mkdir(chapterDir, { recursive: true });
+
+    const editSamples = [];
+    for (const beat of sorted) {
+      const originalDraft = beat.writeDraft || '';
+      const override = drafts && Object.prototype.hasOwnProperty.call(drafts, beat.num)
+        ? drafts[beat.num]
+        : (drafts && Object.prototype.hasOwnProperty.call(drafts, String(beat.num))
+          ? drafts[String(beat.num)]
+          : undefined);
+      const finalProse = String(override ?? originalDraft).trim();
+      if (!finalProse) {
+        throw new Error(`Beat ${beat.num} prose cannot be empty.`);
+      }
+      if (originalDraft && finalProse !== originalDraft.trim()) {
+        editSamples.push({ beatNum: beat.num, before: originalDraft, after: finalProse });
+      }
+      beat.writeDraft = finalProse;
+      beat.writeStatus = 'accepted';
+      beat.provisionalSummary = '';
+      beat.staleContinuity = false;
+      beat.staleReason = '';
+
+      await commitBeatToChapter({
+        chapterFile,
+        chapterDir,
+        beatNum: beat.num,
+        finalProse,
+        cwd: this.cwd,
+        ui: makeSilentUi(this.abortController.signal, () => {})
+      });
+
+      try {
+        await saveCondensedBeatProse({
+          chapterNum: chNum,
+          beatNum: beat.num,
+          beatTitle: beat.title,
+          proseText: finalProse,
+          planText: beat.planDraft || beat.events || '',
+          groqClient: this.groqClient,
+          cwd: this.cwd,
+          config
+        });
+      } catch {}
+    }
+
+    this.state.staleLaterFromBeat = null;
+    this.broadcast('workspace:filesChanged', { paths: [relChapterPath, relCondensedPath], source: 'wizard' });
+
+    if (config?.generation?.enableTasteLearning !== false) {
+      for (const sample of editSamples) {
+        learnFromAuthorChange({
+          cwd: this.cwd,
+          groqClient: this.groqClient,
+          vectorStore: this.vectorStore,
+          embedder: this.embedder,
+          config,
+          sourcePath: relChapterPath,
+          changeKind: 'wizard_beat_edit',
+          scope: 'writing',
+          beforeContent: sample.before,
+          afterContent: sample.after,
+          contextLabel: `Chapter ${chNum} Beat ${sample.beatNum} Prose`
+        }).catch(() => {});
+      }
+    }
+
+    this.state.phase = 'completed';
+    this.state.summaryStatus = 'generating';
+    this._emitState();
+
+    try {
+      await generateChapterSummary({
+        chapterNum: chNum,
+        chapterFile,
+        summaryFile,
+        groqClient: this.groqClient,
+        cwd: this.cwd,
+        vectorStore: this.vectorStore,
+        embedder: this.embedder,
+        config,
+        ui: makeSilentUi(this.abortController.signal, () => {})
+      });
+      this.state.summaryStatus = 'ready';
+      this.state.summaryPath = this._relSummaryPath(chNum);
+      this.broadcast('workspace:filesChanged', {
+        paths: [this._relSummaryPath(chNum), '.condensed/story-so-far.md'],
+        source: 'wizard'
+      });
+    } catch {
+      this.state.summaryStatus = 'error';
+    }
+
+    this._emitState();
+    return this.getState();
   }
 
   async acceptBeat({ beatNum, content } = {}) {
@@ -1495,16 +1696,37 @@ Output ONLY the continuous narrative prose for Beat ${beatNum}. Do NOT include h
     this.state = null;
   }
 
-  closeWizard({ cancelPending = false } = {}) {
+  async closeWizard({ cancelPending = false, deleteUnsavedDraftFolder = false } = {}) {
     if (!this.state) return { closed: true };
     if (cancelPending) {
+      const chNum = this.state.chapterNum;
+      const canDeleteFolder = Boolean(
+        deleteUnsavedDraftFolder &&
+        this.state.isNewChapter &&
+        !this.state.hadSavedFilesOnStart
+      );
       this.cancelAndReset();
+      let deletedFolder = false;
+      if (canDeleteFolder && Number.isInteger(chNum) && chNum >= 1) {
+        const padded = padChapter(chNum);
+        const chapterDir = path.join(this.cwd, 'project', `chapter-${padded}`);
+        const condensedDir = path.join(this.cwd, '.condensed', 'chapters', `chapter-${padded}`);
+        try {
+          await fs.rm(chapterDir, { recursive: true, force: true });
+          deletedFolder = true;
+        } catch {}
+        try {
+          await fs.rm(condensedDir, { recursive: true, force: true });
+        } catch {}
+        this.broadcast('workspace:filesChanged', { paths: [`project/chapter-${padded}`], source: 'wizard' });
+      }
       this._emitState();
+      return { closed: true, deletedFolder, state: this.getState() };
     } else {
       this.state.minimized = true;
       this._emitState();
     }
-    return { closed: true, state: this.getState() };
+    return { closed: true, deletedFolder: false, state: this.getState() };
   }
 
   dispose() {

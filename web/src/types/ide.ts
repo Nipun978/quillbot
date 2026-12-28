@@ -336,6 +336,8 @@ export interface OpenTab {
     originalName: string;
     filePath: string;
   };
+  // Special center-pane interactive tab kind (e.g. visual Memory mindmap)
+  tabKind?: 'memory';
 }
 
 export interface CriticChecklist {
@@ -611,6 +613,9 @@ export interface ChapterWizardState {
   minimized: boolean;
   chapterNum: number;
   chapterTitle: string;
+  isNewChapter?: boolean;
+  hadSavedFilesOnStart?: boolean;
+  staleLaterFromBeat?: number | null;
   phase: 'input' | 'finishing_plan' | 'clarifications' | 'plan_review' | 'writing' | 'completed';
   inputPage: number;
   foundation: {
@@ -662,6 +667,68 @@ export interface SearchRagHit {
   beatNum: number | null;
   entityKind: BibleEntityKind | null;
   entityName: string | null;
+}
+
+export interface MemoryStorySection {
+  id: string;
+  title: string;
+  chapterNum: number | null;
+  facts: string;
+  endState: string;
+  rawBlock: string;
+}
+
+export interface MemoryBeatNode {
+  id: string;
+  chapterNum: number;
+  num: number;
+  title: string;
+  facts: string;
+  dialogue: string;
+  sensory: string;
+  endState: string;
+  rawBlock: string;
+  wordCount: number;
+  characters: string[];
+}
+
+export interface MemoryChapterNode {
+  chapterNum: number;
+  dirName: string;
+  title: string;
+  path: string;
+  raw: string;
+  wordCount: number;
+  beats: MemoryBeatNode[];
+}
+
+export interface MemoryCharacterNode {
+  id: string;
+  name: string;
+  linkedBeatIds: string[];
+  linkedChapterNums: number[];
+}
+
+export interface MemoryLayout {
+  nodes: Record<string, { x: number; y: number }>;
+}
+
+export interface MemoryGraphData {
+  storySoFar: {
+    path: string;
+    raw: string;
+    wordCount: number;
+    sections: MemoryStorySection[];
+  };
+  chapters: MemoryChapterNode[];
+  characters: MemoryCharacterNode[];
+  layout: MemoryLayout;
+  stats: {
+    chapterCount: number;
+    beatCount: number;
+    characterCount: number;
+    totalWords: number;
+  };
 }
 
 export interface WorkspaceSearchResponse {

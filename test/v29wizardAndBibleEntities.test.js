@@ -320,7 +320,7 @@ describe('v29: Synopsis persistence, /init clarifications, Chapter Wizard & Stor
     }
   });
 
-  it('4: ChapterWizardManager queues plans sequentially, prefetches strictly 1 beat ahead, flags stale continuity, and condenses/summarizes on accept', async () => {
+  it('4: ChapterWizardManager enters progressive plan_review, runs questions after approval, queues all beats async, flags stale later beats, and accepts all to summarize', async () => {
     const cwd = await makeTempDir('qb-wiz-');
     tmpDirs.push(cwd);
 
@@ -363,7 +363,7 @@ describe('v29: Synopsis persistence, /init clarifications, Chapter Wizard & Stor
         }
         if (workflow === 'WRITE_BEAT' || workflow === 'EDIT_BEAT') {
           await new Promise((r) => setTimeout(r, 30));
-          const m = userText.match(/Beat (\d+)/);
+          const m = userText.match(/ACTIVE BEAT TO WRITE:\s*Beat (\d+)/) || userText.match(/Beat (\d+)/);
           const n = m ? m[1] : '1';
           return `Prose draft for beat ${n} with cold salt spray along the basalt pilings.`;
         }
@@ -400,56 +400,85 @@ describe('v29: Synopsis persistence, /init clarifications, Chapter Wizard & Stor
       await wiz.submitBeatInput({ beatNum: 2, events: 'Vance boards with satchel', notes: '' });
       const finished = await wiz.finishChapterPlan({ currentBeatNum: 3, events: 'They cast off', notes: '' });
 
-      assert.equal(finished.phase, 'clarifications');
+      // Progressive Plan Review: immediately enters plan_review without blocking!
+      assert.equal(finished.phase, 'plan_review');
       assert.equal(finished.beats.length, 3);
-      assert.equal(finished.clarifications.items.length, 1);
+      assert.equal(finished.isNewChapter, true);
 
-      const reviewed = await wiz.submitClarifications({
-        items: [{ id: finished.clarifications.items[0].id, answer: 'Yes, lantern stays hooded.' }]
+      // Wait for background plan jobs to finish
+      for (let i = 0; i < 60; i++) {
+        const st = wiz.getState();
+        const busyPlan =
+          st.foundation.status === 'queued' ||
+          st.foundation.status === 'generating' ||
+          st.beats.some((b) => b.planStatus === 'queued' || b.planStatus === 'generating');
+        if (!busyPlan) break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+
+      // Edit Beat 1 plan before approving for questions
+      wiz.updateBeatPlanDraft({
+        beatNum: 1,
+        content: wiz.getState().beats[0].planDraft.replace('Beat 1 action happens.', 'Maren checks the brass compass carefully.')
       });
-      assert.equal(reviewed.phase, 'plan_review');
 
-      await wiz.approvePlanAndStartWriting();
+      const qState = await wiz.approvePlanForQuestions();
+      assert.equal(qState.phase, 'clarifications');
+      assert.equal(qState.clarifications.items.length, 1);
+      const qCall = calls.find((c) => c.workflow === 'PLAN_BEAT_QUESTIONS');
+      assert.ok(qCall && qCall.userText.includes('brass compass'), 'Questions must incorporate author plan edits');
+
+      const planCallsBeforeWrite = calls.filter((c) => c.workflow === 'PLAN_CHAPTER_BEAT' || c.workflow === 'PLAN_CHAPTER_HEADER').length;
+      const writingState = await wiz.submitClarifications({
+        items: [{ id: qState.clarifications.items[0].id, answer: 'Yes, lantern stays hooded.' }]
+      });
+      assert.equal(writingState.phase, 'writing');
+      const planCallsAfterWrite = calls.filter((c) => c.workflow === 'PLAN_CHAPTER_BEAT' || c.workflow === 'PLAN_CHAPTER_HEADER').length;
+      assert.equal(planCallsAfterWrite, planCallsBeforeWrite, 'Submitting clarifications must NOT regenerate the plan');
+
       const savedPlan = await fs.readFile(path.join(cwd, 'project', 'chapter-01', 'plan.md'), 'utf8');
       assert.ok(savedPlan.includes('Yes, lantern stays hooded.'));
 
-      // Wait briefly for Beat 1 AND prefetched Beat 2 (strictly 1 beat ahead -> Beat 3 must stay idle!)
-      for (let i = 0; i < 40; i++) {
+      // Wait for ALL 3 beats to auto-generate sequentially in the backend (no per-beat Accept!)
+      for (let i = 0; i < 80; i++) {
         const st = wiz.getState();
-        if (st.beats[0].writeStatus === 'ready' && st.beats[1].writeStatus === 'ready') break;
+        if (st.beats.every((b) => b.writeStatus === 'ready')) break;
         await new Promise((r) => setTimeout(r, 30));
       }
 
       const midState = wiz.getState();
       assert.equal(midState.beats[0].writeStatus, 'ready');
-      assert.equal(midState.beats[1].writeStatus, 'ready', 'Beat 2 should prefetch without waiting for Beat 1 accept');
-      assert.equal(midState.beats[2].writeStatus, 'idle', 'Beat 3 must NOT prefetch yet (strictly 1 beat ahead)');
+      assert.equal(midState.beats[1].writeStatus, 'ready');
+      assert.equal(midState.beats[2].writeStatus, 'ready', 'All beats should auto-generate asynchronously in Write Beats');
 
-      // Verify .condensed/ does NOT have Beat 1 prose yet before accept
+      // Verify .condensed/ does NOT have Beat 1 prose yet before Accept All
       const preCondensed = await fs.readFile(path.join(cwd, '.condensed', 'chapters', 'chapter-01', 'chapter-so-far.md'), 'utf8');
       assert.ok(!preCondensed.includes('Prose draft for beat 1'));
 
-      // Editing Beat 1 on accept should flag Beat 2 staleContinuity = true
-      const afterAccept1 = await wiz.acceptBeat({
+      // Editing Beat 1 should flag later beats (2+) stale and expose staleLaterFromBeat
+      const edited = wiz.updateBeatWriteDraft({
         beatNum: 1,
         content: 'Edited prose for beat 1 where Maren drops the brass compass.'
       });
-      assert.equal(afterAccept1.beats[0].writeStatus, 'accepted');
-      assert.equal(afterAccept1.beats[1].staleContinuity, true);
+      assert.equal(edited.staleLaterFromBeat, 2);
+      assert.equal(edited.beats[1].staleContinuity, true);
+      assert.equal(edited.beats[2].staleContinuity, true);
 
-      // Accept Beat 2 and Beat 3 to finish chapter & generate summary + story-so-far
-      await wiz.acceptBeat({ beatNum: 2, content: afterAccept1.beats[1].writeDraft });
-      for (let i = 0; i < 40; i++) {
-        const st = wiz.getState();
-        if (st.beats[2].writeStatus === 'ready') break;
-        await new Promise((r) => setTimeout(r, 30));
-      }
-      const afterAccept3 = await wiz.acceptBeat({ beatNum: 3, content: wiz.getState().beats[2].writeDraft });
-      assert.equal(afterAccept3.phase, 'completed');
-      assert.equal(afterAccept3.summaryStatus, 'ready');
+      // Accept All & Finish Chapter persists all beats + generates summary + updates story-so-far
+      const completed = await wiz.acceptAllAndFinishChapter({
+        drafts: {
+          1: 'Edited prose for beat 1 where Maren drops the brass compass.',
+          2: edited.beats[1].writeDraft,
+          3: edited.beats[2].writeDraft
+        }
+      });
+      assert.equal(completed.phase, 'completed');
+      assert.equal(completed.summaryStatus, 'ready');
 
       const chapterMd = await fs.readFile(path.join(cwd, 'project', 'chapter-01', 'chapter.md'), 'utf8');
       assert.ok(chapterMd.includes('drops the brass compass'));
+      assert.ok(chapterMd.includes('Prose draft for beat 2'));
+      assert.ok(chapterMd.includes('Prose draft for beat 3'));
       const summaryMd = await fs.readFile(path.join(cwd, 'project', 'chapter-01', 'summary.md'), 'utf8');
       assert.ok(summaryMd.includes('Canonical summary of Chapter 1'));
       const storySoFar = await fs.readFile(path.join(cwd, '.condensed', 'story-so-far.md'), 'utf8');

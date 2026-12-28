@@ -202,7 +202,7 @@ export default function App() {
 
   const syncOpenTabsWithDisk = useCallback(
     async (changedPaths: string[] = []) => {
-      const openRegularTabs = tabsRef.current.filter((t) => !t.specialKind && !t.bibleEntity);
+      const openRegularTabs = tabsRef.current.filter((t) => !t.specialKind && !t.bibleEntity && t.tabKind !== 'memory');
       const targets =
         changedPaths.length > 0
           ? openRegularTabs.filter((t) => changedPaths.includes(t.path))
@@ -799,6 +799,27 @@ export default function App() {
     },
     [client, appendTimeline]
   );
+
+  const openMemoryTab = useCallback(() => {
+    const tabId = 'memory:graph';
+    const existing = tabsRef.current.find((t) => t.id === tabId);
+    if (existing) {
+      setActiveTabId(existing.id);
+      return;
+    }
+    const memoryTab: OpenTab = {
+      id: tabId,
+      path: '.condensed',
+      name: 'Memory',
+      content: '',
+      savedContent: '',
+      wordCount: 0,
+      viewMode: 'preview',
+      tabKind: 'memory'
+    };
+    setTabs((prev) => [...prev, memoryTab]);
+    setActiveTabId(tabId);
+  }, []);
 
   const openBibleEntity = useCallback(
     async (kind: BibleEntityKind, name: string) => {
@@ -1572,6 +1593,7 @@ export default function App() {
                   activeFilePath={activeTab && !activeTab.specialKind ? activeTab.path : null}
                   isPaid={isPaid}
                   onOpenFile={openFile}
+                  onOpenMemory={openMemoryTab}
                   onOpenBibleEntity={openBibleEntity}
                   onCreateBibleEntity={(kind) => setCreateBibleEntityKind(kind)}
                   onDeleteBibleEntity={handleDeleteBibleEntity}
@@ -1639,6 +1661,26 @@ export default function App() {
               onSelectionChange={setSelection}
               onTriggerCommand={triggerCommand}
               onOpenFullFile={(relPath) => openFile(relPath)}
+              onOpenBibleEntity={openBibleEntity}
+              memoryApi={{
+                fetchMemory: client.fetchMemoryGraph,
+                saveLayout: client.saveMemoryLayout,
+                saveBeat: async (payload) => {
+                  const res = await client.saveMemoryBeat(payload);
+                  refreshTreeAndStatus();
+                  return res;
+                },
+                saveStorySection: async (payload) => {
+                  const res = await client.saveMemoryStorySection(payload);
+                  refreshTreeAndStatus();
+                  return res;
+                },
+                saveRaw: async (payload) => {
+                  const res = await client.saveMemoryRawFile(payload);
+                  refreshTreeAndStatus();
+                  return res;
+                }
+              }}
               onInlineAssist={(payload, onProgress, signal) =>
                 client.runInlineAssistStream(payload, onProgress || (() => {}), signal)
               }
@@ -1728,6 +1770,13 @@ export default function App() {
       <StatusBar
         status={bootstrap}
         wsConnected={client.wsConnected}
+        wizardState={wizardState}
+        onRestoreWizard={() => {
+          client
+            .navigateWizard({ minimized: false })
+            .then((res) => setWizardState(res.state))
+            .catch(() => {});
+        }}
         presentStatus={(() => {
           if (!tree) return '';
           if (!bootstrap?.hasStoryBible) return 'Setup · No Story Bible yet';
@@ -2000,10 +2049,23 @@ export default function App() {
             setWizardState(res.state);
             await refreshTreeAndStatus();
           }}
-          onAcceptBeat={async (payload) => {
-            const res = await client.acceptWizardBeat(payload);
+          onApprovePlanForQuestions={async () => {
+            const res = await client.approveWizardPlanForQuestions();
             setWizardState(res.state);
             await refreshTreeAndStatus();
+          }}
+          onUpdateBeatWriteDraft={async (payload) => {
+            const res = await client.updateWizardBeatWriteDraft(payload);
+            setWizardState(res.state);
+          }}
+          onAcceptAllBeats={async (drafts) => {
+            const res = await client.acceptAllWizardBeats(drafts);
+            setWizardState(res.state);
+            await refreshTreeAndStatus();
+          }}
+          onRegenerateLaterBeats={async (fromBeatNum) => {
+            const res = await client.regenerateLaterWizardBeats(fromBeatNum);
+            setWizardState(res.state);
           }}
           onRetryBeatWrite={async (payload) => {
             const res = await client.retryWizardBeatWrite(payload);
@@ -2025,8 +2087,8 @@ export default function App() {
             const res = await client.skipWizardCooldown();
             setWizardState(res.state);
           }}
-          onClose={async (cancelPending = false) => {
-            const res = await client.closeWizard(cancelPending);
+          onClose={async (cancelPending = false, deleteUnsavedDraftFolder = false) => {
+            const res = await client.closeWizard(cancelPending, deleteUnsavedDraftFolder);
             setWizardState(cancelPending ? null : res.state);
             await refreshTreeAndStatus();
           }}

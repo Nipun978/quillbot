@@ -13,6 +13,8 @@ import type {
   InlineAssistRequest,
   InlineAssistResponse,
   LibraryProjectSummary,
+  MemoryGraphData,
+  MemoryLayout,
   QuotaDashboard,
   WorkspaceSearchResponse,
   WorkspaceTree
@@ -736,6 +738,38 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
     []
   );
 
+  const approveWizardPlanForQuestions = useCallback(
+    () => apiJson<{ state: ChapterWizardState }>('/api/wizard/plan/approve-for-questions', { method: 'POST' }),
+    []
+  );
+
+  const updateWizardBeatWriteDraft = useCallback(
+    (payload: { beatNum: number; content: string }) =>
+      apiJson<{ state: ChapterWizardState }>('/api/wizard/write/draft', {
+        method: 'PUT',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const acceptAllWizardBeats = useCallback(
+    (drafts: Record<number, string> = {}) =>
+      apiJson<{ state: ChapterWizardState }>('/api/wizard/write/accept-all', {
+        method: 'POST',
+        body: JSON.stringify({ drafts })
+      }),
+    []
+  );
+
+  const regenerateLaterWizardBeats = useCallback(
+    (fromBeatNum?: number) =>
+      apiJson<{ state: ChapterWizardState }>('/api/wizard/write/regenerate-later', {
+        method: 'POST',
+        body: JSON.stringify({ fromBeatNum })
+      }),
+    []
+  );
+
   const acceptWizardBeat = useCallback(
     (payload: { beatNum: number; content: string }) =>
       apiJson<{ state: ChapterWizardState }>('/api/wizard/write/accept', {
@@ -787,10 +821,60 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
   );
 
   const closeWizard = useCallback(
-    (cancelPending = false) =>
-      apiJson<{ closed: boolean; state: ChapterWizardState | null }>('/api/wizard/close', {
+    (cancelPending = false, deleteUnsavedDraftFolder = false) =>
+      apiJson<{ closed: boolean; deletedFolder?: boolean; state: ChapterWizardState | null }>('/api/wizard/close', {
         method: 'POST',
-        body: JSON.stringify({ cancelPending })
+        body: JSON.stringify({ cancelPending, deleteUnsavedDraftFolder })
+      }),
+    []
+  );
+
+  // Visual Memory Tab API
+  const fetchMemoryGraph = useCallback(
+    () => apiJson<MemoryGraphData>('/api/memory'),
+    []
+  );
+
+  const saveMemoryLayout = useCallback(
+    (layout: MemoryLayout) =>
+      apiJson<{ layout: MemoryLayout }>('/api/memory/layout', {
+        method: 'PUT',
+        body: JSON.stringify(layout)
+      }),
+    []
+  );
+
+  const saveMemoryBeat = useCallback(
+    (payload: {
+      chapterNum: number;
+      beatNum: number;
+      title?: string;
+      facts?: string;
+      dialogue?: string;
+      sensory?: string;
+      endState?: string;
+    }) =>
+      apiJson<{ saved: { path: string }; data: MemoryGraphData }>('/api/memory/beat', {
+        method: 'PUT',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const saveMemoryStorySection = useCallback(
+    (payload: { sectionId?: string; title?: string; facts?: string; endState?: string }) =>
+      apiJson<{ saved: { path: string }; data: MemoryGraphData }>('/api/memory/story-section', {
+        method: 'PUT',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const saveMemoryRawFile = useCallback(
+    (payload: { target: 'story-so-far' | 'chapter'; chapterNum?: number | null; content: string }) =>
+      apiJson<{ saved: { path: string }; data: MemoryGraphData }>('/api/memory/raw', {
+        method: 'PUT',
+        body: JSON.stringify(payload)
       }),
     []
   );
@@ -877,6 +961,10 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
     retryWizardBeatPlan,
     saveWizardPlanOnly,
     approveWizardPlan,
+    approveWizardPlanForQuestions,
+    updateWizardBeatWriteDraft,
+    acceptAllWizardBeats,
+    regenerateLaterWizardBeats,
     acceptWizardBeat,
     retryWizardBeatWrite,
     regenerateStaleWizardBeat,
@@ -884,6 +972,11 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
     navigateWizard,
     skipWizardCooldown,
     closeWizard,
+    fetchMemoryGraph,
+    saveMemoryLayout,
+    saveMemoryBeat,
+    saveMemoryStorySection,
+    saveMemoryRawFile,
     searchWorkspace
   }), [
     wsConnected,
@@ -946,6 +1039,10 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
     retryWizardBeatPlan,
     saveWizardPlanOnly,
     approveWizardPlan,
+    approveWizardPlanForQuestions,
+    updateWizardBeatWriteDraft,
+    acceptAllWizardBeats,
+    regenerateLaterWizardBeats,
     acceptWizardBeat,
     retryWizardBeatWrite,
     regenerateStaleWizardBeat,
@@ -953,6 +1050,11 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
     navigateWizard,
     skipWizardCooldown,
     closeWizard,
+    fetchMemoryGraph,
+    saveMemoryLayout,
+    saveMemoryBeat,
+    saveMemoryStorySection,
+    saveMemoryRawFile,
     searchWorkspace
   ]);
 }

@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  Database,
   Expand,
   Eye,
   FileText,
@@ -17,6 +18,7 @@ import {
   X
 } from 'lucide-react';
 import type {
+  BibleEntityKind,
   CriticAuditResponse,
   EditorContextSelection,
   EditorViewMode,
@@ -24,6 +26,8 @@ import type {
   InlineAssistProgressEvent,
   InlineAssistRequest,
   InlineAssistResponse,
+  MemoryGraphData,
+  MemoryLayout,
   OpenTab,
   SelectionAnchorCoords,
   ThemeMode
@@ -33,9 +37,11 @@ import { CodeMirrorEditor, type CodeMirrorEditorHandle } from './CodeMirrorEdito
 import { DiffMergeView } from './DiffMergeView';
 import { InlineAssistPopover } from './InlineAssistPopover';
 import { MarkdownToolbar } from './MarkdownToolbar';
+import { MemoryTab } from '../memory/MemoryTab';
 
 export function isMarkdownFilePath(filePath = ''): boolean {
-  return /\.(md|markdown)$/i.test(String(filePath || '').trim());
+  const withoutHash = String(filePath || '').trim().split('#')[0];
+  return /\.(md|markdown)$/i.test(withoutHash);
 }
 
 function isSafeMarkdownHref(href?: string): boolean {
@@ -85,6 +91,31 @@ interface EditorPaneProps {
   onSelectionChange: (selection: EditorContextSelection | null) => void;
   onTriggerCommand: (cmd: string) => void;
   onOpenFullFile?: (relPath: string) => void;
+  onOpenBibleEntity?: (kind: BibleEntityKind, name: string) => void;
+  memoryApi?: {
+    fetchMemory: () => Promise<MemoryGraphData>;
+    saveLayout: (layout: MemoryLayout) => Promise<{ layout: MemoryLayout }>;
+    saveBeat: (payload: {
+      chapterNum: number;
+      beatNum: number;
+      title?: string;
+      facts?: string;
+      dialogue?: string;
+      sensory?: string;
+      endState?: string;
+    }) => Promise<{ saved: { path: string }; data: MemoryGraphData }>;
+    saveStorySection: (payload: {
+      sectionId?: string;
+      title?: string;
+      facts?: string;
+      endState?: string;
+    }) => Promise<{ saved: { path: string }; data: MemoryGraphData }>;
+    saveRaw: (payload: {
+      target: 'story-so-far' | 'chapter';
+      chapterNum?: number | null;
+      content: string;
+    }) => Promise<{ saved: { path: string }; data: MemoryGraphData }>;
+  };
   onInlineAssist?: (
     payload: InlineAssistRequest,
     onProgress?: (evt: InlineAssistProgressEvent) => void,
@@ -120,6 +151,8 @@ export function EditorPane({
   onSelectionChange,
   onTriggerCommand,
   onOpenFullFile,
+  onOpenBibleEntity,
+  memoryApi,
   onInlineAssist,
   onCommitInlineAssist,
   onAuditCritic,
@@ -272,11 +305,14 @@ export function EditorPane({
     );
   }
 
-  const isDirty = !activeTab.specialKind && activeTab.content !== activeTab.savedContent;
-  const isMarkdownTab = Boolean(activeTab.specialKind || isMarkdownFilePath(activeTab.path));
-  const isChapterTab = Boolean(!activeTab.specialKind && activeTab.fileKind === 'chapter');
+  const isMemoryTab = activeTab.tabKind === 'memory';
+  const isDirty = !isMemoryTab && !activeTab.specialKind && activeTab.content !== activeTab.savedContent;
+  const isMarkdownTab = Boolean(!isMemoryTab && (activeTab.bibleEntity || activeTab.specialKind || isMarkdownFilePath(activeTab.path)));
+  const isChapterTab = Boolean(!isMemoryTab && !activeTab.specialKind && activeTab.fileKind === 'chapter');
   const effectiveViewMode: EditorViewMode = isMarkdownTab
-    ? (activeTab.viewMode === 'preview' || activeTab.viewMode === 'diff' ? activeTab.viewMode : 'inline')
+    ? (activeTab.viewMode === 'preview' || activeTab.viewMode === 'diff'
+      ? activeTab.viewMode
+      : 'inline')
     : (activeTab.viewMode === 'diff' ? 'diff' : 'source');
 
   const readOnlyMarkdown = effectiveViewMode === 'preview'
@@ -338,9 +374,13 @@ export function EditorPane({
                   borderTop: selected ? '2px solid var(--accent)' : '2px solid transparent'
                 }}
               >
-                <FileText className="w-3.5 h-3.5 shrink-0" style={{ color: tab.specialKind ? 'var(--cyan)' : undefined }} />
+                {tab.tabKind === 'memory' ? (
+                  <Database className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--success)' }} />
+                ) : (
+                  <FileText className="w-3.5 h-3.5 shrink-0" style={{ color: tab.specialKind ? 'var(--cyan)' : undefined }} />
+                )}
                 <span>{tab.specialTitle || tab.name}</span>
-                {dirty && <span className="w-2 h-2 rounded-full bg-amber-400" title="Unsaved changes" />}
+                {tab.tabKind !== 'memory' && dirty && <span className="w-2 h-2 rounded-full bg-amber-400" title="Unsaved changes" />}
                 {!tab.specialKind && (
                   <button
                     type="button"
@@ -464,31 +504,16 @@ export function EditorPane({
         </div>
       )}
 
-      {/* Sub-header Line: Single-line Beat Jump Pills on Left + Inline Edit / Read Only / Autosave / Save on Right */}
-      {!activeTab.specialKind && (
+      {/* Sub-header Line: File Path on Left + Inline Edit / Read Only / Autosave / Save on Right */}
+      {!activeTab.specialKind && !isMemoryTab && (
         <div
           className="px-3 py-1.5 border-b flex items-center justify-between gap-2 flex-nowrap shrink-0"
           style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)' }}
         >
           <div className="min-w-0 flex-1 overflow-hidden">
-            {activeTab.fileKind === 'plan' || activeTab.fileKind === 'chapter' ? (
-              <BeatBar
-                filePath={activeTab.path}
-                fileKind={activeTab.fileKind}
-                beats={activeTab.beats || []}
-                activeBeat={
-                  selectedBeatByTab[activeTab.id] ??
-                  ((activeTab.beats || []).some((b) => b.num === activeBeat)
-                    ? activeBeat
-                    : ((activeTab.beats || [])[0]?.num ?? activeBeat))
-                }
-                onJumpToBeat={handleJumpBeat}
-              />
-            ) : (
-              <span className="text-[11px] truncate block" style={{ color: 'var(--text-muted)' }}>
-                {activeTab.path}
-              </span>
-            )}
+            <span className="text-[11px] truncate block" style={{ color: 'var(--text-muted)' }}>
+              {activeTab.path}
+            </span>
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0 flex-nowrap">
@@ -574,7 +599,7 @@ export function EditorPane({
       )}
 
       {/* On-Demand Critic Results Drawer */}
-      {!activeTab.specialKind && (criticLoading || criticReport || criticError) && (
+      {!activeTab.specialKind && !isMemoryTab && (criticLoading || criticReport || criticError) && (
         <div
           className="px-3 py-2 border-b text-xs space-y-1.5 max-h-48 overflow-y-auto shrink-0"
           style={{
@@ -664,7 +689,42 @@ export function EditorPane({
         />
       )}
 
+      {/* Beat Jump Buttons Row (placed below toolbar so beats wrap cleanly with no overflowing scrollbar) */}
+      {!activeTab.specialKind && !isMemoryTab && (activeTab.fileKind === 'plan' || activeTab.fileKind === 'chapter') && (
+        <div
+          className="px-3 py-1.5 border-b shrink-0"
+          style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)' }}
+        >
+          <BeatBar
+            filePath={activeTab.path}
+            fileKind={activeTab.fileKind}
+            beats={activeTab.beats || []}
+            activeBeat={
+              selectedBeatByTab[activeTab.id] ??
+              ((activeTab.beats || []).some((b) => b.num === activeBeat)
+                ? activeBeat
+                : ((activeTab.beats || [])[0]?.num ?? activeBeat))
+            }
+            onJumpToBeat={handleJumpBeat}
+          />
+        </div>
+      )}
+
       {/* Editor Body */}
+      {isMemoryTab && memoryApi ? (
+        <div className="flex-1 min-h-0 overflow-hidden flex">
+          <MemoryTab
+            theme={theme}
+            onFetchMemory={memoryApi.fetchMemory}
+            onSaveLayout={memoryApi.saveLayout}
+            onSaveBeat={memoryApi.saveBeat}
+            onSaveStorySection={memoryApi.saveStorySection}
+            onSaveRaw={memoryApi.saveRaw}
+            onOpenBibleEntity={onOpenBibleEntity}
+            onOpenFile={onOpenFullFile}
+          />
+        </div>
+      ) : (
       <div ref={editorBodyRef} className="relative flex-1 min-h-0 overflow-hidden flex">
         {activeTab.specialKind && showReviewDiff && activeTab.previousContent !== undefined ? (
           <DiffMergeView
@@ -833,8 +893,10 @@ export function EditorPane({
           />
         )}
       </div>
+      )}
 
       {/* Subtle Editor Footer */}
+      {!isMemoryTab && (
       <div
         className="h-6 px-3 border-t flex items-center justify-between text-[10px] shrink-0"
         style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)', color: 'var(--text-muted)' }}
@@ -863,6 +925,7 @@ export function EditorPane({
           </span>
         </div>
       </div>
+      )}
     </main>
   );
 }

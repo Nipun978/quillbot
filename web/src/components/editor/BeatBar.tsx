@@ -18,7 +18,7 @@ export function BeatBar({
   const chapterNum = chMatch ? parseInt(chMatch[1], 10) : 1;
 
   return (
-    <div className="flex items-center gap-1 min-w-0 flex-nowrap overflow-x-auto no-scrollbar">
+    <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
       {beats.map((b) => {
         const isCurrent = b.num === activeBeat;
         return (
@@ -27,7 +27,7 @@ export function BeatBar({
             type="button"
             onClick={() => onJumpToBeat(b.num)}
             title={b.title ? `Beat ${b.num}: ${b.title}` : `Jump to Beat ${b.num}`}
-            className="px-2 py-0.5 rounded text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors border"
+            className="px-2.5 py-0.5 rounded text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors border hover:bg-[var(--bg-hover)]"
             style={{
               background: isCurrent ? 'var(--accent-soft)' : 'var(--bg-panel)',
               borderColor: isCurrent ? 'var(--accent)' : 'var(--border)',

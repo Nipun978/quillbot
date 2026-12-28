@@ -1,16 +1,37 @@
 import { useRef, useState } from 'react';
-import { Activity, Database, RefreshCw, Wifi, WifiOff } from 'lucide-react';
-import type { BootstrapState } from '../../types/ide';
+import { Activity, Clock, Database, Loader2, Maximize2, RefreshCw, Wand2, Wifi, WifiOff } from 'lucide-react';
+import type { BootstrapState, ChapterWizardState } from '../../types/ide';
 
 interface StatusBarProps {
   status: BootstrapState | null;
   wsConnected: boolean;
   presentStatus?: string;
+  wizardState?: ChapterWizardState | null;
+  onRestoreWizard?: () => void;
   onSync: () => void;
   onRefreshStatus: () => void;
 }
 
-export function StatusBar({ status, wsConnected, presentStatus = '', onSync, onRefreshStatus }: StatusBarProps) {
+function wizardPhaseLabel(phase: ChapterWizardState['phase']): string {
+  switch (phase) {
+    case 'input': return 'Outline';
+    case 'finishing_plan': return 'Review Plan';
+    case 'plan_review': return 'Review Plan';
+    case 'clarifications': return 'Questions';
+    case 'writing': return 'Write Beats';
+    case 'completed': return 'Completed';
+  }
+}
+
+export function StatusBar({
+  status,
+  wsConnected,
+  presentStatus = '',
+  wizardState = null,
+  onRestoreWizard,
+  onSync,
+  onRefreshStatus
+}: StatusBarProps) {
   const [showQuota, setShowQuota] = useState(false);
   const lastHoverRefreshRef = useRef(0);
 
@@ -64,6 +85,48 @@ export function StatusBar({ status, wsConnected, presentStatus = '', onSync, onR
             <span className="truncate" style={{ color: 'var(--text-muted)' }}>
               {presentStatus}
             </span>
+          </>
+        )}
+        {wizardState?.active && wizardState.minimized && (
+          <>
+            <span className="w-px h-3 shrink-0" style={{ background: 'var(--border-strong)' }} />
+            <button
+              type="button"
+              onClick={() => onRestoreWizard?.()}
+              title="Restore Chapter Wizard"
+              className="group inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[10px] font-medium transition-all hover:brightness-110 shrink-0"
+              style={{
+                background: 'var(--accent-soft)',
+                borderColor: 'var(--accent)',
+                color: 'var(--text-primary)'
+              }}
+            >
+              {wizardState.activeJob ? (
+                wizardState.activeJob.status === 'cooldown' ? (
+                  <Clock className="w-3 h-3 shrink-0 animate-pulse" style={{ color: 'var(--warn-text)' }} />
+                ) : (
+                  <Loader2 className="w-3 h-3 shrink-0 animate-spin" style={{ color: 'var(--cyan)' }} />
+                )
+              ) : (
+                <Wand2 className="w-3 h-3 shrink-0" style={{ color: 'var(--accent-hover)' }} />
+              )}
+              <span className="truncate max-w-[240px]">
+                Ch {wizardState.chapterNum} ·{' '}
+                {wizardState.activeJob
+                  ? wizardState.activeJob.status === 'cooldown'
+                    ? `${wizardState.activeJob.label} (${wizardState.activeJob.cooldownRemaining}s)`
+                    : wizardState.activeJob.label
+                  : wizardPhaseLabel(wizardState.phase)}
+              </span>
+              {wizardState.activeJob && (
+                <span className="inline-flex items-center gap-0.5" aria-hidden="true">
+                  <span className="w-1 h-1 rounded-full animate-bounce" style={{ background: 'var(--cyan)', animationDelay: '0ms' }} />
+                  <span className="w-1 h-1 rounded-full animate-bounce" style={{ background: 'var(--cyan)', animationDelay: '150ms' }} />
+                  <span className="w-1 h-1 rounded-full animate-bounce" style={{ background: 'var(--cyan)', animationDelay: '300ms' }} />
+                </span>
+              )}
+              <Maximize2 className="w-2.5 h-2.5 opacity-65 group-hover:opacity-100 shrink-0" />
+            </button>
           </>
         )}
       </div>

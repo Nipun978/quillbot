@@ -28,6 +28,13 @@ import { BIBLE_ENTRY_ONLY_SYSTEM_PROMPT, GENERAL_QUERY_IMPROVISE_SYSTEM_PROMPT, 
 import { normalizeBibleEntityKind } from '../parsers/bibleParser.js';
 import { enforceWorkflowCooldown } from '../llm/quotaManager.js';
 import { ChapterWizardManager } from './chapterWizardManager.js';
+import {
+  getMemoryGraphData,
+  saveMemoryLayout,
+  saveMemoryBeat,
+  saveMemoryStorySection,
+  saveMemoryRawFile
+} from './memoryService.js';
 import { WebUiAdapter } from './webUiAdapter.js';
 import {
   ensureAuthorTasteFile,
@@ -858,6 +865,26 @@ For any detail NOT explicitly stated by the author or established canon, write "
     res.json({ state });
   }));
 
+  app.post('/api/wizard/plan/approve-for-questions', asyncRoute(async (_req, res) => {
+    const state = await chapterWizard.approvePlanForQuestions();
+    res.json({ state });
+  }));
+
+  app.put('/api/wizard/write/draft', (req, res) => {
+    const state = chapterWizard.updateBeatWriteDraft(req.body || {});
+    res.json({ state });
+  });
+
+  app.post('/api/wizard/write/accept-all', asyncRoute(async (req, res) => {
+    const state = await chapterWizard.acceptAllAndFinishChapter(req.body || {});
+    res.json({ state });
+  }));
+
+  app.post('/api/wizard/write/regenerate-later', asyncRoute(async (req, res) => {
+    const state = await chapterWizard.regenerateLaterBeats(req.body || {});
+    res.json({ state });
+  }));
+
   app.post('/api/wizard/write/accept', asyncRoute(async (req, res) => {
     const state = await chapterWizard.acceptBeat(req.body || {});
     res.json({ state });
@@ -888,10 +915,47 @@ For any detail NOT explicitly stated by the author or established canon, write "
     res.json({ skipped, state: chapterWizard.getState() });
   });
 
-  app.post('/api/wizard/close', (req, res) => {
-    const result = chapterWizard.closeWizard(req.body || {});
+  app.post('/api/wizard/close', asyncRoute(async (req, res) => {
+    const result = await chapterWizard.closeWizard(req.body || {});
     res.json(result);
-  });
+  }));
+
+  // ----------------------------
+  // Visual Memory Tab API (.condensed/ + .quillbot/memory-layout.json)
+  // ----------------------------
+  app.get('/api/memory', asyncRoute(async (_req, res) => {
+    const data = await getMemoryGraphData(cwd);
+    res.json(data);
+  }));
+
+  app.put('/api/memory/layout', asyncRoute(async (req, res) => {
+    const layout = await saveMemoryLayout(cwd, req.body || {});
+    res.json({ layout });
+  }));
+
+  app.put('/api/memory/beat', asyncRoute(async (req, res) => {
+    const saved = await saveMemoryBeat(cwd, req.body || {});
+    broadcast('workspace:filesChanged', { paths: [saved.path], source: 'memory' });
+    performSync('memory-edit').catch(() => {});
+    const data = await getMemoryGraphData(cwd);
+    res.json({ saved, data });
+  }));
+
+  app.put('/api/memory/story-section', asyncRoute(async (req, res) => {
+    const saved = await saveMemoryStorySection(cwd, req.body || {});
+    broadcast('workspace:filesChanged', { paths: [saved.path], source: 'memory' });
+    performSync('memory-edit').catch(() => {});
+    const data = await getMemoryGraphData(cwd);
+    res.json({ saved, data });
+  }));
+
+  app.put('/api/memory/raw', asyncRoute(async (req, res) => {
+    const saved = await saveMemoryRawFile(cwd, req.body || {});
+    broadcast('workspace:filesChanged', { paths: [saved.path], source: 'memory' });
+    performSync('memory-edit').catch(() => {});
+    const data = await getMemoryGraphData(cwd);
+    res.json({ saved, data });
+  }));
 
   app.post('/api/sync', asyncRoute(async (_req, res) => {
     const result = await performSync('manual');

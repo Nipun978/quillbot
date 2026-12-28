@@ -29,6 +29,7 @@ interface FileExplorerProps {
   activeFilePath: string | null;
   isPaid: boolean;
   onOpenFile: (relPath: string, jumpBeatNum?: number) => void;
+  onOpenMemory?: () => void;
   onOpenBibleEntity?: (kind: BibleEntityKind, name: string) => void;
   onCreateBibleEntity?: (kind: BibleEntityKind) => void;
   onDeleteBibleEntity?: (kind: BibleEntityKind, name: string) => Promise<void>;
@@ -82,6 +83,7 @@ export function FileExplorer({
   activeFilePath,
   isPaid,
   onOpenFile,
+  onOpenMemory,
   onOpenBibleEntity,
   onCreateBibleEntity,
   onDeleteBibleEntity,
@@ -96,7 +98,6 @@ export function FileExplorer({
   onTriggerCommand
 }: FileExplorerProps) {
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({
-    condensed: true,
     directives: true
   });
   const [expandedBibleTile, setExpandedBibleTile] = useState<string | null>(null);
@@ -130,7 +131,6 @@ export function FileExplorer({
 
   const filteredCharacters = useMemo(() => tree?.characters?.entries || [], [tree?.characters?.entries]);
   const filteredLocations = useMemo(() => tree?.locations?.entries || [], [tree?.locations?.entries]);
-  const filteredCondensed = useMemo(() => tree?.condensed || [], [tree?.condensed]);
   const filteredExports = useMemo(() => tree?.exports || [], [tree?.exports]);
   const filteredDirectives = useMemo(
     () => [
@@ -1001,31 +1001,6 @@ export function FileExplorer({
           )}
         </div>
 
-        {/* Memory (formerly Condensed Horizon) */}
-        <div>
-          <button
-            type="button"
-            onClick={() => toggleSection('condensed')}
-            className="w-full flex items-center gap-1 px-1.5 py-1 text-[11px] font-semibold uppercase tracking-wider"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            {collapsedSections.condensed ? <ChevronRight className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
-            <Database className="w-3 h-3" style={{ color: 'var(--success)' }} />
-            <span>Memory</span>
-          </button>
-          {!collapsedSections.condensed && (
-            <div className="mt-0.5">
-              {filteredCondensed.length > 0 ? (
-                renderFileNodes(filteredCondensed)
-              ) : (
-                <div className="px-3 py-1 text-xs" style={{ color: 'var(--text-muted)' }}>
-                  Generated automatically during /plan and /write.
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-
         {/* Prose Directives */}
         {filteredDirectives.length > 0 && (
           <div>
@@ -1044,6 +1019,24 @@ export function FileExplorer({
             )}
           </div>
         )}
+
+        {/* Memory — opens interactive visual Memory Mindmap tab in the center pane */}
+        <div>
+          <button
+            type="button"
+            onClick={() => onOpenMemory?.()}
+            className="w-full flex items-center gap-1 px-1.5 py-1 rounded text-[11px] font-semibold uppercase tracking-wider hover:bg-[var(--bg-hover)] transition-colors"
+            style={{
+              background: activeFilePath === '.condensed' ? 'var(--accent-soft)' : 'transparent',
+              color: activeFilePath === '.condensed' ? 'var(--text-primary)' : 'var(--text-secondary)'
+            }}
+            title="Open visual Story Memory mindmap"
+          >
+            <span className="w-3 h-3 shrink-0" aria-hidden="true" />
+            <Database className="w-3 h-3" style={{ color: 'var(--accent)' }} />
+            <span>Memory</span>
+          </button>
+        </div>
         </div>
       </div>
     </aside>

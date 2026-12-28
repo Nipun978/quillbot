@@ -12,7 +12,6 @@ import {
   Eye,
   FileText,
   Loader2,
-  Maximize2,
   Minimize2,
   PencilLine,
   RefreshCw,
@@ -34,13 +33,16 @@ interface ChapterWizardModalProps {
   onRetryBeatPlan: (payload: { beatNum: number; feedback?: string; fixCriticIndices?: number[] }) => Promise<void>;
   onSavePlanOnly: () => Promise<void>;
   onApprovePlan: () => Promise<void>;
-  onAcceptBeat: (payload: { beatNum: number; content: string }) => Promise<void>;
+  onApprovePlanForQuestions: () => Promise<void>;
+  onUpdateBeatWriteDraft: (payload: { beatNum: number; content: string }) => Promise<void>;
+  onAcceptAllBeats: (drafts: Record<number, string>) => Promise<void>;
+  onRegenerateLaterBeats: (fromBeatNum?: number) => Promise<void>;
   onRetryBeatWrite: (payload: { beatNum: number; feedback?: string; fixCriticIndices?: number[] }) => Promise<void>;
   onRegenerateStale: (beatNum: number) => Promise<void>;
   onDismissStale: (beatNum: number) => Promise<void>;
   onNavigate: (payload: { inputPage?: number; activeWriteBeatNum?: number; minimized?: boolean }) => Promise<void>;
   onSkipCooldown: () => Promise<void>;
-  onClose: (cancelPending?: boolean) => Promise<void>;
+  onClose: (cancelPending?: boolean, deleteUnsavedDraftFolder?: boolean) => Promise<void>;
   onOpenFile: (relPath: string) => void;
   onExportChapter: (chapterNum: number) => void;
 }
@@ -52,16 +54,10 @@ function statusDotColor(status: string): string {
   return 'var(--text-muted)';
 }
 
-function phaseLabel(phase: ChapterWizardState['phase']): string {
-  switch (phase) {
-    case 'input': return 'Outline';
-    case 'finishing_plan': return 'Finishing Plan';
-    case 'clarifications': return 'Questions';
-    case 'plan_review': return 'Review Plan';
-    case 'writing': return 'Write Beats';
-    case 'completed': return 'Completed';
-  }
+function StatusDotLabel(status: string): string {
+  return status;
 }
+void StatusDotLabel;
 
 export function ChapterWizardModal({
   state,
@@ -73,8 +69,11 @@ export function ChapterWizardModal({
   onUpdateBeatPlanDraft,
   onRetryBeatPlan,
   onSavePlanOnly,
-  onApprovePlan,
-  onAcceptBeat,
+  onApprovePlan: _onApprovePlan,
+  onApprovePlanForQuestions,
+  onUpdateBeatWriteDraft,
+  onAcceptAllBeats,
+  onRegenerateLaterBeats,
   onRetryBeatWrite,
   onRegenerateStale,
   onDismissStale,
@@ -100,10 +99,13 @@ export function ChapterWizardModal({
   const [editingFoundation, setEditingFoundation] = useState(false);
   const [planFeedbackMap, setPlanFeedbackMap] = useState<Record<number, string>>({});
 
-  const [writeDraftBuffer, setWriteDraftBuffer] = useState('');
+  const [writeDraftBuffers, setWriteDraftBuffers] = useState<Record<number, string>>({});
+  const [editedFromBeat, setEditedFromBeat] = useState<number | null>(null);
   const [writeViewMode, setWriteViewMode] = useState<'edit' | 'preview'>('edit');
   const [showRetryBox, setShowRetryBox] = useState(false);
   const [writeRetryFeedback, setWriteRetryFeedback] = useState('');
+  const [showCancelConfirm, setShowCancelConfirm] = useState(false);
+  const [deleteUnsavedDraftFolder, setDeleteUnsavedDraftFolder] = useState(false);
 
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -136,22 +138,61 @@ export function ChapterWizardModal({
     return state.beats.find((b) => b.num === state.activeWriteBeatNum) || state.beats[0] || null;
   }, [state.beats, state.activeWriteBeatNum]);
 
+  // Seed/refresh per-beat local buffers whenever backend drafts arrive or reset (e.g. after Retry/Regenerate)
   useEffect(() => {
-    setWriteDraftBuffer(activeWriteBeat?.writeDraft || '');
+    setWriteDraftBuffers((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const b of state.beats) {
+        if (b.writeStatus === 'queued' || b.writeStatus === 'generating') {
+          if (next[b.num] !== b.writeDraft) {
+            next[b.num] = b.writeDraft || '';
+            changed = true;
+          }
+        } else if (next[b.num] === undefined || (!next[b.num] && b.writeDraft)) {
+          next[b.num] = b.writeDraft || '';
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [state.beats]);
+
+  useEffect(() => {
     setShowRetryBox(false);
     setWriteRetryFeedback('');
-  }, [activeWriteBeat?.num, activeWriteBeat?.writeDraft]);
+  }, [activeWriteBeat?.num]);
 
   const sortedBeats = useMemo(
     () => [...state.beats].sort((a, b) => a.num - b.num),
     [state.beats]
   );
 
-  const nextWriteBeat = useMemo(() => {
-    if (!activeWriteBeat) return null;
-    const idx = sortedBeats.findIndex((b) => b.num === activeWriteBeat.num);
-    return idx !== -1 && idx + 1 < sortedBeats.length ? sortedBeats[idx + 1] : null;
-  }, [sortedBeats, activeWriteBeat]);
+  const writeDraftBuffer = activeWriteBeat ? (writeDraftBuffers[activeWriteBeat.num] ?? activeWriteBeat.writeDraft ?? '') : '';
+
+  const stillPlanning = useMemo(() => {
+    return (
+      state.foundation.status === 'queued' ||
+      state.foundation.status === 'generating' ||
+      sortedBeats.some((b) => b.planStatus === 'queued' || b.planStatus === 'generating')
+    );
+  }, [state.foundation.status, sortedBeats]);
+
+  const stillWriting = useMemo(() => {
+    return sortedBeats.some(
+      (b) => b.writeStatus === 'queued' || b.writeStatus === 'generating' || b.writeStatus === 'idle'
+    );
+  }, [sortedBeats]);
+
+  const allWriteDraftsPresent = useMemo(() => {
+    if (sortedBeats.length === 0) return false;
+    return sortedBeats.every((b) => {
+      const val = writeDraftBuffers[b.num] ?? b.writeDraft ?? '';
+      return Boolean(val.trim());
+    });
+  }, [sortedBeats, writeDraftBuffers]);
+
+  const staleLaterFrom = editedFromBeat ?? state.staleLaterFromBeat ?? null;
 
   const groupedClarifications = useMemo(() => {
     const groups = new Map<number, { beatNum: number; beatTitle: string; items: typeof state.clarifications.items }>();
@@ -178,54 +219,28 @@ export function ChapterWizardModal({
     }
   };
 
-  // Minimized floating corner pill
+  // Minimized status is rendered in the bottom StatusBar
   if (state.minimized) {
-    const jobText = state.activeJob
-      ? state.activeJob.status === 'cooldown'
-        ? `${state.activeJob.label} (${state.activeJob.cooldownRemaining}s)`
-        : state.activeJob.label
-      : phaseLabel(state.phase);
-    return (
-      <button
-        type="button"
-        onClick={() => onNavigate({ minimized: false })}
-        className="fixed bottom-11 right-5 z-50 flex items-center gap-2.5 px-3.5 py-2 rounded-full border shadow-xl text-xs font-medium hover:brightness-110 transition-all"
-        style={{
-          background: 'var(--bg-elevated)',
-          borderColor: 'var(--accent)',
-          color: 'var(--text-primary)'
-        }}
-      >
-        {state.activeJob ? (
-          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" style={{ color: 'var(--cyan)' }} />
-        ) : (
-          <Wand2 className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-hover)' }} />
-        )}
-        <span>
-          Ch {state.chapterNum} Wizard · {jobText}
-        </span>
-        <Maximize2 className="w-3 h-3 opacity-70" />
-      </button>
-    );
+    return null;
   }
 
   const stepperItems: Array<{ id: string; label: string; active: boolean; done: boolean }> = [
     {
       id: 'outline',
       label: 'Outline',
-      active: state.phase === 'input' || state.phase === 'finishing_plan',
-      done: ['clarifications', 'plan_review', 'writing', 'completed'].includes(state.phase)
+      active: state.phase === 'input',
+      done: ['finishing_plan', 'plan_review', 'clarifications', 'writing', 'completed'].includes(state.phase)
+    },
+    {
+      id: 'review',
+      label: 'Review Plan',
+      active: state.phase === 'plan_review' || state.phase === 'finishing_plan',
+      done: ['clarifications', 'writing', 'completed'].includes(state.phase)
     },
     {
       id: 'questions',
       label: 'Questions',
       active: state.phase === 'clarifications',
-      done: ['plan_review', 'writing', 'completed'].includes(state.phase)
-    },
-    {
-      id: 'review',
-      label: 'Review Plan',
-      active: state.phase === 'plan_review',
       done: ['writing', 'completed'].includes(state.phase)
     },
     {
@@ -245,7 +260,7 @@ export function ChapterWizardModal({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-3 sm:p-5">
       <div
-        className="w-full max-w-4xl h-[min(86vh,760px)] rounded-2xl border shadow-2xl flex flex-col overflow-hidden"
+        className="relative w-full max-w-4xl h-[min(86vh,760px)] rounded-2xl border shadow-2xl flex flex-col overflow-hidden"
         style={{ background: 'var(--bg-panel)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
       >
         {/* Header */}
@@ -322,7 +337,7 @@ export function ChapterWizardModal({
             <button
               type="button"
               onClick={() => onNavigate({ minimized: true })}
-              title="Minimize to corner pill (peek at Story Bible / chapters)"
+              title="Minimize to status bar"
               className="p-1.5 rounded-md hover:bg-[var(--bg-hover)]"
               style={{ color: 'var(--text-secondary)' }}
             >
@@ -332,13 +347,14 @@ export function ChapterWizardModal({
               type="button"
               onClick={() => {
                 if (state.phase === 'completed') {
-                  onClose(true);
+                  onClose(true, false);
                 } else {
-                  onClose(false);
+                  setDeleteUnsavedDraftFolder(false);
+                  setShowCancelConfirm(true);
                 }
               }}
-              title={state.phase === 'completed' ? 'Close' : 'Minimize & keep progress'}
-              className="p-1.5 rounded-md hover:bg-[var(--bg-hover)]"
+              title={state.phase === 'completed' ? 'Close' : 'Cancel chapter wizard'}
+              className="p-1.5 rounded-md hover:bg-[var(--bg-hover)] hover:text-red-400"
               style={{ color: 'var(--text-muted)' }}
             >
               <X className="w-4 h-4" />
@@ -457,152 +473,27 @@ export function ChapterWizardModal({
             </div>
           )}
 
-          {/* PHASE 2: FINISHING PLAN LOADING SCREEN */}
-          {state.phase === 'finishing_plan' && (
-            <div className="max-w-lg mx-auto py-8 space-y-5 text-center">
-              <Loader2 className="w-8 h-8 animate-spin mx-auto" style={{ color: 'var(--accent-hover)' }} />
-              <div className="space-y-1">
-                <h4 className="text-sm font-semibold">Finishing your Chapter {state.chapterNum} plan…</h4>
-                <p className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-                  Waiting for remaining background generations and preparing clarifying questions.
-                </p>
-              </div>
-              <div
-                className="rounded-xl border p-3.5 text-left space-y-2"
-                style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)' }}
-              >
-                <div className="flex items-center justify-between text-xs">
-                  <span>Chapter Foundation</span>
-                  <span className="inline-flex items-center gap-1.5" style={{ color: statusDotColor(state.foundation.status) }}>
-                    {(state.foundation.status === 'generating' || state.foundation.status === 'queued') && <Loader2 className="w-3 h-3 animate-spin" />}
-                    {state.foundation.status}
-                  </span>
-                </div>
-                {sortedBeats.map((b) => (
-                  <div key={b.num} className="flex items-center justify-between text-xs">
-                    <span>Beat {b.num}{b.title && b.title !== `Beat ${b.num}` ? `: ${b.title}` : ''}</span>
-                    <span className="inline-flex items-center gap-1.5" style={{ color: statusDotColor(b.planStatus) }}>
-                      {(b.planStatus === 'generating' || b.planStatus === 'queued') && <Loader2 className="w-3 h-3 animate-spin" />}
-                      {b.planStatus}
-                    </span>
-                  </div>
-                ))}
-                {state.clarifications.status === 'generating' && (
-                  <div className="flex items-center justify-between text-xs pt-1 border-t" style={{ borderColor: 'var(--border)' }}>
-                    <span>Clarifying Questions</span>
-                    <span className="inline-flex items-center gap-1.5" style={{ color: 'var(--cyan)' }}>
-                      <Loader2 className="w-3 h-3 animate-spin" />
-                      generating
-                    </span>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* PHASE 3: CLARIFYING QUESTIONS INSIDE MODAL */}
-          {state.phase === 'clarifications' && (
-            <div className="max-w-2xl mx-auto space-y-4">
-              <div>
-                <h4 className="text-sm font-semibold">Planning Clarifications</h4>
-                <p className="text-[11px] mt-0.5" style={{ color: 'var(--text-secondary)' }}>
-                  Answer any questions below to guide prose drafting (answers are appended directly to <code>plan.md</code> under <code>Author Clarifications &amp; Beat Directives</code>).
-                </p>
-              </div>
-              {groupedClarifications.map((group) => (
-                <div
-                  key={group.beatNum}
-                  className="rounded-xl border p-3.5 space-y-3"
-                  style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)' }}
-                >
-                  <div className="font-semibold text-xs" style={{ color: 'var(--accent-hover)' }}>
-                    Beat {group.beatNum}: {group.beatTitle}
-                  </div>
-                  {group.items.map((q) => {
-                    const currentAns = clarifyAnswers[q.id] ?? '';
-                    const hasOptions = Array.isArray(q.options) && q.options.length > 0;
-                    return (
-                      <div key={q.id} className="space-y-1.5">
-                        <div className="text-xs font-medium">
-                          {q.qLabel}: {q.question}
-                        </div>
-                        {hasOptions && (
-                          <div className="space-y-1.5 pt-0.5" role="group" aria-label={`Suggested answers for ${q.qLabel}`}>
-                            {q.options!.map((opt, idx) => {
-                              const isSelected = currentAns.trim() === opt.label.trim();
-                              return (
-                                <button
-                                  key={`${idx}-${opt.label}`}
-                                  type="button"
-                                  aria-pressed={isSelected}
-                                  onClick={() => setClarifyAnswers((prev) => ({ ...prev, [q.id]: opt.label }))}
-                                  className="w-full text-left px-2.5 py-2 rounded-lg border transition-colors flex items-start justify-between gap-2 hover:bg-[var(--bg-hover)]"
-                                  style={{
-                                    background: isSelected ? 'var(--accent-soft)' : 'var(--bg-panel)',
-                                    borderColor: isSelected ? 'var(--accent)' : 'var(--border)',
-                                    color: 'var(--text-primary)'
-                                  }}
-                                >
-                                  <span className="flex items-start gap-2 min-w-0">
-                                    <span
-                                      className="mt-0.5 w-3.5 h-3.5 rounded-full border flex items-center justify-center shrink-0"
-                                      style={{
-                                        borderColor: isSelected ? 'var(--accent)' : 'var(--border-strong)',
-                                        background: isSelected ? 'var(--accent)' : 'transparent',
-                                        color: 'var(--accent-fg)'
-                                      }}
-                                    >
-                                      {isSelected && <Check className="w-2.5 h-2.5" />}
-                                    </span>
-                                    <span className="leading-snug">{opt.label}</span>
-                                  </span>
-                                  {opt.recommended && (
-                                    <span
-                                      className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full border shrink-0 whitespace-nowrap"
-                                      style={{
-                                        background: 'var(--accent-soft)',
-                                        borderColor: 'var(--accent)',
-                                        color: 'var(--accent-hover)'
-                                      }}
-                                    >
-                                      (Recommended)
-                                    </span>
-                                  )}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        )}
-                        <textarea
-                          rows={2}
-                          value={currentAns}
-                          onChange={(e) => setClarifyAnswers((prev) => ({ ...prev, [q.id]: e.target.value }))}
-                          placeholder={
-                            hasOptions
-                              ? 'Or write/edit your own answer (leave blank to skip)…'
-                              : 'Optional answer (leave blank to skip)…'
-                          }
-                          className="w-full px-2.5 py-1.5 rounded-lg border text-xs outline-none focus:border-[var(--accent)] resize-y"
-                          style={{ background: 'var(--bg-input)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
-                        />
-                      </div>
-                    );
-                  })}
-                </div>
-              ))}
-            </div>
-          )}
-
-          {/* PHASE 4: STRUCTURED PLAN REVIEW */}
-          {state.phase === 'plan_review' && (
+          {/* PHASE 2: PROGRESSIVE PLAN REVIEW (READY BEATS EDITABLE, GENERATING BEATS INLINE) */}
+          {(state.phase === 'plan_review' || state.phase === 'finishing_plan') && (
             <div className="space-y-4">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div>
                   <h4 className="text-sm font-semibold">Review Chapter {state.chapterNum} Plan</h4>
                   <p className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-                    Edit any beat, resolve Plan Critic notes, or approve to start beat-by-beat writing (with automatic 1-beat-ahead prefetching).
+                    {stillPlanning
+                      ? 'Edit ready sections now while remaining beats finish generating below.'
+                      : 'Edit any beat, resolve Plan Critic notes, then approve to answer clarifying questions.'}
                   </p>
                 </div>
+                {stillPlanning && (
+                  <span
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px]"
+                    style={{ background: 'var(--accent-soft)', borderColor: 'var(--accent)', color: 'var(--accent-hover)' }}
+                  >
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    <span>Generating remaining sections…</span>
+                  </span>
+                )}
               </div>
 
               {/* Foundation Card */}
@@ -611,18 +502,40 @@ export function ChapterWizardModal({
                 style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)' }}
               >
                 <div className="flex items-center justify-between">
-                  <span className="font-semibold text-xs">Chapter Foundation</span>
-                  <button
-                    type="button"
-                    onClick={() => setEditingFoundation((v) => !v)}
-                    className="text-[11px] inline-flex items-center gap-1 px-2 py-0.5 rounded border hover:bg-[var(--bg-hover)]"
-                    style={{ borderColor: 'var(--border)' }}
-                  >
-                    {editingFoundation ? <Eye className="w-3 h-3" /> : <PencilLine className="w-3 h-3" />}
-                    <span>{editingFoundation ? 'Preview' : 'Edit'}</span>
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold text-xs">Chapter Foundation</span>
+                    <span
+                      className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-full border"
+                      style={{ borderColor: 'var(--border)', color: statusDotColor(state.foundation.status) }}
+                    >
+                      {(state.foundation.status === 'generating' || state.foundation.status === 'queued') && (
+                        <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                      )}
+                      {state.foundation.status}
+                    </span>
+                  </div>
+                  {state.foundation.status !== 'generating' && state.foundation.status !== 'queued' && (
+                    <button
+                      type="button"
+                      onClick={() => setEditingFoundation((v) => !v)}
+                      className="text-[11px] inline-flex items-center gap-1 px-2 py-0.5 rounded border hover:bg-[var(--bg-hover)]"
+                      style={{ borderColor: 'var(--border)' }}
+                    >
+                      {editingFoundation ? <Eye className="w-3 h-3" /> : <PencilLine className="w-3 h-3" />}
+                      <span>{editingFoundation ? 'Preview' : 'Edit'}</span>
+                    </button>
+                  )}
                 </div>
-                {editingFoundation ? (
+                {state.foundation.status === 'generating' || state.foundation.status === 'queued' ? (
+                  <div className="py-6 flex flex-col items-center justify-center gap-2 text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                    <Loader2 className="w-5 h-5 animate-spin" style={{ color: 'var(--cyan)' }} />
+                    <span>
+                      {state.foundation.status === 'queued'
+                        ? 'Queued to generate Chapter Foundation…'
+                        : 'Generating Chapter Foundation…'}
+                    </span>
+                  </div>
+                ) : editingFoundation ? (
                   <textarea
                     rows={6}
                     value={state.foundation.draft}
@@ -641,16 +554,17 @@ export function ChapterWizardModal({
 
               {/* Beat Plan Cards */}
               {sortedBeats.map((b) => {
+                const isPending = b.planStatus === 'queued' || b.planStatus === 'generating';
                 const isEditing = Boolean(editingPlanBeats[b.num]);
                 const critic = b.planCritic;
-                const hasIssues = Boolean(critic && !critic.passed && critic.issues?.length);
+                const hasIssues = Boolean(!isPending && critic && !critic.passed && critic.issues?.length);
                 return (
                   <div
                     key={b.num}
                     className="rounded-xl border p-3.5 space-y-2.5"
                     style={{
                       background: 'var(--bg-elevated)',
-                      borderColor: hasIssues ? 'var(--warn-border)' : 'var(--border)'
+                      borderColor: hasIssues ? 'var(--warn-border)' : isPending ? 'var(--accent)' : 'var(--border)'
                     }}
                   >
                     <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -658,7 +572,16 @@ export function ChapterWizardModal({
                         <span className="font-semibold text-xs">
                           Beat {b.num}{b.title && b.title !== `Beat ${b.num}` ? `: ${b.title}` : ''}
                         </span>
-                        {critic && (
+                        {isPending && (
+                          <span
+                            className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-full border"
+                            style={{ borderColor: 'var(--border)', color: 'var(--cyan)' }}
+                          >
+                            <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                            {b.planStatus}
+                          </span>
+                        )}
+                        {!isPending && critic && (
                           <span
                             className="text-[10px] px-1.5 py-0.5 rounded-full border"
                             style={{
@@ -671,89 +594,214 @@ export function ChapterWizardModal({
                           </span>
                         )}
                       </div>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setEditingPlanBeats((prev) => ({ ...prev, [b.num]: !prev[b.num] }))}
-                          className="text-[11px] inline-flex items-center gap-1 px-2 py-0.5 rounded border hover:bg-[var(--bg-hover)]"
-                          style={{ borderColor: 'var(--border)' }}
-                        >
-                          {isEditing ? <Eye className="w-3 h-3" /> : <PencilLine className="w-3 h-3" />}
-                          <span>{isEditing ? 'Preview' : 'Edit'}</span>
-                        </button>
-                      </div>
+                      {!isPending && (
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setEditingPlanBeats((prev) => ({ ...prev, [b.num]: !prev[b.num] }))}
+                            className="text-[11px] inline-flex items-center gap-1 px-2 py-0.5 rounded border hover:bg-[var(--bg-hover)]"
+                            style={{ borderColor: 'var(--border)' }}
+                          >
+                            {isEditing ? <Eye className="w-3 h-3" /> : <PencilLine className="w-3 h-3" />}
+                            <span>{isEditing ? 'Preview' : 'Edit'}</span>
+                          </button>
+                        </div>
+                      )}
                     </div>
 
-                    {isEditing ? (
-                      <textarea
-                        rows={8}
-                        value={b.planDraft}
-                        onChange={(e) => onUpdateBeatPlanDraft({ beatNum: b.num, content: e.target.value })}
-                        className="w-full px-2.5 py-2 rounded-lg border font-mono text-xs outline-none resize-y"
-                        style={{ background: 'var(--bg-input)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
-                      />
+                    {isPending ? (
+                      <div className="py-6 flex flex-col items-center justify-center gap-2 text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                        <Loader2 className="w-5 h-5 animate-spin" style={{ color: 'var(--cyan)' }} />
+                        <span>
+                          {b.planStatus === 'queued'
+                            ? `Queued to generate Beat ${b.num} plan…`
+                            : `Generating Beat ${b.num} plan…`}
+                        </span>
+                        {b.events && (
+                          <div className="text-[10px] opacity-70 max-w-md text-center truncate">
+                            Outline: {b.events}
+                          </div>
+                        )}
+                      </div>
                     ) : (
-                      <div className="prose-preview text-xs max-w-none">
-                        <ReactMarkdown remarkPlugins={[remarkGfm]}>{b.planDraft}</ReactMarkdown>
-                      </div>
-                    )}
+                      <>
+                        {b.planError && (
+                          <div className="text-[11px] px-2.5 py-1.5 rounded border" style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}>
+                            {b.planError}
+                          </div>
+                        )}
+                        {isEditing ? (
+                          <textarea
+                            rows={8}
+                            value={b.planDraft}
+                            onChange={(e) => onUpdateBeatPlanDraft({ beatNum: b.num, content: e.target.value })}
+                            className="w-full px-2.5 py-2 rounded-lg border font-mono text-xs outline-none resize-y"
+                            style={{ background: 'var(--bg-input)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                          />
+                        ) : (
+                          <div className="prose-preview text-xs max-w-none">
+                            <ReactMarkdown remarkPlugins={[remarkGfm]}>{b.planDraft}</ReactMarkdown>
+                          </div>
+                        )}
 
-                    {hasIssues && (
-                      <div
-                        className="rounded-lg border p-2.5 space-y-1 text-[11px]"
-                        style={{ background: 'var(--warn-bg)', borderColor: 'var(--warn-border)', color: 'var(--warn-text)' }}
-                      >
-                        {critic!.issues.map((iss, idx) => (
-                          <div key={idx}>• {iss.description}</div>
-                        ))}
-                        <button
-                          type="button"
-                          disabled={busy !== null}
-                          onClick={() =>
-                            runAction(`fix-plan-${b.num}`, () =>
-                              onRetryBeatPlan({
-                                beatNum: b.num,
-                                fixCriticIndices: critic!.issues.map((_, i) => i)
+                        {hasIssues && (
+                          <div
+                            className="rounded-lg border p-2.5 space-y-1 text-[11px]"
+                            style={{ background: 'var(--warn-bg)', borderColor: 'var(--warn-border)', color: 'var(--warn-text)' }}
+                          >
+                            {critic!.issues.map((iss, idx) => (
+                              <div key={idx}>• {iss.description}</div>
+                            ))}
+                            <button
+                              type="button"
+                              disabled={busy !== null}
+                              onClick={() =>
+                                runAction(`fix-plan-${b.num}`, () =>
+                                  onRetryBeatPlan({
+                                    beatNum: b.num,
+                                    fixCriticIndices: critic!.issues.map((_, i) => i)
+                                  })
+                                )
+                              }
+                              className="mt-1 inline-flex items-center gap-1 px-2 py-1 rounded border text-[10px] font-semibold hover:brightness-110"
+                              style={{ borderColor: 'var(--warn-border)' }}
+                            >
+                              <Sparkles className="w-3 h-3" />
+                              <span>Fix Critic Issues</span>
+                            </button>
+                          </div>
+                        )}
+
+                        <div className="flex items-center gap-2 pt-1">
+                          <input
+                            type="text"
+                            value={planFeedbackMap[b.num] || ''}
+                            onChange={(e) => setPlanFeedbackMap((prev) => ({ ...prev, [b.num]: e.target.value }))}
+                            placeholder={`Optional feedback to regenerate Beat ${b.num}…`}
+                            className="flex-1 px-2.5 py-1 rounded-md border text-[11px] outline-none"
+                            style={{ background: 'var(--bg-input)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                          />
+                          <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() =>
+                              runAction(`retry-plan-${b.num}`, async () => {
+                                await onRetryBeatPlan({ beatNum: b.num, feedback: planFeedbackMap[b.num] || '' });
+                                setPlanFeedbackMap((prev) => ({ ...prev, [b.num]: '' }));
                               })
-                            )
-                          }
-                          className="mt-1 inline-flex items-center gap-1 px-2 py-1 rounded border text-[10px] font-semibold hover:brightness-110"
-                          style={{ borderColor: 'var(--warn-border)' }}
-                        >
-                          <Sparkles className="w-3 h-3" />
-                          <span>Fix Critic Issues</span>
-                        </button>
-                      </div>
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                            style={{ borderColor: 'var(--border-strong)' }}
+                          >
+                            <RefreshCw className="w-3 h-3" />
+                            <span>Regenerate</span>
+                          </button>
+                        </div>
+                      </>
                     )}
-
-                    <div className="flex items-center gap-2 pt-1">
-                      <input
-                        type="text"
-                        value={planFeedbackMap[b.num] || ''}
-                        onChange={(e) => setPlanFeedbackMap((prev) => ({ ...prev, [b.num]: e.target.value }))}
-                        placeholder={`Optional feedback to regenerate Beat ${b.num}…`}
-                        className="flex-1 px-2.5 py-1 rounded-md border text-[11px] outline-none"
-                        style={{ background: 'var(--bg-input)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
-                      />
-                      <button
-                        type="button"
-                        disabled={busy !== null || b.planStatus === 'generating'}
-                        onClick={() =>
-                          runAction(`retry-plan-${b.num}`, async () => {
-                            await onRetryBeatPlan({ beatNum: b.num, feedback: planFeedbackMap[b.num] || '' });
-                            setPlanFeedbackMap((prev) => ({ ...prev, [b.num]: '' }));
-                          })
-                        }
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                        style={{ borderColor: 'var(--border-strong)' }}
-                      >
-                        <RefreshCw className={`w-3 h-3 ${b.planStatus === 'generating' ? 'animate-spin' : ''}`} />
-                        <span>Regenerate</span>
-                      </button>
-                    </div>
                   </div>
                 );
               })}
+            </div>
+          )}
+
+          {/* PHASE 3: CLARIFYING QUESTIONS FOR APPROVED PLAN */}
+          {state.phase === 'clarifications' && (
+            <div className="max-w-2xl mx-auto space-y-4">
+              <div>
+                <h4 className="text-sm font-semibold">Clarifying Questions for Your Approved Plan</h4>
+                <p className="text-[11px] mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+                  Your answers go straight into <strong>Write Beats</strong> (without regenerating the plan) and are appended to <code>plan.md</code>.
+                </p>
+              </div>
+              {state.clarifications.status === 'generating' ? (
+                <div className="py-14 text-center space-y-3">
+                  <Loader2 className="w-7 h-7 animate-spin mx-auto" style={{ color: 'var(--accent-hover)' }} />
+                  <div className="text-xs font-medium">Generating clarifying questions from your approved plan…</div>
+                </div>
+              ) : (
+                groupedClarifications.map((group) => (
+                  <div
+                    key={group.beatNum}
+                    className="rounded-xl border p-3.5 space-y-3"
+                    style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)' }}
+                  >
+                    <div className="font-semibold text-xs" style={{ color: 'var(--accent-hover)' }}>
+                      Beat {group.beatNum}: {group.beatTitle}
+                    </div>
+                    {group.items.map((q) => {
+                      const currentAns = clarifyAnswers[q.id] ?? '';
+                      const hasOptions = Array.isArray(q.options) && q.options.length > 0;
+                      return (
+                        <div key={q.id} className="space-y-1.5">
+                          <div className="text-xs font-medium">
+                            {q.qLabel}: {q.question}
+                          </div>
+                          {hasOptions && (
+                            <div className="space-y-1.5 pt-0.5" role="group" aria-label={`Suggested answers for ${q.qLabel}`}>
+                              {q.options!.map((opt, idx) => {
+                                const isSelected = currentAns.trim() === opt.label.trim();
+                                return (
+                                  <button
+                                    key={`${idx}-${opt.label}`}
+                                    type="button"
+                                    aria-pressed={isSelected}
+                                    onClick={() => setClarifyAnswers((prev) => ({ ...prev, [q.id]: opt.label }))}
+                                    className="w-full text-left px-2.5 py-2 rounded-lg border transition-colors flex items-start justify-between gap-2 hover:bg-[var(--bg-hover)]"
+                                    style={{
+                                      background: isSelected ? 'var(--accent-soft)' : 'var(--bg-panel)',
+                                      borderColor: isSelected ? 'var(--accent)' : 'var(--border)',
+                                      color: 'var(--text-primary)'
+                                    }}
+                                  >
+                                    <span className="flex items-start gap-2 min-w-0">
+                                      <span
+                                        className="mt-0.5 w-3.5 h-3.5 rounded-full border flex items-center justify-center shrink-0"
+                                        style={{
+                                          borderColor: isSelected ? 'var(--accent)' : 'var(--border-strong)',
+                                          background: isSelected ? 'var(--accent)' : 'transparent',
+                                          color: 'var(--accent-fg)'
+                                        }}
+                                      >
+                                        {isSelected && <Check className="w-2.5 h-2.5" />}
+                                      </span>
+                                      <span className="leading-snug">{opt.label}</span>
+                                    </span>
+                                    {opt.recommended && (
+                                      <span
+                                        className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full border shrink-0 whitespace-nowrap"
+                                        style={{
+                                          background: 'var(--accent-soft)',
+                                          borderColor: 'var(--accent)',
+                                          color: 'var(--accent-hover)'
+                                        }}
+                                      >
+                                        (Recommended)
+                                      </span>
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                          <textarea
+                            rows={2}
+                            value={currentAns}
+                            onChange={(e) => setClarifyAnswers((prev) => ({ ...prev, [q.id]: e.target.value }))}
+                            placeholder={
+                              hasOptions
+                                ? 'Or write/edit your own answer (leave blank to skip)…'
+                                : 'Optional answer (leave blank to skip)…'
+                            }
+                            className="w-full px-2.5 py-1.5 rounded-lg border text-xs outline-none focus:border-[var(--accent)] resize-y"
+                            style={{ background: 'var(--bg-input)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                ))
+              )}
             </div>
           )}
 
@@ -785,8 +833,54 @@ export function ChapterWizardModal({
                 })}
               </div>
 
+              {/* 1-click Regenerate later beats pill after editing an earlier beat */}
+              {staleLaterFrom !== null && sortedBeats.some((b) => b.num >= staleLaterFrom) && (
+                <div
+                  className="rounded-xl border px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  style={{ background: 'var(--warn-bg)', borderColor: 'var(--warn-border)', color: 'var(--warn-text)' }}
+                >
+                  <div className="flex items-center gap-2">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      Earlier beat edited — later beats (Beat {staleLaterFrom}+) may be out of sync.
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() =>
+                        runAction('regen-later', async () => {
+                          // Flush current buffer edits to backend first so regenerated later beats see them
+                          if (activeWriteBeat) {
+                            await onUpdateBeatWriteDraft({
+                              beatNum: activeWriteBeat.num,
+                              content: writeDraftBuffer
+                            });
+                          }
+                          await onRegenerateLaterBeats(staleLaterFrom);
+                          setEditedFromBeat(null);
+                        })
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border font-semibold text-[11px] hover:brightness-110"
+                      style={{ borderColor: 'var(--warn-border)' }}
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>Regenerate later beats</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditedFromBeat(null)}
+                      className="px-2 py-1 text-[11px] opacity-75 hover:opacity-100"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* Stale Continuity Warning */}
-              {activeWriteBeat.staleContinuity && (
+              {activeWriteBeat.staleContinuity && staleLaterFrom === null && (
                 <div
                   className="rounded-xl border px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
                   style={{ background: 'var(--warn-bg)', borderColor: 'var(--warn-border)', color: 'var(--warn-text)' }}
@@ -878,7 +972,24 @@ export function ChapterWizardModal({
                     <textarea
                       rows={13}
                       value={writeDraftBuffer}
-                      onChange={(e) => setWriteDraftBuffer(e.target.value)}
+                      onChange={(e) => {
+                        const nextVal = e.target.value;
+                        setWriteDraftBuffers((prev) => ({ ...prev, [activeWriteBeat.num]: nextVal }));
+                        const hasLaterDrafts = sortedBeats.some(
+                          (b) =>
+                            b.num > activeWriteBeat.num &&
+                            (b.writeStatus === 'queued' || b.writeStatus === 'generating' || b.writeStatus === 'ready' || b.writeStatus === 'accepted')
+                        );
+                        if (hasLaterDrafts) {
+                          const nextFrom = activeWriteBeat.num + 1;
+                          setEditedFromBeat((curr) => (curr === null || nextFrom < curr ? nextFrom : curr));
+                        }
+                      }}
+                      onBlur={() => {
+                        if (writeDraftBuffer !== (activeWriteBeat.writeDraft || '')) {
+                          onUpdateBeatWriteDraft({ beatNum: activeWriteBeat.num, content: writeDraftBuffer }).catch(() => {});
+                        }
+                      }}
                       className="w-full px-3.5 py-3 rounded-xl border text-xs leading-relaxed outline-none focus:border-[var(--accent)] resize-y font-serif"
                       style={{ background: 'var(--bg-input)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
                     />
@@ -1056,21 +1167,21 @@ export function ChapterWizardModal({
               </>
             )}
 
-            {state.phase === 'writing' && nextWriteBeat && (
+            {state.phase === 'writing' && (
               <span className="text-[11px] inline-flex items-center gap-1.5" style={{ color: 'var(--text-secondary)' }}>
-                <span className="w-1.5 h-1.5 rounded-full" style={{ background: statusDotColor(nextWriteBeat.writeStatus) }} />
-                <span>
-                  Next (Beat {nextWriteBeat.num}):{' '}
-                  {nextWriteBeat.writeStatus === 'ready'
-                    ? 'Prefetched & ready ✓'
-                    : nextWriteBeat.writeStatus === 'generating'
-                      ? 'Drafting in background…'
-                      : nextWriteBeat.writeStatus === 'queued'
-                        ? 'Queued in background…'
-                        : nextWriteBeat.writeStatus === 'accepted'
-                          ? 'Accepted'
-                          : 'Waiting'}
-                </span>
+                {stillWriting ? (
+                  <>
+                    <Loader2 className="w-3 h-3 animate-spin" style={{ color: 'var(--cyan)' }} />
+                    <span>
+                      Drafted {sortedBeats.filter((b) => b.writeStatus === 'ready' || b.writeStatus === 'accepted').length} of {sortedBeats.length} beats…
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 className="w-3 h-3" style={{ color: 'var(--success)' }} />
+                    <span>All {sortedBeats.length} beats ready to review &amp; save.</span>
+                  </>
+                )}
               </span>
             )}
           </div>
@@ -1160,7 +1271,7 @@ export function ChapterWizardModal({
               </>
             )}
 
-            {state.phase === 'clarifications' && (
+            {state.phase === 'clarifications' && state.clarifications.status !== 'generating' && (
               <>
                 <button
                   type="button"
@@ -1169,7 +1280,7 @@ export function ChapterWizardModal({
                   className="px-3 py-1.5 rounded-lg border hover:bg-[var(--bg-hover)]"
                   style={{ borderColor: 'var(--border-strong)' }}
                 >
-                  Skip All
+                  Skip All &amp; Write
                 </button>
                 <button
                   type="button"
@@ -1187,24 +1298,24 @@ export function ChapterWizardModal({
                   className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-semibold"
                   style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
                 >
-                  <span>Save Answers &amp; Review Plan</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Start Writing</span>
                 </button>
               </>
             )}
 
-            {state.phase === 'plan_review' && (
+            {(state.phase === 'plan_review' || state.phase === 'finishing_plan') && (
               <>
                 <button
                   type="button"
-                  disabled={busy !== null}
+                  disabled={busy !== null || stillPlanning}
                   onClick={() =>
                     runAction('save-plan', async () => {
                       await onSavePlanOnly();
-                      await onClose(true);
+                      await onClose(true, false);
                     })
                   }
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border hover:bg-[var(--bg-hover)]"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border hover:bg-[var(--bg-hover)] disabled:opacity-50"
                   style={{ borderColor: 'var(--border-strong)' }}
                 >
                   <Save className="w-3.5 h-3.5" />
@@ -1212,13 +1323,13 @@ export function ChapterWizardModal({
                 </button>
                 <button
                   type="button"
-                  disabled={busy !== null || sortedBeats.length === 0}
-                  onClick={() => runAction('approve-plan', () => onApprovePlan())}
+                  disabled={busy !== null || stillPlanning || sortedBeats.length === 0}
+                  onClick={() => runAction('approve-plan-q', () => onApprovePlanForQuestions())}
                   className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-semibold disabled:opacity-60"
                   style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
                 >
                   <Sparkles className="w-3.5 h-3.5" />
-                  <span>Approve &amp; Start Writing</span>
+                  <span>{stillPlanning ? 'Generating Plan…' : 'Approve Plan & Continue to Questions'}</span>
                 </button>
               </>
             )}
@@ -1233,32 +1344,25 @@ export function ChapterWizardModal({
                   style={{ borderColor: 'var(--border-strong)' }}
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Retry</span>
+                  <span>Retry Beat {activeWriteBeat.num}</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => onNavigate({ minimized: true })}
-                  className="px-3 py-1.5 rounded-lg border hover:bg-[var(--bg-hover)]"
-                  style={{ borderColor: 'var(--border-strong)' }}
-                >
-                  Pause &amp; Minimize
-                </button>
-                <button
-                  type="button"
-                  disabled={busy !== null || !writeDraftBuffer.trim() || activeWriteBeat.writeStatus === 'generating' || activeWriteBeat.writeStatus === 'queued'}
+                  disabled={busy !== null || stillWriting || !allWriteDraftsPresent}
                   onClick={() =>
-                    runAction('accept-beat', () =>
-                      onAcceptBeat({
-                        beatNum: activeWriteBeat.num,
-                        content: writeDraftBuffer
-                      })
-                    )
+                    runAction('accept-all', () => {
+                      const payload: Record<number, string> = {};
+                      for (const b of sortedBeats) {
+                        payload[b.num] = writeDraftBuffers[b.num] ?? b.writeDraft ?? '';
+                      }
+                      return onAcceptAllBeats(payload);
+                    })
                   }
                   className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-semibold disabled:opacity-60"
                   style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
                 >
                   <Check className="w-3.5 h-3.5" />
-                  <span>{nextWriteBeat ? 'Accept & Next Beat' : 'Accept & Finish Chapter'}</span>
+                  <span>{stillWriting ? 'Drafting All Beats…' : 'Accept All & Finish Chapter'}</span>
                 </button>
               </>
             )}
@@ -1266,7 +1370,7 @@ export function ChapterWizardModal({
             {state.phase === 'completed' && (
               <button
                 type="button"
-                onClick={() => onClose(true)}
+                onClick={() => onClose(true, false)}
                 className="px-4 py-1.5 rounded-lg font-semibold"
                 style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
               >
@@ -1275,6 +1379,57 @@ export function ChapterWizardModal({
             )}
           </div>
         </div>
+
+        {/* Inline Cancel Confirmation Modal */}
+        {showCancelConfirm && (
+          <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-[2px] p-4">
+            <div
+              className="w-full max-w-md rounded-xl border shadow-2xl p-5 space-y-4"
+              style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+            >
+              <div className="space-y-1">
+                <h4 className="text-sm font-semibold">Cancel Chapter {state.chapterNum} Wizard?</h4>
+                <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                  This stops queued background jobs and discards uncommitted in-wizard drafts. Already-saved <code>chapter.md</code> and <code>plan.md</code> files on disk are kept safe.
+                </p>
+              </div>
+              {state.isNewChapter && !state.hadSavedFilesOnStart && (
+                <label className="flex items-start gap-2 text-xs cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={deleteUnsavedDraftFolder}
+                    onChange={(e) => setDeleteUnsavedDraftFolder(e.target.checked)}
+                    className="mt-0.5 accent-[var(--danger)]"
+                  />
+                  <span>
+                    Also delete unsaved draft folder (<code>project/chapter-{paddedCh}/</code>)
+                  </span>
+                </label>
+              )}
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowCancelConfirm(false)}
+                  className="px-3 py-1.5 rounded-lg border text-xs hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: 'var(--border-strong)' }}
+                >
+                  Keep Working
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowCancelConfirm(false);
+                    onClose(true, deleteUnsavedDraftFolder);
+                  }}
+                  className="px-3.5 py-1.5 rounded-lg text-xs font-semibold text-white"
+                  style={{ background: '#dc2626' }}
+                >
+                  Cancel Chapter
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
