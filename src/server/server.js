@@ -24,6 +24,10 @@ import { runAutonomousAgent } from '../workflows/autonomousAgent.js';
 import { runInlineProseAssist } from '../workflows/inlineAssist.js';
 import { runButterflyCheck, saveButterflyReport } from '../workflows/butterflyEngine.js';
 import { parseBeatsFromPlan, parseChapterPlanHeader } from '../parsers/planParser.js';
+import { BIBLE_ENTRY_ONLY_SYSTEM_PROMPT, GENERAL_QUERY_IMPROVISE_SYSTEM_PROMPT, buildStoryBibleContext } from '../llm/prompts.js';
+import { normalizeBibleEntityKind } from '../parsers/bibleParser.js';
+import { enforceWorkflowCooldown } from '../llm/quotaManager.js';
+import { ChapterWizardManager } from './chapterWizardManager.js';
 import { WebUiAdapter } from './webUiAdapter.js';
 import {
   ensureAuthorTasteFile,
@@ -43,6 +47,10 @@ import {
   renameWorkspaceEntry,
   deleteWorkspaceEntry,
   uploadReferenceFile,
+  readBibleEntity,
+  saveBibleEntity,
+  deleteBibleEntity,
+  searchWorkspaceContent,
   resolveSafeWorkspacePath
 } from './workspaceService.js';
 
@@ -97,6 +105,7 @@ export function createIdeServer({
   const lastAnalyzedContentMap = new Map();
   const tasteDebounceTimers = new Map();
   const lastAutosaveBackupMap = new Map();
+  let chapterWizard = null;
 
   function isTasteEligiblePath(relPath = '') {
     const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
@@ -277,6 +286,18 @@ export function createIdeServer({
     };
   }
 
+  chapterWizard = new ChapterWizardManager({
+    cwd,
+    getConfig: () => activeConfig,
+    groqClient,
+    vectorStore,
+    embedder,
+    reranker,
+    conversationMgr,
+    broadcast,
+    performSync: (source) => performSync(source)
+  });
+
   // ----------------------------
   // REST API Routes
   // ----------------------------
@@ -369,6 +390,161 @@ export function createIdeServer({
     }
     const tree = await getWorkspaceTree(cwd, activeConfig);
     res.json(tree);
+  }));
+
+  // ----------------------------
+  // Unified Global Search API (Exact Content + Zero-Token Local Hybrid RAG + Optional 20B Smart Rewrite)
+  // ----------------------------
+  app.get('/api/search', asyncRoute(async (req, res) => {
+    const rawQuery = String(req.query.q || '').trim();
+    const mode = String(req.query.mode || 'all').toLowerCase();
+    const includeArchives = req.query.includeArchives === '1' || req.query.includeArchives === 'true';
+    const smartRewrite = req.query.smartRewrite === '1' || req.query.smartRewrite === 'true';
+
+    if (!rawQuery || rawQuery.length < 2) {
+      res.json({
+        query: rawQuery,
+        rewrittenQuery: null,
+        contentHits: [],
+        ragHits: [],
+        ragAvailable: Boolean(embedder && vectorStore?.table),
+        ragError: null
+      });
+      return;
+    }
+
+    const wantContent = mode === 'all' || mode === 'content';
+    const wantRag = mode === 'all' || mode === 'rag';
+    const isPaid = activeConfig?.apiTier === 'paid' || activeConfig?.apiTier === 'developer';
+
+    const contentPromise = wantContent
+      ? searchWorkspaceContent(cwd, rawQuery, {
+          includeArchives,
+          maxResults: mode === 'content' ? 50 : 25,
+          maxPerFile: mode === 'content' ? 8 : 4,
+          config: activeConfig
+        })
+      : Promise.resolve([]);
+
+    let rewrittenQuery = null;
+    let ragHits = [];
+    let ragAvailable = Boolean(embedder && vectorStore?.table);
+    let ragError = null;
+
+    const ragPromise = wantRag
+      ? (async () => {
+          if (!embedder || !vectorStore || !vectorStore.table) {
+            ragAvailable = false;
+            ragError = 'RAG index unavailable (sync or start Ollama).';
+            return;
+          }
+          try {
+            let searchText = rawQuery;
+            if (smartRewrite && groqClient && typeof groqClient.chatCompletion === 'function') {
+              try {
+                const improvised = await groqClient.chatCompletion({
+                  model: 'small',
+                  messages: [
+                    { role: 'system', content: GENERAL_QUERY_IMPROVISE_SYSTEM_PROMPT },
+                    { role: 'user', content: `Author search query:\n${rawQuery}` }
+                  ],
+                  temperature: 0.1,
+                  maxTokens: 120,
+                  reasoningEffort: 'low',
+                  sessionId: 'quick_open_rewrite',
+                  workflow: 'QUERY_REWRITE'
+                });
+                const cleaned = String(improvised || '').trim().replace(/^["']|["']$/g, '').trim();
+                if (cleaned) {
+                  rewrittenQuery = cleaned;
+                  searchText = cleaned;
+                }
+              } catch {}
+            }
+
+            const queryVector = await embedder.embedQuery(searchText);
+            const candidates = await vectorStore.hybridSearch({
+              queryText: searchText,
+              queryVector,
+              vectorTopK: 15,
+              bm25TopK: 15,
+              isPaid
+            });
+
+            const filteredCandidates = (candidates || []).filter((c) => {
+              const sp = String(c.source_path || '').replace(/\\/g, '/').toLowerCase();
+              if (!isPaid && sp.startsWith('story-bible/references/')) return false;
+              if (!includeArchives && (sp.startsWith('exports/') || sp.startsWith('conversations/archive/'))) {
+                return false;
+              }
+              return true;
+            });
+
+            let ranked = filteredCandidates;
+            if (reranker && filteredCandidates.length > 0) {
+              try {
+                ranked = await reranker.rerank({
+                  queryText: searchText,
+                  candidates: filteredCandidates,
+                  topK: mode === 'rag' ? 15 : 10
+                });
+              } catch {
+                ranked = filteredCandidates.slice(0, mode === 'rag' ? 15 : 10);
+              }
+            } else {
+              ranked = filteredCandidates.slice(0, mode === 'rag' ? 15 : 10);
+            }
+
+            ragHits = ranked.map((c) => {
+              const sourcePath = String(c.source_path || '').replace(/\\/g, '/');
+              const lowerPath = sourcePath.toLowerCase();
+              const secTitle = String(c.section_title || '').trim();
+              const beatMatch = secTitle.match(/\bBeat\s+(\d+)\b/i) || String(c.text || '').match(/<!--\s*BEAT\s+(\d+)\s*-->/i);
+              const entityKind = lowerPath === 'story-bible/characters.md'
+                ? 'characters'
+                : lowerPath === 'story-bible/locations.md'
+                  ? 'locations'
+                  : null;
+              const entityName = entityKind && secTitle && !/^(characters|locations)$/i.test(secTitle)
+                ? secTitle.replace(/^#+\s*/, '').trim()
+                : null;
+              const rawText = String(c.text || '').replace(/<!--\s*BEAT\s+\d+\s*-->/gi, '').replace(/\s+/g, ' ').trim();
+              const snippet = rawText.length > 180 ? `${rawText.slice(0, 180)}…` : rawText;
+
+              return {
+                sourcePath,
+                name: path.basename(sourcePath),
+                sectionTitle: secTitle || 'General',
+                sourceType: c.source_type || '',
+                authorityTier: Number(c.authority_tier) || null,
+                score: typeof c.rerank_score === 'number'
+                  ? Number(c.rerank_score.toFixed(3))
+                  : typeof c.rrf_score === 'number'
+                    ? Number(c.rrf_score.toFixed(3))
+                    : null,
+                snippet,
+                beatNum: beatMatch ? parseInt(beatMatch[1], 10) : null,
+                entityKind,
+                entityName
+              };
+            });
+            ragAvailable = true;
+          } catch (err) {
+            ragAvailable = false;
+            ragError = err?.message || 'RAG search unavailable.';
+          }
+        })()
+      : Promise.resolve();
+
+    const [contentHits] = await Promise.all([contentPromise, ragPromise]);
+    res.json({
+      query: rawQuery,
+      rewrittenQuery,
+      contentHits,
+      ragHits,
+      ragAvailable,
+      ragError
+    });
   }));
 
   app.get('/api/file', asyncRoute(async (req, res) => {
@@ -490,6 +666,232 @@ export function createIdeServer({
     broadcast('workspace:filesChanged', { paths: [saved.path], source: 'api' });
     res.status(201).json({ ...saved, syncResult: syncRes });
   }));
+
+  // ----------------------------
+  // Story Bible Entity API (Characters & Locations)
+  // ----------------------------
+  app.get('/api/bible/entity', asyncRoute(async (req, res) => {
+    const kind = String(req.query.kind || '');
+    const name = String(req.query.name || '');
+    const entity = await readBibleEntity(cwd, kind, name);
+    res.json(entity);
+  }));
+
+  app.post('/api/bible/entity/generate', asyncRoute(async (req, res) => {
+    const {
+      kind = 'characters',
+      name = '',
+      role = '',
+      description = '',
+      feedback = '',
+      previousDraft = ''
+    } = req.body || {};
+
+    const info = normalizeBibleEntityKind(kind);
+    const cleanName = String(name || '').trim();
+    if (!cleanName) {
+      res.status(400).json({ error: `${info.kind === 'characters' ? 'Character' : 'Location'} name is required.` });
+      return;
+    }
+
+    if (!groqClient || typeof groqClient.chatCompletion !== 'function') {
+      res.status(503).json({ error: 'LLM client is not configured.' });
+      return;
+    }
+
+    let existingCanonXml = '';
+    try {
+      if (embedder && vectorStore && reranker) {
+        const qText = `${cleanName} ${role} ${description}`.trim();
+        const queryVector = await embedder.embedQuery(qText);
+        const candidates = await vectorStore.hybridSearch({
+          queryText: qText,
+          queryVector,
+          vectorTopK: 8,
+          bm25TopK: 8,
+          sourceTypes: ['story-bible'],
+          authorityTiers: [1],
+          isPaid: activeConfig?.apiTier === 'paid' || activeConfig?.apiTier === 'developer'
+        });
+        const ranked = await reranker.rerank({ queryText: qText, candidates, topK: 4 });
+        if (ranked.length > 0) {
+          existingCanonXml = buildStoryBibleContext(ranked);
+        }
+      }
+    } catch {}
+
+    const entityLabel = info.kind === 'characters' ? 'character' : 'location';
+    const schemaHint = info.kind === 'characters'
+      ? `Use this exact Markdown schema:\n## ${cleanName}\n- **Role & Alignment:** ...\n- **Physical Description:** ...\n- **Core Motivation & Arc:** ...\n- **Relationships:** ...\n- **Key Dialogue / Voice Cadence:** ...`
+      : `Use this exact Markdown schema:\n## ${cleanName}\n- **Layout & Landmarks:** ...\n- **Atmosphere & Sensory Anchors:** ...\n- **Social / Thematic Significance:** ...`;
+
+    const userPrompt = `Project Title: ${activeConfig?.projectTitle || 'Novel'}
+Writing Style: ${activeConfig?.writingStyle || 'Literary prose'}
+${existingCanonXml ? `\n${existingCanonXml}\n` : ''}
+Create a single grounded Story Bible ${entityLabel} entry for "${cleanName}".
+${role ? `Role / Alignment: ${String(role).trim()}\n` : ''}Author Description & Notes:
+${String(description || '').trim() || 'No extra details specified — keep omitted fields as "Not specified by author".'}
+${previousDraft ? `\nPrevious Draft to Revise:\n${String(previousDraft).trim()}\n` : ''}${feedback ? `\nRevision Feedback:\n${String(feedback).trim()}\n` : ''}
+${schemaHint}
+For any detail NOT explicitly stated by the author or established canon, write "Not specified by author". Do NOT invent unrequested facts or plot twists.`;
+
+    const isPaid = activeConfig?.apiTier === 'paid' || activeConfig?.apiTier === 'developer';
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+    await enforceWorkflowCooldown({
+      groqClient,
+      config: activeConfig,
+      activeUi: {
+        isInteractive: !isPaid,
+        signal: abortController.signal
+      },
+      modelKey: 'large',
+      estimatedTokens: 1200
+    });
+
+    const draft = await groqClient.chatCompletion({
+      model: 'large',
+      messages: [
+        { role: 'system', content: BIBLE_ENTRY_ONLY_SYSTEM_PROMPT },
+        { role: 'user', content: userPrompt }
+      ],
+      temperature: 0.1,
+      maxTokens: 2048,
+      reasoningEffort: 'medium',
+      sessionId: `bible_entity_${info.kind}`,
+      workflow: 'CREATE_BIBLE_ENTRY',
+      signal: abortController.signal
+    });
+    groqClient?.quotaManager?.recordGenerationEnd?.();
+
+    const cleanedDraft = String(draft || '')
+      .trim()
+      .replace(/^```(?:markdown|md|text)?\s*\n([\s\S]*?)\n```$/i, '$1')
+      .trim();
+
+    res.json({
+      kind: info.kind,
+      filePath: info.relPath,
+      name: cleanName,
+      draft: cleanedDraft
+    });
+  }));
+
+  app.put('/api/bible/entity', asyncRoute(async (req, res) => {
+    const { kind, originalName = '', content = '' } = req.body || {};
+    const saved = await saveBibleEntity(cwd, kind, { originalName, content });
+    broadcast('workspace:filesChanged', { paths: [saved.filePath], source: 'bible-entity' });
+    performSync('save').catch(() => {});
+    res.json(saved);
+  }));
+
+  app.delete('/api/bible/entity', asyncRoute(async (req, res) => {
+    const kind = String(req.query.kind || '');
+    const name = String(req.query.name || '');
+    const deleted = await deleteBibleEntity(cwd, kind, name);
+    broadcast('workspace:filesChanged', { paths: [deleted.filePath], source: 'bible-entity' });
+    performSync('delete').catch(() => {});
+    res.json(deleted);
+  }));
+
+  // ----------------------------
+  // Chapter Creation / Planning / Prefetch Writing Wizard API
+  // ----------------------------
+  app.get('/api/wizard/state', (_req, res) => {
+    res.json({ state: chapterWizard?.getState() || null });
+  });
+
+  app.post('/api/wizard/start', asyncRoute(async (req, res) => {
+    if (activeWorkflow) {
+      res.status(409).json({ error: `Another workflow (${activeWorkflow.command}) is running. Wait or cancel it first.` });
+      return;
+    }
+    const { chapterNum, mode = 'new' } = req.body || {};
+    const state = await chapterWizard.startWizard({ chapterNum, mode });
+    res.json({ state });
+  }));
+
+  app.post('/api/wizard/foundation', asyncRoute(async (req, res) => {
+    const state = await chapterWizard.submitFoundation(req.body || {});
+    res.json({ state });
+  }));
+
+  app.post('/api/wizard/beat', asyncRoute(async (req, res) => {
+    const state = await chapterWizard.submitBeatInput(req.body || {});
+    res.json({ state });
+  }));
+
+  app.post('/api/wizard/finish-plan', asyncRoute(async (req, res) => {
+    const state = await chapterWizard.finishChapterPlan(req.body || {});
+    res.json({ state });
+  }));
+
+  app.post('/api/wizard/clarifications', asyncRoute(async (req, res) => {
+    const state = await chapterWizard.submitClarifications(req.body || {});
+    res.json({ state });
+  }));
+
+  app.put('/api/wizard/plan/foundation', (req, res) => {
+    const state = chapterWizard.updateFoundationDraft(req.body || {});
+    res.json({ state });
+  });
+
+  app.put('/api/wizard/plan/beat', (req, res) => {
+    const state = chapterWizard.updateBeatPlanDraft(req.body || {});
+    res.json({ state });
+  });
+
+  app.post('/api/wizard/plan/beat/retry', asyncRoute(async (req, res) => {
+    const state = await chapterWizard.retryBeatPlan(req.body || {});
+    res.json({ state });
+  }));
+
+  app.post('/api/wizard/plan/save', asyncRoute(async (_req, res) => {
+    const result = await chapterWizard.savePlanOnly();
+    res.json({ ...result, state: chapterWizard.getState() });
+  }));
+
+  app.post('/api/wizard/plan/approve', asyncRoute(async (_req, res) => {
+    const state = await chapterWizard.approvePlanAndStartWriting();
+    res.json({ state });
+  }));
+
+  app.post('/api/wizard/write/accept', asyncRoute(async (req, res) => {
+    const state = await chapterWizard.acceptBeat(req.body || {});
+    res.json({ state });
+  }));
+
+  app.post('/api/wizard/write/retry', asyncRoute(async (req, res) => {
+    const state = await chapterWizard.retryBeatWrite(req.body || {});
+    res.json({ state });
+  }));
+
+  app.post('/api/wizard/write/regenerate-stale', asyncRoute(async (req, res) => {
+    const state = await chapterWizard.regenerateStaleBeat(req.body || {});
+    res.json({ state });
+  }));
+
+  app.post('/api/wizard/write/dismiss-stale', (req, res) => {
+    const state = chapterWizard.dismissStaleFlag(req.body || {});
+    res.json({ state });
+  });
+
+  app.post('/api/wizard/navigate', (req, res) => {
+    const state = chapterWizard.setNavigation(req.body || {});
+    res.json({ state });
+  });
+
+  app.post('/api/wizard/cooldown/skip', (_req, res) => {
+    const skipped = chapterWizard.skipCooldown();
+    res.json({ skipped, state: chapterWizard.getState() });
+  });
+
+  app.post('/api/wizard/close', (req, res) => {
+    const result = chapterWizard.closeWizard(req.body || {});
+    res.json(result);
+  });
 
   app.post('/api/sync', asyncRoute(async (_req, res) => {
     const result = await performSync('manual');
@@ -1383,6 +1785,7 @@ export function createIdeServer({
         clearTimeout(timer);
       }
       tasteDebounceTimers.clear();
+      chapterWizard?.dispose?.();
       activeWorkflow?.adapter?.abort();
       if (wss) {
         for (const ws of clients) {

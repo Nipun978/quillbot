@@ -11,6 +11,7 @@ import { beatActionsFacet, markdownTableField, obsidianLivePreviewExtension } fr
 
 export interface CodeMirrorEditorHandle {
   scrollToPattern: (regex: RegExp) => void;
+  scrollToLine: (lineNum: number) => void;
   focus: () => void;
   undo: () => void;
   redo: () => void;
@@ -206,6 +207,17 @@ export const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, CodeMirrorEdi
         view.dispatch({
           selection: { anchor: pos },
           effects: EditorView.scrollIntoView(pos, { y: 'start', yMargin: 40 })
+        });
+        view.focus();
+      },
+      scrollToLine(lineNum: number) {
+        const view = viewRef.current;
+        if (!view) return;
+        const clamped = Math.max(1, Math.min(view.state.doc.lines, Math.floor(lineNum || 1)));
+        const line = view.state.doc.line(clamped);
+        view.dispatch({
+          selection: { anchor: line.from, head: line.to },
+          effects: EditorView.scrollIntoView(line.from, { y: 'center' })
         });
         view.focus();
       },

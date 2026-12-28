@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ArchivedSessionSummary,
+  BibleEntityKind,
   BootstrapState,
   ButterflyResult,
+  ChapterWizardState,
   ConversationSession,
   CriticAuditResponse,
   DependencyCheckStatus,
@@ -12,6 +14,7 @@ import type {
   InlineAssistResponse,
   LibraryProjectSummary,
   QuotaDashboard,
+  WorkspaceSearchResponse,
   WorkspaceTree
 } from '../types/ide';
 
@@ -589,6 +592,230 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
     []
   );
 
+  // Story Bible Entity API (Characters & Locations)
+  const fetchBibleEntity = useCallback(
+    (kind: BibleEntityKind, name: string) =>
+      apiJson<{
+        kind: BibleEntityKind;
+        filePath: string;
+        id: string;
+        name: string;
+        content: string;
+        wordCount: number;
+        headingLevel: number;
+        mtimeMs: number;
+      }>(`/api/bible/entity?kind=${encodeURIComponent(kind)}&name=${encodeURIComponent(name)}`),
+    []
+  );
+
+  const generateBibleEntity = useCallback(
+    (payload: {
+      kind: BibleEntityKind;
+      name: string;
+      role?: string;
+      description?: string;
+      feedback?: string;
+      previousDraft?: string;
+    }) =>
+      apiJson<{ kind: BibleEntityKind; filePath: string; name: string; draft: string }>('/api/bible/entity/generate', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const saveBibleEntity = useCallback(
+    (payload: { kind: BibleEntityKind; originalName?: string; content: string }) =>
+      apiJson<{ kind: BibleEntityKind; filePath: string; name: string; content: string; wordCount: number; mtimeMs: number }>(
+        '/api/bible/entity',
+        {
+          method: 'PUT',
+          body: JSON.stringify(payload)
+        }
+      ),
+    []
+  );
+
+  const deleteBibleEntity = useCallback(
+    (kind: BibleEntityKind, name: string) =>
+      apiJson<{ kind: BibleEntityKind; filePath: string; deletedName: string; backupPath: string | null }>(
+        `/api/bible/entity?kind=${encodeURIComponent(kind)}&name=${encodeURIComponent(name)}`,
+        { method: 'DELETE' }
+      ),
+    []
+  );
+
+  // Chapter Creation / Planning / Prefetch Writing Wizard API
+  const fetchWizardState = useCallback(
+    () => apiJson<{ state: ChapterWizardState | null }>('/api/wizard/state'),
+    []
+  );
+
+  const startWizard = useCallback(
+    (chapterNum: number, mode: 'new' | 'resume' = 'new') =>
+      apiJson<{ state: ChapterWizardState }>('/api/wizard/start', {
+        method: 'POST',
+        body: JSON.stringify({ chapterNum, mode })
+      }),
+    []
+  );
+
+  const submitWizardFoundation = useCallback(
+    (payload: { title: string; events: string; notes: string; advance?: boolean }) =>
+      apiJson<{ state: ChapterWizardState }>('/api/wizard/foundation', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const submitWizardBeat = useCallback(
+    (payload: { beatNum: number; events: string; notes: string; advance?: boolean }) =>
+      apiJson<{ state: ChapterWizardState }>('/api/wizard/beat', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const finishWizardPlan = useCallback(
+    (payload: { currentBeatNum?: number | null; events?: string; notes?: string }) =>
+      apiJson<{ state: ChapterWizardState }>('/api/wizard/finish-plan', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const submitWizardClarifications = useCallback(
+    (payload: { items?: Array<{ id: string; answer: string }>; skipAll?: boolean }) =>
+      apiJson<{ state: ChapterWizardState }>('/api/wizard/clarifications', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const updateWizardFoundationDraft = useCallback(
+    (payload: { title?: string; content?: string }) =>
+      apiJson<{ state: ChapterWizardState }>('/api/wizard/plan/foundation', {
+        method: 'PUT',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const updateWizardBeatPlanDraft = useCallback(
+    (payload: { beatNum: number; content: string }) =>
+      apiJson<{ state: ChapterWizardState }>('/api/wizard/plan/beat', {
+        method: 'PUT',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const retryWizardBeatPlan = useCallback(
+    (payload: { beatNum: number; feedback?: string; fixCriticIndices?: number[] }) =>
+      apiJson<{ state: ChapterWizardState }>('/api/wizard/plan/beat/retry', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const saveWizardPlanOnly = useCallback(
+    () =>
+      apiJson<{ planPath: string; beatCount: number; state: ChapterWizardState }>('/api/wizard/plan/save', {
+        method: 'POST'
+      }),
+    []
+  );
+
+  const approveWizardPlan = useCallback(
+    () => apiJson<{ state: ChapterWizardState }>('/api/wizard/plan/approve', { method: 'POST' }),
+    []
+  );
+
+  const acceptWizardBeat = useCallback(
+    (payload: { beatNum: number; content: string }) =>
+      apiJson<{ state: ChapterWizardState }>('/api/wizard/write/accept', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const retryWizardBeatWrite = useCallback(
+    (payload: { beatNum: number; feedback?: string; fixCriticIndices?: number[] }) =>
+      apiJson<{ state: ChapterWizardState }>('/api/wizard/write/retry', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const regenerateStaleWizardBeat = useCallback(
+    (beatNum: number) =>
+      apiJson<{ state: ChapterWizardState }>('/api/wizard/write/regenerate-stale', {
+        method: 'POST',
+        body: JSON.stringify({ beatNum })
+      }),
+    []
+  );
+
+  const dismissStaleWizardBeat = useCallback(
+    (beatNum: number) =>
+      apiJson<{ state: ChapterWizardState }>('/api/wizard/write/dismiss-stale', {
+        method: 'POST',
+        body: JSON.stringify({ beatNum })
+      }),
+    []
+  );
+
+  const navigateWizard = useCallback(
+    (payload: { inputPage?: number; activeWriteBeatNum?: number; minimized?: boolean }) =>
+      apiJson<{ state: ChapterWizardState | null }>('/api/wizard/navigate', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const skipWizardCooldown = useCallback(
+    () => apiJson<{ skipped: boolean; state: ChapterWizardState | null }>('/api/wizard/cooldown/skip', { method: 'POST' }),
+    []
+  );
+
+  const closeWizard = useCallback(
+    (cancelPending = false) =>
+      apiJson<{ closed: boolean; state: ChapterWizardState | null }>('/api/wizard/close', {
+        method: 'POST',
+        body: JSON.stringify({ cancelPending })
+      }),
+    []
+  );
+
+  const searchWorkspace = useCallback(
+    (params: {
+      q: string;
+      mode?: 'all' | 'content' | 'rag';
+      includeArchives?: boolean;
+      smartRewrite?: boolean;
+      signal?: AbortSignal;
+    }) => {
+      const qs = new URLSearchParams({
+        q: params.q,
+        mode: params.mode || 'all',
+        includeArchives: params.includeArchives ? '1' : '0',
+        smartRewrite: params.smartRewrite ? '1' : '0'
+      });
+      return apiJson<WorkspaceSearchResponse>(`/api/search?${qs.toString()}`, {
+        signal: params.signal
+      });
+    },
+    []
+  );
+
   return useMemo(() => ({
     wsConnected,
     sendWs,
@@ -634,7 +861,30 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
     saveButterflyReport,
     learnTaste,
     updateTasteEntry,
-    undoTasteLesson
+    undoTasteLesson,
+    fetchBibleEntity,
+    generateBibleEntity,
+    saveBibleEntity,
+    deleteBibleEntity,
+    fetchWizardState,
+    startWizard,
+    submitWizardFoundation,
+    submitWizardBeat,
+    finishWizardPlan,
+    submitWizardClarifications,
+    updateWizardFoundationDraft,
+    updateWizardBeatPlanDraft,
+    retryWizardBeatPlan,
+    saveWizardPlanOnly,
+    approveWizardPlan,
+    acceptWizardBeat,
+    retryWizardBeatWrite,
+    regenerateStaleWizardBeat,
+    dismissStaleWizardBeat,
+    navigateWizard,
+    skipWizardCooldown,
+    closeWizard,
+    searchWorkspace
   }), [
     wsConnected,
     sendWs,
@@ -680,7 +930,30 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
     saveButterflyReport,
     learnTaste,
     updateTasteEntry,
-    undoTasteLesson
+    undoTasteLesson,
+    fetchBibleEntity,
+    generateBibleEntity,
+    saveBibleEntity,
+    deleteBibleEntity,
+    fetchWizardState,
+    startWizard,
+    submitWizardFoundation,
+    submitWizardBeat,
+    finishWizardPlan,
+    submitWizardClarifications,
+    updateWizardFoundationDraft,
+    updateWizardBeatPlanDraft,
+    retryWizardBeatPlan,
+    saveWizardPlanOnly,
+    approveWizardPlan,
+    acceptWizardBeat,
+    retryWizardBeatWrite,
+    regenerateStaleWizardBeat,
+    dismissStaleWizardBeat,
+    navigateWizard,
+    skipWizardCooldown,
+    closeWizard,
+    searchWorkspace
   ]);
 }
 

@@ -14,6 +14,11 @@ Click the animated preview below to watch/play the **20-second 1080p product-lau
 
 > **Tip:** On GitHub, clicking the preview opens [`docs/media/quillbot-intro.mp4`](docs/media/quillbot-intro.mp4) directly. Locally, open [`docs/media/quillbot-intro.mp4`](docs/media/quillbot-intro.mp4) in any media player for full 1080p audio + video.
 
+### 45-Second Instagram Reel (`9:16` Vertical — v3.2 Showcase)
+Built for Instagram Reels & Stories (`1080×1920`, 30 FPS) featuring **live v3.2 Web IDE captures** (compact 2×2 Story Bible grid, Character popup, Chapter Wizard, `Ctrl+P` Content + Hybrid RAG Search, Dark→Light diagonal wipe), custom 124 BPM upbeat synth-pop score, SFX, kinetic captions, and **Emma Bright** voiceover ([`docs/media/quillbot-instagram-reel.mp4`](docs/media/quillbot-instagram-reel.mp4)):
+
+[![Watch the 45-second Quillbot Studio Instagram Reel](docs/media/quillbot-instagram-reel-preview.gif)](docs/media/quillbot-instagram-reel.mp4)
+
 ---
 
 ## Why Quillbot?
@@ -125,11 +130,15 @@ maritime textures, and clipped dialogue. Ban melodramatic adjectives and explici
 ---
 
 ### Step 2: Seed Your Story Bible (`/init`)
-Run `/init` and paste your story synopsis. Quillbot asks clarifying questions so it never guesses missing lore, and scaffolds **4 Tier 1 canon files** inside `story-bible/`:
+Run `/init` — or paste your story synopsis when creating a new project in the Desktop Library Hub (saved to `.quillbot/config.json` whether or not auto-launch is checked). Checking **"Immediately launch Story Bible generation"** runs `/init` automatically as soon as the IDE opens; otherwise running `/init` later prefills your saved synopsis into the chat input so you can submit it as-is or edit it first.
+
+Quillbot asks clarifying questions one-by-one directly inside the conversation (`Story Question` cards with **Skip**, **Skip All**, and **Open All in Editor**) so it never guesses missing lore, and scaffolds **4 Tier 1 canon files** inside `story-bible/`:
 - `story-bible/plot-overview.md`
 - `story-bible/characters.md`
 - `story-bible/locations.md`
 - `story-bible/world-and-lore.md`
+
+In the Web IDE's **STORY BIBLE** explorer, `characters.md` and `locations.md` are displayed as collapsible **`Characters`** and **`Locations`** headings listing each individual entry. Click **`+`** next to either heading to generate a new character or location via an LLM popup (preview, edit, regenerate, approve & save into `characters.md` / `locations.md`), or click any entry to open a focused single-entry editor tab (with rename-safe saving, hover delete with backup, and an **Open full file** button).
 
 Paid-tier users can also ingest research notes and worldbuilding documents directly into `story-bible/references/`.
 
@@ -175,8 +184,13 @@ Keep Maren's brother's name unspoken in Beat 1; let the stamped brass case carry
 
 ---
 
-### Step 4: Write & Audit Prose Beat-by-Beat (`/write 1`)
-Run `/write 1` (or target a specific beat with `/write 1 2`). For each beat, Quillbot assembles:
+### Step 4: Write & Audit Prose Beat-by-Beat (`/write 1` or Chapter Wizard)
+In the Web IDE, clicking **`+`** next to **MANUSCRIPT** (or the wand icon on an existing chapter) opens the **Chapter Wizard** window (with **Minimize to Corner Pill** so you can inspect Story Bible files while typing):
+1. **Multi-Page Outline & Background Planning Queue:** Fill in the Chapter Name, summary, and author notes, then click **Plan Next Beat** to outline Beat 1, Beat 2, etc. Each page queues LLM plan generation sequentially in the backend respecting Groq rate limits and Free-tier cooldowns while you keep typing.
+2. **Finish Plan, Clarifications & Structured Review:** Clicking **Finish Chapter Plan** waits only for remaining queued jobs, displays generated clarifying questions inside the same modal with 3–4 clickable options (one marked **(Recommended)**, nothing pre-selected, editable textarea for custom answers; answers append to `plan.md`), and opens structured beat-by-beat Plan Review cards with inline edit, Plan Critic badges, and per-beat Regenerate.
+3. **1-Beat-Ahead Prefetching Writer:** Clicking **Approve & Start Writing** saves `plan.md`, condenses beat plans into `.condensed/`, and begins beat-by-beat prose drafting inside the modal. As soon as Beat `N` finishes drafting, **Beat `N+1` automatically prefetches in the background** (using Beat `N`'s draft tail and an in-memory provisional summary — never writing unverified drafts to `.condensed/`). If you edit or retry Beat `N`, Beat `N+1` displays a continuity warning with one-click **Regenerate** / **Keep Draft**. Accepting each beat commits `chapter.md` and canon-verified `.condensed/` entries; accepting the final beat generates `summary.md`, updates `.condensed/story-so-far.md`, and syncs LanceDB.
+
+Prefer chat or terminal? Run `/write 1` (or target a specific beat with `/write 1 2`). For each beat, Quillbot assembles:
 1. Your **Style & Original Notes** + **Learned Author Taste**
 2. Relevant **Story Bible** & **Condensed Horizon** chunks from Local Hybrid RAG
 3. The **last 350 words** of Beat `N-1` (plus the **first 150 words** of Beat `N+1` as a downstream anchor when rewriting an earlier beat!)
@@ -241,6 +255,8 @@ Compile publication-ready manuscripts into `exports/` with all `<!-- BEAT N -->`
 
 - **4 Editor View Modes + Diff:** `Source` (syntax-highlighted Markdown), `Inline` (Obsidian-style live preview + formatting toolbar + Focus Mode), `Preview` (clean rendered prose), `Split` (side-by-side Markdown + Preview), and `Diff` (side-by-side merge view for review edits & external disk conflicts).
 - **Beat Jump Pills (`BeatBar`):** One-click navigation to any beat inside `plan.md` or `chapter.md` with per-beat word counts.
+- **Left Explorer Bottom Dock:** `STORY BIBLE` displays a compact **2×2 grid** (`Characters`, `Locations`, `Plot Overview`, `World & Lore`, plus any custom files/folders you add) above collapsible **`MEMORY`** (formerly `CONDENSED HORIZON`) and **`PROSE DIRECTIVES`** sections. The dock hugs its visible contents tightly at the bottom and grows as sections expand (drag the handle to resize; double-click to auto-fit).
+- **Global Search & Quick Open (`Ctrl+P`):** The centered TopBar search bar searches **files, `Characters`/`Locations` entries, exact text lines**, and **zero-token local Hybrid RAG** (Ollama + LanceDB Vector/BM25 RRF + ONNX CrossEncoder reranker), with `All / Files / Content / RAG` filter chips, an `Include Exports & Archives` toggle, optional **Smart Rewrite** (20B LLM query improver), and direct line/beat/entity jump on click.
 - **Context-Aware Chat Composer:** Toggle `Active: <file>`, auto-attach editor text selections (`Sel L10-L22`), `@mention` chapter/plan files (`project/chapter-XX/(chapter|plan).(md|txt)`), or type `/` for instant command autocomplete.
 - **Session Management:** Create `/new` sessions (auto-archived to RAG-indexed Markdown), `/archive`, or `/load` past brainstorming sessions from the header dropdown.
 - **Safety Backups:** Every file save or deletion creates a timestamped snapshot in `.quillbot/backups/`.
@@ -331,7 +347,7 @@ npm run ui:dev  # Concurrent backend + Vite HMR dev server (port 5173)
 npm run ui:install# Install Web IDE frontend dependencies (`web/node_modules`)
 npm run ui:build# Type-check & build `web/dist/`
 npm run setup   # One-step install (backend + Web IDE) and frontend build
-npm test        # Run all 34 Node test files (230 tests, 30s per-test timeout)
+npm test        # Run all 38 Node test files (249 tests, 30s per-test timeout)
 ```
 
 ### Common Troubleshooting

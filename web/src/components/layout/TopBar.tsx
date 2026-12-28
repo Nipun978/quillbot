@@ -177,7 +177,7 @@ export function TopBar({
         <button
           type="button"
           onClick={onOpenQuickOpen}
-          title="Quick Open File (Ctrl+P)"
+          title="Search files, content & RAG (Ctrl+P)"
           className="flex items-center justify-between gap-4 w-56 sm:w-80 md:w-96 px-3.5 py-1.5 rounded-md text-[13px] border transition-colors hover:bg-[var(--bg-hover)]"
           style={{
             background: 'var(--bg-elevated)',
@@ -187,7 +187,7 @@ export function TopBar({
         >
           <span className="flex items-center gap-2 truncate">
             <FileSearch className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-hover)' }} />
-            <span className="truncate">Quick Open file…</span>
+            <span className="truncate">Search files, content &amp; RAG…</span>
           </span>
           <kbd
             className="text-[11px] px-1.5 py-0.5 rounded border font-mono shrink-0"

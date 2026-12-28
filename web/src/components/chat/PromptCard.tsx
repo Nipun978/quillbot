@@ -133,7 +133,11 @@ export function PromptCard({ prompt, onRespond }: PromptCardProps) {
             className="text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded border"
             style={{ background: 'var(--accent-soft)', borderColor: 'var(--accent)', color: 'var(--accent-hover)' }}
           >
-            Beat {prompt.beatNum ?? 1} · {prompt.qLabel || 'Q1'} ({stepNum}/{totalNum})
+            {prompt.badgeLabel
+              ? prompt.badgeLabel
+              : prompt.scope === 'init'
+                ? 'Story Question'
+                : `Beat ${prompt.beatNum ?? 1}`} · {prompt.qLabel || 'Q1'} ({stepNum}/{totalNum})
           </span>
           <button
             type="button"
@@ -157,6 +161,54 @@ export function PromptCard({ prompt, onRespond }: PromptCardProps) {
           {prompt.question || prompt.message}
         </div>
 
+        {Array.isArray(prompt.options) && prompt.options.length > 0 && (
+          <div className="space-y-1.5" role="group" aria-label="Suggested answers">
+            {prompt.options.map((opt, idx) => {
+              const isSelected = textVal.trim() === opt.label.trim();
+              return (
+                <button
+                  key={`${idx}-${opt.label}`}
+                  type="button"
+                  aria-pressed={isSelected}
+                  onClick={() => setTextVal(opt.label)}
+                  className="w-full text-left px-2.5 py-2 rounded-md border transition-colors flex items-start justify-between gap-2 hover:bg-[var(--bg-hover)]"
+                  style={{
+                    background: isSelected ? 'var(--accent-soft)' : 'var(--bg-panel)',
+                    borderColor: isSelected ? 'var(--accent)' : 'var(--border)',
+                    color: 'var(--text-primary)'
+                  }}
+                >
+                  <span className="flex items-start gap-2 min-w-0">
+                    <span
+                      className="mt-0.5 w-3.5 h-3.5 rounded-full border flex items-center justify-center shrink-0"
+                      style={{
+                        borderColor: isSelected ? 'var(--accent)' : 'var(--border-strong)',
+                        background: isSelected ? 'var(--accent)' : 'transparent',
+                        color: 'var(--accent-fg)'
+                      }}
+                    >
+                      {isSelected && <Check className="w-2.5 h-2.5" />}
+                    </span>
+                    <span className="leading-snug">{opt.label}</span>
+                  </span>
+                  {opt.recommended && (
+                    <span
+                      className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full border shrink-0 whitespace-nowrap"
+                      style={{
+                        background: 'var(--accent-soft)',
+                        borderColor: 'var(--accent)',
+                        color: 'var(--accent-hover)'
+                      }}
+                    >
+                      (Recommended)
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         <textarea
           autoFocus
           rows={2}
@@ -170,7 +222,11 @@ export function PromptCard({ prompt, onRespond }: PromptCardProps) {
               submitOnce({ value: textVal });
             }
           }}
-          placeholder="Answer inline in chat (Ctrl+Enter to submit)…"
+          placeholder={
+            Array.isArray(prompt.options) && prompt.options.length > 0
+              ? 'Or write/edit your own answer (Ctrl+Enter to submit)…'
+              : 'Answer inline in chat (Ctrl+Enter to submit)…'
+          }
           className="w-full px-2.5 py-1.5 rounded border text-xs outline-none resize-y"
           style={{
             background: 'var(--bg-input)',

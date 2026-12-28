@@ -18,6 +18,10 @@ import { createBackup } from '../config/backupManager.js';
 import { ensureCondensedDirectories } from '../config/condensedManager.js';
 import { ensureStdinRaw, suspendStdinProtection } from '../ui/ttyManager.js';
 import { resolveUiAdapter, isEscapeBack } from '../ui/uiAdapter.js';
+import {
+  parseInitClarificationQuestions,
+  serializeInitClarificationQuestions
+} from '../parsers/planParser.js';
 
 async function generateCondensedSummary(text, label, groqClient, temperature = 0.2) {
   if (!text || !groqClient) {
@@ -418,15 +422,20 @@ export async function runInitProjectWorkflow({
   }
 
   let synopsis = initialSynopsis;
+  const savedSynopsis = String(config.synopsis || '').trim();
   if (!synopsis) {
     if (activeUi.isCli) {
       ensureStdinRaw();
       synopsis = await input({
-        message: 'Paste or type your story premise / synopsis:'
+        message: 'Paste or type your story premise / synopsis:',
+        default: savedSynopsis || undefined
       });
     } else {
       synopsis = await activeUi.promptText({
-        message: 'Paste or describe your story premise / synopsis:',
+        message: savedSynopsis
+          ? 'Review or edit your saved story synopsis before initializing Story Bible:'
+          : 'Paste or describe your story premise / synopsis:',
+        defaultValue: savedSynopsis,
         multiline: true,
         placeholder: 'Describe your protagonist, setting, core conflict, and key turning points...'
       });
@@ -437,6 +446,12 @@ export async function runInitProjectWorkflow({
   if (!synopsis || !synopsis.trim()) {
     activeUi.notify('warn', 'No synopsis provided. Aborting /init.');
     return;
+  }
+
+  const normalizedSynopsis = synopsis.trim();
+  if (normalizedSynopsis !== savedSynopsis) {
+    config.synopsis = normalizedSynopsis;
+    await saveConfig(config, cwd).catch(() => {});
   }
 
   // Step 0: Generate open clarifying questions using 120B model at high reasoning before Bible generation
@@ -472,25 +487,96 @@ ${synopsis.trim()}`;
     }
 
     if (questionsDraft && questionsDraft.trim()) {
-      activeUi.notify('cyan', activeUi.isCli
-        ? 'Opening questions in your editor for clarifications. Answer what you wish, then save and close.'
-        : 'Clarifying questions opened in the Center Editor. Answer what you wish and click Submit (or Skip).');
-      try {
-        const editRes = await activeUi.editDocument({
-          kind: 'clarifications',
-          title: `Story Clarifications: ${config.projectTitle || 'Novel'}`,
-          content: questionsDraft,
-          preferredEditor: config.editor,
-          helpText: 'Answer below each **Author Answer:** line, then click Submit & Continue (or Skip).'
-        });
-        if (editRes.submitted && editRes.content && editRes.content.trim() && editRes.content.trim() !== questionsDraft.trim()) {
-          authorClarifications = editRes.content.trim();
-          activeUi.notify('success', '✓ Author clarifications saved. Incorporating into Story Bible generation.');
-        } else {
-          activeUi.notify('dim', 'No additional clarifications entered. Continuing with original synopsis.');
+      const parsedQuestions = parseInitClarificationQuestions(questionsDraft);
+
+      if (
+        parsedQuestions.items.length > 0 &&
+        activeUi.isInteractive &&
+        typeof activeUi.promptClarificationStep === 'function'
+      ) {
+        let openedInEditor = false;
+        for (let i = 0; i < parsedQuestions.items.length; i++) {
+          const item = parsedQuestions.items[i];
+          const stepRes = await activeUi.promptClarificationStep({
+            index: i,
+            total: parsedQuestions.items.length,
+            scope: 'init',
+            badgeLabel: 'Story Question',
+            beatTitle: item.title,
+            qLabel: item.qLabel,
+            question: item.question,
+            options: item.options || []
+          });
+
+          if (stepRes?.openInEditor) {
+            openedInEditor = true;
+            const prefilledMarkdown = serializeInitClarificationQuestions(
+              parsedQuestions.items,
+              parsedQuestions.header || `# Story Clarifications: ${config.projectTitle || 'Novel'}\nPlease provide your answers below each question. When finished, submit or save and close.`
+            );
+            try {
+              const editRes = await activeUi.editDocument({
+                kind: 'clarifications',
+                title: `Story Clarifications: ${config.projectTitle || 'Novel'}`,
+                content: prefilledMarkdown,
+                preferredEditor: config.editor,
+                helpText: 'Answer below each **Author Answer:** line, then click Submit & Continue (or Skip).'
+              });
+              if (editRes.submitted && editRes.content && editRes.content.trim()) {
+                const reparsed = parseInitClarificationQuestions(editRes.content);
+                const answered = reparsed.items.filter((q) => q.answer && q.answer.trim());
+                if (answered.length > 0) {
+                  authorClarifications = serializeInitClarificationQuestions(answered).trim();
+                  activeUi.notify('success', `✓ Saved ${answered.length} clarification answer(s). Incorporating into Story Bible generation.`);
+                } else if (editRes.content.trim() !== questionsDraft.trim()) {
+                  authorClarifications = editRes.content.trim();
+                  activeUi.notify('success', '✓ Author clarifications saved. Incorporating into Story Bible generation.');
+                }
+              }
+            } catch (err) {
+              activeUi.notify('warn', `Could not open editor (${err.message}). Continuing with original synopsis.`);
+            }
+            break;
+          }
+
+          if (stepRes?.skipAll) {
+            break;
+          }
+          if (!stepRes?.skip && stepRes?.answer && stepRes.answer.trim()) {
+            parsedQuestions.items[i].answer = stepRes.answer.trim();
+          }
         }
-      } catch (err) {
-        activeUi.notify('warn', `Could not open editor (${err.message}). Continuing with original synopsis.`);
+
+        if (!openedInEditor) {
+          const answeredItems = parsedQuestions.items.filter((q) => q.answer && q.answer.trim());
+          if (answeredItems.length > 0) {
+            authorClarifications = serializeInitClarificationQuestions(answeredItems).trim();
+            activeUi.notify('success', `✓ Recorded ${answeredItems.length} clarification answer(s). Incorporating into Story Bible generation.`);
+          } else {
+            activeUi.notify('dim', 'No additional clarifications entered. Continuing with original synopsis.');
+          }
+        }
+      } else {
+        activeUi.notify('cyan', activeUi.isCli
+          ? 'Opening questions in your editor for clarifications. Answer what you wish, then save and close.'
+          : 'Clarifying questions opened in the Center Editor. Answer what you wish and click Submit (or Skip).');
+        try {
+          const editRes = await activeUi.editDocument({
+            kind: 'clarifications',
+            title: `Story Clarifications: ${config.projectTitle || 'Novel'}`,
+            content: questionsDraft,
+            preferredEditor: config.editor,
+            helpText: 'Answer below each **Author Answer:** line, then click Submit & Continue (or Skip).'
+          });
+          if (editRes.submitted && editRes.content && editRes.content.trim() && editRes.content.trim() !== questionsDraft.trim()) {
+            authorClarifications = editRes.content.trim();
+            activeUi.notify('success', '✓ Author clarifications saved. Incorporating into Story Bible generation.');
+          } else {
+            activeUi.notify('dim', 'No additional clarifications entered. Continuing with original synopsis.');
+          }
+        } catch (err) {
+          activeUi.notify('warn', `Could not open editor (${err.message}). Continuing with original synopsis.`);
+        }
       }
     }
   }

@@ -155,8 +155,27 @@ export interface ChapterEntry {
   files: WorkspaceFileNode[];
 }
 
+export type BibleEntityKind = 'characters' | 'locations';
+
+export interface BibleEntitySummary {
+  id: string;
+  name: string;
+  wordCount: number;
+  headingLevel: number;
+}
+
+export interface BibleEntityGroup {
+  kind: BibleEntityKind;
+  filePath: string;
+  exists: boolean;
+  ragStatus?: RagStatus;
+  entries: BibleEntitySummary[];
+}
+
 export interface WorkspaceTree {
   storyBible: WorkspaceFileNode[];
+  characters?: BibleEntityGroup;
+  locations?: BibleEntityGroup;
   chapters: ChapterEntry[];
   condensed: WorkspaceFileNode[];
   exports: WorkspaceFileNode[];
@@ -310,6 +329,12 @@ export interface OpenTab {
   specialHelpText?: string;
   previousContent?: string;
   targetPath?: string;
+  // Focused Story Bible single-entry editor metadata
+  bibleEntity?: {
+    kind: BibleEntityKind;
+    originalName: string;
+    filePath: string;
+  };
 }
 
 export interface CriticChecklist {
@@ -325,6 +350,11 @@ export interface CriticIssue {
   description: string;
   quote?: string;
   fixSuggestion?: string;
+}
+
+export interface ClarificationOption {
+  label: string;
+  recommended?: boolean;
 }
 
 export interface PromptRequestData {
@@ -348,6 +378,9 @@ export interface PromptRequestData {
   beatTitle?: string;
   qLabel?: string;
   question?: string;
+  scope?: 'beat' | 'init';
+  badgeLabel?: string;
+  options?: ClarificationOption[];
   choices?: Array<{
     name: string;
     value: unknown;
@@ -531,4 +564,110 @@ export interface DesktopSetupProgress {
   status: 'running' | 'done' | 'error';
   percent?: number;
   message: string;
+}
+
+export type WizardJobStatus = 'idle' | 'queued' | 'generating' | 'ready' | 'accepted' | 'error';
+
+export interface WizardClarificationItem {
+  id: string;
+  beatNum: number;
+  beatTitle: string;
+  qLabel: string;
+  question: string;
+  options?: ClarificationOption[];
+  answer: string;
+}
+
+export interface WizardBeatState {
+  num: number;
+  title: string;
+  events: string;
+  notes: string;
+  planStatus: 'idle' | 'queued' | 'generating' | 'ready' | 'error';
+  planDraft: string;
+  planCritic: {
+    passed: boolean;
+    severity: string;
+    checklist?: Record<string, boolean> | null;
+    issues: CriticIssue[];
+  } | null;
+  planError?: string;
+  writeStatus: WizardJobStatus;
+  writeDraft: string;
+  writeCritic: {
+    passed: boolean;
+    severity: string;
+    checklist?: CriticChecklist | null;
+    issues: CriticIssue[];
+  } | null;
+  writeError?: string;
+  staleContinuity?: boolean;
+  staleReason?: string;
+}
+
+export interface ChapterWizardState {
+  active: boolean;
+  minimized: boolean;
+  chapterNum: number;
+  chapterTitle: string;
+  phase: 'input' | 'finishing_plan' | 'clarifications' | 'plan_review' | 'writing' | 'completed';
+  inputPage: number;
+  foundation: {
+    title: string;
+    events: string;
+    notes: string;
+    status: 'idle' | 'queued' | 'generating' | 'ready' | 'error';
+    draft: string;
+    error?: string;
+  };
+  beats: WizardBeatState[];
+  clarifications: {
+    status: 'idle' | 'generating' | 'ready' | 'done' | 'skipped';
+    header: string;
+    items: WizardClarificationItem[];
+  };
+  activeWriteBeatNum: number;
+  activeJob: {
+    label: string;
+    status: 'running' | 'cooldown';
+    cooldownRemaining: number;
+    cooldownTotal: number;
+    isPaid: boolean;
+    reason?: string;
+  } | null;
+  summaryStatus: 'idle' | 'generating' | 'ready' | 'error';
+  summaryPath: string;
+}
+
+export interface SearchContentHit {
+  path: string;
+  name: string;
+  line: number;
+  column: number;
+  snippet: string;
+  beatNum: number | null;
+  entityKind: BibleEntityKind | null;
+  entityName: string | null;
+}
+
+export interface SearchRagHit {
+  sourcePath: string;
+  name: string;
+  sectionTitle: string;
+  sourceType: string;
+  authorityTier: number | null;
+  score: number | null;
+  snippet: string;
+  beatNum: number | null;
+  entityKind: BibleEntityKind | null;
+  entityName: string | null;
+}
+
+export interface WorkspaceSearchResponse {
+  query: string;
+  rewrittenQuery: string | null;
+  contentHits: SearchContentHit[];
+  ragHits: SearchRagHit[];
+  ragAvailable: boolean;
+  ragError: string | null;
 }

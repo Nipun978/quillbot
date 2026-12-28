@@ -253,8 +253,25 @@ export class WebUiAdapter {
     beatNum = 1,
     beatTitle = '',
     qLabel = 'Q1',
-    question = ''
+    question = '',
+    scope = 'beat',
+    badgeLabel = '',
+    options = []
   }) {
+    const normalizedOptions = Array.isArray(options)
+      ? options
+        .map((opt) => {
+          if (typeof opt === 'string') {
+            return { label: stripAnsi(opt).trim(), recommended: false };
+          }
+          return {
+            label: stripAnsi(opt?.label || '').trim(),
+            recommended: Boolean(opt?.recommended)
+          };
+        })
+        .filter((opt) => opt.label.length > 0)
+      : [];
+
     const res = await this._awaitClientResponse('prompt:request', {
       kind: 'clarification_step',
       message: stripAnsi(question),
@@ -264,6 +281,9 @@ export class WebUiAdapter {
       beatTitle: stripAnsi(beatTitle),
       qLabel: stripAnsi(qLabel),
       question: stripAnsi(question),
+      scope,
+      badgeLabel: stripAnsi(badgeLabel),
+      options: normalizedOptions,
       allowBack: false,
       multiline: true
     });

@@ -263,11 +263,13 @@ export async function createLibraryProject({
   const isPaid = apiTier === 'paid' || apiTier === 'developer';
   const safeEffort = !isPaid && reasoningEffort === 'high' ? 'medium' : (reasoningEffort || 'medium');
 
+  const cleanSynopsis = String(synopsis || '').trim();
   const projectConfig = {
     ...baseConfig,
     projectTitle: cleanTitle,
     writingStyle: String(writingStyle || '').trim() || baseConfig.writingStyle,
     enhancedWritingStyle: '',
+    synopsis: cleanSynopsis,
     groqApiKey: '',
     apiTier,
     cooldownSeconds: defaults.cooldownSeconds !== undefined

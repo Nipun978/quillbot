@@ -3,9 +3,11 @@ import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels';
 import {
   normalizeThemeMode,
   type AgentPlanState,
+  type BibleEntityKind,
   type BootstrapState,
   type ButterflyIssue,
   type ButterflyResult,
+  type ChapterWizardState,
   type ChatTimelineEntry,
   type ConversationSession,
   type ConversationTurn,
@@ -36,6 +38,8 @@ import { SettingsModal } from './components/modals/SettingsModal';
 import { ExportModal } from './components/modals/ExportModal';
 import { QuickOpenModal } from './components/modals/QuickOpenModal';
 import { TasteToast } from './components/modals/TasteToast';
+import { BibleEntryCreateModal } from './components/modals/BibleEntryCreateModal';
+import { ChapterWizardModal } from './components/modals/ChapterWizardModal';
 import { DependencySetupView } from './components/desktop/DependencySetupView';
 import { LibraryHubView } from './components/desktop/LibraryHubView';
 
@@ -87,7 +91,7 @@ export default function App() {
   const [tabs, setTabs] = useState<OpenTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [selection, setSelection] = useState<EditorContextSelection | null>(null);
-  const [pendingJumpBeat, setPendingJumpBeat] = useState<{ path: string; beatNum: number } | null>(null);
+  const [pendingJumpBeat, setPendingJumpBeat] = useState<{ path: string; beatNum?: number; line?: number } | null>(null);
 
   const [timeline, setTimeline] = useState<ChatTimelineEntry[]>([]);
   const [isRunning, setIsRunning] = useState(false);
@@ -132,7 +136,9 @@ export default function App() {
     phase?: string;
     message?: string;
   } | null>(null);
-  const pendingInitSynopsisRef = useRef<string>('');
+  const [pendingInitSynopsis, setPendingInitSynopsis] = useState<string>('');
+  const [wizardState, setWizardState] = useState<ChapterWizardState | null>(null);
+  const [createBibleEntityKind, setCreateBibleEntityKind] = useState<BibleEntityKind | null>(null);
 
   const tabsRef = useRef<OpenTab[]>(tabs);
   tabsRef.current = tabs;
@@ -196,7 +202,7 @@ export default function App() {
 
   const syncOpenTabsWithDisk = useCallback(
     async (changedPaths: string[] = []) => {
-      const openRegularTabs = tabsRef.current.filter((t) => !t.specialKind);
+      const openRegularTabs = tabsRef.current.filter((t) => !t.specialKind && !t.bibleEntity);
       const targets =
         changedPaths.length > 0
           ? openRegularTabs.filter((t) => changedPaths.includes(t.path))
@@ -703,6 +709,37 @@ export default function App() {
       return;
     }
 
+    if (event === 'wizard:state') {
+      setWizardState((data.state as ChapterWizardState | null) || null);
+      return;
+    }
+
+    if (event === 'wizard:cooldown') {
+      setWizardState((prev) => {
+        if (!prev) return prev;
+        if (!data.remaining || data.remaining <= 0) {
+          return {
+            ...prev,
+            activeJob: prev.activeJob
+              ? { ...prev.activeJob, status: 'running', cooldownRemaining: 0 }
+              : null
+          };
+        }
+        return {
+          ...prev,
+          activeJob: {
+            label: data.label || prev.activeJob?.label || 'Waiting for rate limit',
+            status: 'cooldown',
+            cooldownRemaining: Number(data.remaining) || 0,
+            cooldownTotal: Number(data.total) || Number(data.remaining) || 0,
+            isPaid: Boolean(data.isPaid),
+            reason: 'cooldown'
+          }
+        };
+      });
+      return;
+    }
+
     if (event === 'ollama:status') {
       setBootstrap((prev) =>
         prev
@@ -763,14 +800,76 @@ export default function App() {
     [client, appendTimeline]
   );
 
+  const openBibleEntity = useCallback(
+    async (kind: BibleEntityKind, name: string) => {
+      const filePath = kind === 'characters' ? 'story-bible/characters.md' : 'story-bible/locations.md';
+      const entityKey = `${filePath}#${name}`;
+      const existing = tabsRef.current.find(
+        (t) => t.bibleEntity && t.bibleEntity.kind === kind && t.bibleEntity.originalName.toLowerCase() === name.toLowerCase()
+      );
+      if (existing) {
+        setActiveTabId(existing.id);
+        return;
+      }
+      try {
+        const entity = await client.fetchBibleEntity(kind, name);
+        const newTab: OpenTab = {
+          id: `bible-entity:${kind}:${entity.name}`,
+          path: entityKey,
+          name: entity.name,
+          content: entity.content,
+          savedContent: entity.content,
+          mtimeMs: entity.mtimeMs,
+          wordCount: entity.wordCount,
+          fileKind: 'story-bible',
+          viewMode: 'inline',
+          externalConflict: null,
+          bibleEntity: {
+            kind,
+            originalName: entity.name,
+            filePath: entity.filePath
+          }
+        };
+        setTabs((prev) => [...prev, newTab]);
+        setActiveTabId(newTab.id);
+      } catch (err: any) {
+        appendTimeline({
+          kind: 'log',
+          level: 'error',
+          content: `Could not open ${kind === 'characters' ? 'character' : 'location'} "${name}": ${err?.message || 'Read error'}`
+        });
+      }
+    },
+    [client, appendTimeline]
+  );
+
+  const handleDeleteBibleEntity = useCallback(
+    async (kind: BibleEntityKind, name: string) => {
+      await client.deleteBibleEntity(kind, name);
+      setTabs((prev) => {
+        const next = prev.filter(
+          (t) => !(t.bibleEntity && t.bibleEntity.kind === kind && t.bibleEntity.originalName.toLowerCase() === name.toLowerCase())
+        );
+        if (activeTabIdRef.current && !next.some((t) => t.id === activeTabIdRef.current)) {
+          setActiveTabId(next[next.length - 1]?.id || null);
+        }
+        return next;
+      });
+      await refreshTreeAndStatus();
+    },
+    [client, refreshTreeAndStatus]
+  );
+
   const loadActiveProjectIde = useCallback(
     async ({ suppressAutoOnboarding = false }: { suppressAutoOnboarding?: boolean } = {}) => {
-      const [boot, initialTree] = await Promise.all([
+      const [boot, initialTree, wizRes] = await Promise.all([
         client.fetchBootstrap(),
-        client.fetchTree()
+        client.fetchTree(),
+        client.fetchWizardState().catch(() => ({ state: null }))
       ]);
       setBootstrap(boot);
       setTree(initialTree);
+      setWizardState(wizRes?.state || null);
       if (boot.conversation) {
         setTimeline(sessionToTimeline(boot.conversation));
       } else {
@@ -815,6 +914,8 @@ export default function App() {
     setShowSettings(false);
     setShowExport(false);
     setShowQuickOpen(false);
+    setWizardState(null);
+    setCreateBibleEntityKind(null);
     onboardingCheckedRef.current = false;
   }, []);
 
@@ -826,27 +927,27 @@ export default function App() {
         : await client.openLibraryProject(projectDir);
       const nextDesktop = await client.fetchDesktopState(false);
       setDesktopState(nextDesktop);
-      setDesktopScreen('ide');
       await loadActiveProjectIde({ suppressAutoOnboarding: true });
+      setDesktopScreen('ide');
       if (openRes?.pendingInitSynopsis) {
-        pendingInitSynopsisRef.current = openRes.pendingInitSynopsis;
+        setPendingInitSynopsis(openRes.pendingInitSynopsis);
       }
     },
     [client, loadActiveProjectIde, resetIdeWorkspaceState]
   );
 
-  // Trigger pending /init synopsis once WebSocket connects inside the newly created novel
+  // Trigger pending /init synopsis once IDE bootstrap is loaded & WebSocket connects inside the newly created novel
   useEffect(() => {
-    if (desktopScreen !== 'ide' || !client.wsConnected || !pendingInitSynopsisRef.current) {
+    if (desktopScreen !== 'ide' || !client.wsConnected || !bootstrap || !pendingInitSynopsis) {
       return;
     }
-    const synopsis = pendingInitSynopsisRef.current;
-    pendingInitSynopsisRef.current = '';
+    const synopsis = pendingInitSynopsis;
+    setPendingInitSynopsis('');
     const cmd = `/init ${synopsis}`;
     setRightOpen(true);
     appendTimeline({ kind: 'user', content: cmd });
     client.sendWs('workflow:start', { command: cmd, editorContext: null });
-  }, [desktopScreen, client, appendTimeline]);
+  }, [desktopScreen, client, bootstrap, pendingInitSynopsis, appendTimeline]);
 
   // Initial bootstrap load (detects Desktop Shell vs standalone CLI `quillbot ui`)
   useEffect(() => {
@@ -908,6 +1009,35 @@ export default function App() {
     async (tabId: string, reason: 'manual' | 'autosave' = 'manual') => {
       const tab = tabsRef.current.find((t) => t.id === tabId);
       if (!tab || tab.specialKind) return;
+      if (tab.bibleEntity) {
+        const saved = await client.saveBibleEntity({
+          kind: tab.bibleEntity.kind,
+          originalName: tab.bibleEntity.originalName,
+          content: tab.content
+        });
+        const nextEntityKey = `${saved.filePath}#${saved.name}`;
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.id === tabId
+              ? {
+                  ...t,
+                  path: nextEntityKey,
+                  name: saved.name,
+                  savedContent: tab.content,
+                  mtimeMs: saved.mtimeMs,
+                  wordCount: saved.wordCount,
+                  externalConflict: null,
+                  bibleEntity: {
+                    ...tab.bibleEntity!,
+                    originalName: saved.name
+                  }
+                }
+              : t
+          )
+        );
+        refreshTreeAndStatus();
+        return;
+      }
       const saved = await client.saveFile(tab.path, tab.content, true, reason);
       let nextBeats = tab.beats;
       if (tab.fileKind === 'chapter' || tab.fileKind === 'plan') {
@@ -1442,8 +1572,23 @@ export default function App() {
                   activeFilePath={activeTab && !activeTab.specialKind ? activeTab.path : null}
                   isPaid={isPaid}
                   onOpenFile={openFile}
+                  onOpenBibleEntity={openBibleEntity}
+                  onCreateBibleEntity={(kind) => setCreateBibleEntityKind(kind)}
+                  onDeleteBibleEntity={handleDeleteBibleEntity}
                   onCreateFile={handleCreateFile}
                   onCreateChapter={handleCreateChapter}
+                  onOpenChapterWizard={(chapterNum, mode) => {
+                    client
+                      .startWizard(chapterNum, mode)
+                      .then((res) => setWizardState(res.state))
+                      .catch((err) => {
+                        appendTimeline({
+                          kind: 'log',
+                          level: 'error',
+                          content: `Could not open Chapter Wizard: ${err?.message || 'Error'}`
+                        });
+                      });
+                  }}
                   onRenameChapter={async (chapterNum, newTitle) => {
                     const res = await client.renameChapter(chapterNum, newTitle);
                     await refreshTreeAndStatus();
@@ -1493,6 +1638,7 @@ export default function App() {
               onSubmitSpecialTab={handleSubmitSpecialTab}
               onSelectionChange={setSelection}
               onTriggerCommand={triggerCommand}
+              onOpenFullFile={(relPath) => openFile(relPath)}
               onInlineAssist={(payload, onProgress, signal) =>
                 client.runInlineAssistStream(payload, onProgress || (() => {}), signal)
               }
@@ -1782,8 +1928,113 @@ export default function App() {
       {showQuickOpen && (
         <QuickOpenModal
           tree={tree}
-          onSelectFile={(relPath) => openFile(relPath)}
+          onSelectFile={(relPath, opts) => {
+            openFile(relPath).then(() => {
+              if (opts?.line !== undefined || opts?.beatNum !== undefined) {
+                setPendingJumpBeat({
+                  path: relPath.replace(/\\/g, '/'),
+                  line: opts.line,
+                  beatNum: opts.beatNum
+                });
+              }
+            });
+          }}
+          onSelectBibleEntity={(kind, name) => openBibleEntity(kind, name)}
+          onSearch={(params) => client.searchWorkspace(params)}
           onClose={() => setShowQuickOpen(false)}
+        />
+      )}
+
+      {createBibleEntityKind && (
+        <BibleEntryCreateModal
+          kind={createBibleEntityKind}
+          onClose={() => setCreateBibleEntityKind(null)}
+          onGenerate={(payload) => client.generateBibleEntity(payload)}
+          onSave={async (payload) => {
+            const saved = await client.saveBibleEntity(payload);
+            await refreshTreeAndStatus();
+            await openBibleEntity(saved.kind, saved.name);
+            return saved;
+          }}
+        />
+      )}
+
+      {wizardState && wizardState.active && (
+        <ChapterWizardModal
+          state={wizardState}
+          onSubmitFoundation={async (payload) => {
+            const res = await client.submitWizardFoundation(payload);
+            setWizardState(res.state);
+          }}
+          onSubmitBeat={async (payload) => {
+            const res = await client.submitWizardBeat(payload);
+            setWizardState(res.state);
+          }}
+          onFinishPlan={async (payload) => {
+            const res = await client.finishWizardPlan(payload);
+            setWizardState(res.state);
+          }}
+          onSubmitClarifications={async (payload) => {
+            const res = await client.submitWizardClarifications(payload);
+            setWizardState(res.state);
+          }}
+          onUpdateFoundationDraft={async (payload) => {
+            const res = await client.updateWizardFoundationDraft(payload);
+            setWizardState(res.state);
+          }}
+          onUpdateBeatPlanDraft={async (payload) => {
+            const res = await client.updateWizardBeatPlanDraft(payload);
+            setWizardState(res.state);
+          }}
+          onRetryBeatPlan={async (payload) => {
+            const res = await client.retryWizardBeatPlan(payload);
+            setWizardState(res.state);
+          }}
+          onSavePlanOnly={async () => {
+            const res = await client.saveWizardPlanOnly();
+            setWizardState(res.state);
+            await refreshTreeAndStatus();
+          }}
+          onApprovePlan={async () => {
+            const res = await client.approveWizardPlan();
+            setWizardState(res.state);
+            await refreshTreeAndStatus();
+          }}
+          onAcceptBeat={async (payload) => {
+            const res = await client.acceptWizardBeat(payload);
+            setWizardState(res.state);
+            await refreshTreeAndStatus();
+          }}
+          onRetryBeatWrite={async (payload) => {
+            const res = await client.retryWizardBeatWrite(payload);
+            setWizardState(res.state);
+          }}
+          onRegenerateStale={async (beatNum) => {
+            const res = await client.regenerateStaleWizardBeat(beatNum);
+            setWizardState(res.state);
+          }}
+          onDismissStale={async (beatNum) => {
+            const res = await client.dismissStaleWizardBeat(beatNum);
+            setWizardState(res.state);
+          }}
+          onNavigate={async (payload) => {
+            const res = await client.navigateWizard(payload);
+            setWizardState(res.state);
+          }}
+          onSkipCooldown={async () => {
+            const res = await client.skipWizardCooldown();
+            setWizardState(res.state);
+          }}
+          onClose={async (cancelPending = false) => {
+            const res = await client.closeWizard(cancelPending);
+            setWizardState(cancelPending ? null : res.state);
+            await refreshTreeAndStatus();
+          }}
+          onOpenFile={(relPath) => openFile(relPath)}
+          onExportChapter={(chNum) => {
+            setExportInitialChapter(chNum);
+            setShowExport(true);
+          }}
         />
       )}
     </div>

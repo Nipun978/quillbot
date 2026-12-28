@@ -280,7 +280,8 @@ Generate 1 to 2 targeted clarifying questions specifically for Beat ${beatNum}.`
         beatNum,
         beatTitle: item.beatTitle,
         qLabel: item.qLabel,
-        question: item.question
+        question: item.question,
+        options: item.options || []
       });
 
       if (stepRes?.openInEditor) {
@@ -947,7 +948,8 @@ ${stripCreativityComments(finalPlan)}`;
         beatNum: item.beatNum,
         beatTitle: item.beatTitle,
         qLabel: item.qLabel,
-        question: item.question
+        question: item.question,
+        options: item.options || []
       });
 
       if (stepRes?.openInEditor) {

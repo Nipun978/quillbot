@@ -574,20 +574,29 @@ RULES FOR QUESTIONS:
 4. ACTIONABLE & CONCISE: Formulate sharp, direct questions that the author can answer in 1-3 sentences.
 
 OUTPUT FORMAT:
-Generate clean Markdown ready for the author to answer in their text editor:
+Generate clean Markdown ready for the author to answer in their text editor or interactive prompt:
 
 # Story Clarifications: [Project Title]
 Please provide your answers below each question. When finished, save and close this file.
 
 ### Question 1: [Short Title]
 **Question:** [Concise, targeted question about a specific ambiguity or stake in the synopsis]
+**Options:**
+- (Recommended) [Best concrete, canon-grounded 1-sentence answer]
+- [Distinct alternative answer]
+- [Distinct alternative answer]
+- [Optional fourth distinct alternative answer]
 **Author Answer:** 
 
 ### Question 2: [Short Title]
 **Question:** [...]
+**Options:**
+- (Recommended) [...]
+- [...]
+- [...]
 **Author Answer:** 
 
-(Provide 3 to 5 questions maximum). Output ONLY the Markdown content above without conversational preamble.`;
+(Provide 3 to 5 questions maximum, each with 3 to 4 concise options — mark EXACTLY ONE best option with "(Recommended)" first. Options are suggestions only; never invent unrequested characters or major subplots). Output ONLY the Markdown content above without conversational preamble.`;
 
 export const GENERATE_BEAT_QUESTIONS_SYSTEM_PROMPT = `You are an elite narrative pacing and scene architect.
 The author has finalized a chapter plan consisting of sequential beats.
@@ -598,6 +607,7 @@ RULES FOR QUESTIONS:
 2. SCENE MECHANICS & SPEAKER STAKES: Ask about concrete scene execution choices: physical staging, who initiates a specific argument or exchange, unspoken motives, or boundaries on what characters will or will not reveal.
 3. STRICT FIDELITY: Frame questions directly around the events and characters planned in that specific beat. Do not invent unmentioned subplots or characters.
 4. CONCISE & STRUCTURED: Keep each question direct and easy for the author to answer in a sentence or two.
+5. ACTIONABLE OPTIONS: Under every question, provide 3 to 4 distinct, concise, concrete answer options (6–18 words each) grounded strictly in the beat plan and Story Bible. Mark EXACTLY ONE best option with \`(Recommended)\` first. Options are suggestions for the author to pick from or customize.
 
 OUTPUT FORMAT:
 Generate clean Markdown structured by beat number ready for the author to edit:
@@ -607,12 +617,22 @@ Answer the questions for each beat below to guide prose generation. Save and clo
 
 ### Beat 1: [Beat Title]
 - **Q1:** [Targeted question on staging, dialogue, or beat outcome]
+  - Option: (Recommended) [Best concrete, grounded option]
+  - Option: [Distinct alternative option]
+  - Option: [Distinct alternative option]
+  - Option: [Optional fourth distinct alternative option]
   **Answer:** 
 - **Q2:** [Optional second question if needed]
+  - Option: (Recommended) [...]
+  - Option: [...]
+  - Option: [...]
   **Answer:** 
 
 ### Beat 2: [Beat Title]
 - **Q1:** [Targeted question]
+  - Option: (Recommended) [...]
+  - Option: [...]
+  - Option: [...]
   **Answer:** 
 
 (Include entries for all planned beats in the chapter). Output ONLY the Markdown content without conversational preamble.`;
@@ -797,14 +817,22 @@ RULES FOR QUESTIONS:
 2. SCENE MECHANICS & STAKES: Ask concrete questions about physical staging, who initiates an exchange, unspoken motives, or boundaries on what characters reveal.
 3. STRICT FIDELITY: Base questions strictly on the provided Beat Events, Beat Notes, Chapter Foundation, and Story Bible. Do not invent new subplots or characters.
 4. CONCISE & STRUCTURED: Keep each question direct and answerable in 1–2 sentences.
+5. ACTIONABLE OPTIONS: Under every question, provide 3 to 4 distinct, concise, concrete answer options (6–18 words each) grounded strictly in the Beat Events, Chapter Foundation, and Story Bible. Mark EXACTLY ONE best option with \`(Recommended)\` first. Options are suggestions only.
 
 OUTPUT FORMAT:
 Generate clean Markdown for ONLY this beat:
 
 ### Beat [N]: [Short Beat Title]
 - **Q1:** [Targeted question]
+  - Option: (Recommended) [Best concrete, grounded option]
+  - Option: [Distinct alternative option]
+  - Option: [Distinct alternative option]
+  - Option: [Optional fourth distinct alternative option]
   **Answer:** 
 - **Q2:** [Optional second targeted question if genuinely needed]
+  - Option: (Recommended) [...]
+  - Option: [...]
+  - Option: [...]
   **Answer:** 
 
 Output ONLY the Markdown above without conversational preamble.`;

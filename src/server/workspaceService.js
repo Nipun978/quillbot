@@ -6,6 +6,13 @@ import { createBackup } from '../config/backupManager.js';
 import { loadState } from '../config/stateManager.js';
 import { isIntendedFreeTierFile } from '../rag/fileSync.js';
 import { parseBeatsFromPlan, parseChapterPlanHeader, parseChapterBeats } from '../workflows/writeChapter.js';
+import {
+  normalizeBibleEntityKind,
+  parseBibleEntries,
+  upsertBibleEntryByHeading,
+  deleteBibleEntryByHeading,
+  extractPrimaryHeadingName
+} from '../parsers/bibleParser.js';
 
 const BLOCKED_PATH_PREFIXES = ['.git', 'node_modules', '.quillbot/index', '.quillbot/backups'];
 const PROTECTED_WRITE_FILES = new Set(['.quillbot/config.json', '.quillbot/state.json']);
@@ -359,8 +366,57 @@ export async function getWorkspaceTree(cwd, config = {}) {
     };
   } catch {}
 
+  const findFileNode = (nodes, relTarget) => {
+    for (const n of nodes || []) {
+      if (n.type === 'file' && n.path === relTarget) return n;
+      if (n.type === 'dir' && n.children) {
+        const hit = findFileNode(n.children, relTarget);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+
+  const buildEntityGroup = async (kind) => {
+    const info = normalizeBibleEntityKind(kind);
+    const fileNode = findFileNode(storyBible, info.relPath);
+    if (!fileNode) {
+      return {
+        kind: info.kind,
+        filePath: info.relPath,
+        exists: false,
+        ragStatus: 'untracked',
+        entries: []
+      };
+    }
+    let raw = '';
+    try {
+      raw = await fs.readFile(path.join(cwd, info.relPath), 'utf8');
+    } catch {}
+    const parsed = parseBibleEntries(raw).map((e) => ({
+      id: e.id,
+      name: e.name,
+      wordCount: e.wordCount,
+      headingLevel: e.headingLevel
+    }));
+    return {
+      kind: info.kind,
+      filePath: info.relPath,
+      exists: true,
+      ragStatus: fileNode.ragStatus || 'untracked',
+      entries: parsed
+    };
+  };
+
+  const [characters, locations] = await Promise.all([
+    buildEntityGroup('characters'),
+    buildEntityGroup('locations')
+  ]);
+
   return {
     storyBible,
+    characters,
+    locations,
     chapters,
     condensed,
     exports: exportsList,
@@ -625,4 +681,245 @@ export async function uploadReferenceFile(cwd, filename, content, config = {}) {
     .replace(/^-+|-+$/g, '') || `reference-${Date.now()}`;
   const relPath = `story-bible/references/${sanitized}.md`;
   return writeWorkspaceFile(cwd, relPath, String(content || '').trim() + '\n');
+}
+
+/**
+ * Reads a single character or location section from story-bible/characters.md or locations.md.
+ */
+export async function readBibleEntity(cwd, rawKind, name) {
+  const info = normalizeBibleEntityKind(rawKind);
+  const targetName = String(name || '').trim();
+  if (!targetName) {
+    throw new Error('Entity name is required.');
+  }
+  const { fullPath } = resolveSafeWorkspacePath(cwd, info.relPath);
+  await assertRealPathInsideRoot(cwd, fullPath);
+  const raw = await fs.readFile(fullPath, 'utf8');
+  const stat = await fs.stat(fullPath);
+  const entries = parseBibleEntries(raw);
+  const match = entries.find((e) => e.name.toLowerCase() === targetName.toLowerCase());
+  if (!match) {
+    const err = new Error(`${info.kind === 'characters' ? 'Character' : 'Location'} "${targetName}" not found in ${info.relPath}.`);
+    err.code = 'ENOENT';
+    throw err;
+  }
+  return {
+    kind: info.kind,
+    filePath: info.relPath,
+    id: match.id,
+    name: match.name,
+    content: match.rawBlock,
+    wordCount: match.wordCount,
+    headingLevel: match.headingLevel,
+    mtimeMs: stat.mtimeMs
+  };
+}
+
+/**
+ * Safely creates, updates, or renames a single character/location section inside
+ * story-bible/characters.md or story-bible/locations.md with a timestamped backup.
+ */
+export async function saveBibleEntity(cwd, rawKind, { originalName = '', content = '' } = {}) {
+  const info = normalizeBibleEntityKind(rawKind);
+  const { fullPath } = resolveSafeWorkspacePath(cwd, info.relPath, { forWrite: true });
+  await assertRealPathInsideRoot(cwd, fullPath);
+
+  let existing = '';
+  try {
+    existing = await fs.readFile(fullPath, 'utf8');
+  } catch {}
+
+  const updated = upsertBibleEntryByHeading(existing, {
+    originalName,
+    entryBlock: content,
+    defaultDocTitle: info.defaultDocTitle
+  });
+
+  await fs.mkdir(path.dirname(fullPath), { recursive: true });
+  const backupPath = existing ? await createBackup(fullPath, cwd) : null;
+  await fs.writeFile(fullPath, updated, 'utf8');
+  const stat = await fs.stat(fullPath);
+  const nextName = extractPrimaryHeadingName(content, originalName || 'Entry');
+
+  return {
+    kind: info.kind,
+    filePath: info.relPath,
+    name: nextName,
+    content: String(content || '').trim(),
+    wordCount: countWords(content),
+    mtimeMs: stat.mtimeMs,
+    backupPath: backupPath ? normalizeRelPath(path.relative(cwd, backupPath)) : null
+  };
+}
+
+/**
+ * Safely deletes a single character/location section from story-bible/characters.md
+ * or story-bible/locations.md after creating a timestamped backup.
+ */
+export async function deleteBibleEntity(cwd, rawKind, name) {
+  const info = normalizeBibleEntityKind(rawKind);
+  const targetName = String(name || '').trim();
+  if (!targetName) {
+    throw new Error('Entity name is required.');
+  }
+  const { fullPath } = resolveSafeWorkspacePath(cwd, info.relPath, { forWrite: true });
+  await assertRealPathInsideRoot(cwd, fullPath);
+  const existing = await fs.readFile(fullPath, 'utf8');
+  const res = deleteBibleEntryByHeading(existing, targetName);
+  if (!res.deleted) {
+    const err = new Error(`${info.kind === 'characters' ? 'Character' : 'Location'} "${targetName}" not found.`);
+    err.code = 'ENOENT';
+    throw err;
+  }
+  const backupPath = await createBackup(fullPath, cwd);
+  await fs.writeFile(fullPath, res.content, 'utf8');
+  return {
+    kind: info.kind,
+    filePath: info.relPath,
+    deletedName: res.deletedName,
+    backupPath: backupPath ? normalizeRelPath(path.relative(cwd, backupPath)) : null
+  };
+}
+
+function detectBeatFromLines(lines, lineIdx) {
+  for (let i = lineIdx; i >= 0; i--) {
+    const l = lines[i];
+    const commentMatch = l.match(/<!--\s*BEAT\s+(\d+)\s*-->/i);
+    if (commentMatch) return parseInt(commentMatch[1], 10);
+    const headingMatch = l.match(/^#{2,3}\s*Beat\s+(\d+)\b/i);
+    if (headingMatch) return parseInt(headingMatch[1], 10);
+  }
+  return null;
+}
+
+function detectBibleEntityFromLines(relPath, lines, lineIdx) {
+  const norm = normalizeRelPath(relPath).toLowerCase();
+  let entityKind = null;
+  if (norm === 'story-bible/characters.md') entityKind = 'characters';
+  else if (norm === 'story-bible/locations.md') entityKind = 'locations';
+  if (!entityKind) return { entityKind: null, entityName: null };
+
+  for (let i = lineIdx; i >= 0; i--) {
+    const m = lines[i].match(/^#{2,3}\s+(.+?)\s*$/);
+    if (m) {
+      return { entityKind, entityName: m[1].trim() };
+    }
+  }
+  return { entityKind: null, entityName: null };
+}
+
+function makeLineSnippet(lineText, matchIdx, matchLen, maxLen = 140) {
+  const clean = String(lineText || '').replace(/\t/g, ' ');
+  if (clean.length <= maxLen) return clean.trim();
+  const half = Math.floor((maxLen - matchLen) / 2);
+  let start = Math.max(0, matchIdx - half);
+  let end = Math.min(clean.length, start + maxLen);
+  if (end - start < maxLen) {
+    start = Math.max(0, end - maxLen);
+  }
+  const prefix = start > 0 ? '…' : '';
+  const suffix = end < clean.length ? '…' : '';
+  return `${prefix}${clean.slice(start, end).trim()}${suffix}`;
+}
+
+/**
+ * Fast case-insensitive exact substring search across workspace markdown/text files.
+ * Excludes exports/ and conversations/archive/ by default unless includeArchives is true.
+ */
+export async function searchWorkspaceContent(
+  cwd,
+  rawQuery,
+  { includeArchives = false, maxResults = 30, maxPerFile = 5, config = {} } = {}
+) {
+  const query = String(rawQuery || '').trim();
+  if (!query || query.length < 2) return [];
+  const lowerQuery = query.toLowerCase();
+
+  const roots = [
+    path.join(cwd, 'project'),
+    path.join(cwd, 'story-bible'),
+    path.join(cwd, '.condensed')
+  ];
+  const singleFiles = [
+    path.join(cwd, '.quillbot', 'instructions.md'),
+    path.join(cwd, '.quillbot', 'author-taste.md')
+  ];
+  if (includeArchives) {
+    roots.push(path.join(cwd, 'exports'));
+    roots.push(path.join(cwd, 'conversations', 'archive'));
+  }
+
+  const isPaid = config?.apiTier === 'paid' || config?.apiTier === 'developer';
+  const candidateFiles = [];
+
+  const walk = async (dir) => {
+    let entries;
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') && entry.name !== '.condensed') continue;
+      if (entry.name === 'node_modules' || entry.name === '.git') continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(full);
+      } else if (entry.isFile() && /\.(md|txt)$/i.test(entry.name)) {
+        const rel = normalizeRelPath(path.relative(cwd, full));
+        if (!isPaid && rel.toLowerCase().startsWith('story-bible/references/')) continue;
+        candidateFiles.push({ full, rel });
+      }
+    }
+  };
+
+  for (const r of roots) {
+    await walk(r);
+  }
+  for (const sf of singleFiles) {
+    try {
+      await fs.access(sf);
+      candidateFiles.push({ full: sf, rel: normalizeRelPath(path.relative(cwd, sf)) });
+    } catch {}
+  }
+
+  const hits = [];
+  for (const { full, rel } of candidateFiles) {
+    if (hits.length >= maxResults) break;
+    let text = '';
+    try {
+      text = await fs.readFile(full, 'utf8');
+    } catch {
+      continue;
+    }
+    if (!text.toLowerCase().includes(lowerQuery)) continue;
+
+    const lines = text.split(/\r?\n/);
+    const isChapterOrPlan = /^project\/chapter-\d+\/(chapter|plan)\.(md|txt)$/i.test(rel);
+    let perFileCount = 0;
+
+    for (let i = 0; i < lines.length; i++) {
+      if (hits.length >= maxResults || perFileCount >= maxPerFile) break;
+      const line = lines[i];
+      const col = line.toLowerCase().indexOf(lowerQuery);
+      if (col === -1) continue;
+
+      const beatNum = isChapterOrPlan ? detectBeatFromLines(lines, i) : null;
+      const { entityKind, entityName } = detectBibleEntityFromLines(rel, lines, i);
+
+      hits.push({
+        path: rel,
+        name: path.basename(rel),
+        line: i + 1,
+        column: col + 1,
+        snippet: makeLineSnippet(line, col, query.length),
+        beatNum,
+        entityKind,
+        entityName
+      });
+      perFileCount += 1;
+    }
+  }
+
+  return hits;
 }

@@ -105,13 +105,62 @@ export function createCliUiAdapter() {
       beatNum = 1,
       beatTitle = '',
       qLabel = 'Q1',
-      question = ''
+      question = '',
+      scope = 'beat',
+      badgeLabel = '',
+      options = []
     }) {
       if (!process.stdin?.isTTY) {
         return { answer: '', skip: true, skipAll: false, openInEditor: false };
       }
-      console.log(chalk.cyan(`\n  [Clarification ${index + 1}/${total}] Beat ${beatNum}${beatTitle ? `: ${beatTitle}` : ''} — ${qLabel}`));
+      const heading = badgeLabel
+        ? badgeLabel
+        : scope === 'init'
+          ? (beatTitle || 'Story Question')
+          : `Beat ${beatNum}${beatTitle ? `: ${beatTitle}` : ''}`;
+      console.log(chalk.cyan(`\n  [Clarification ${index + 1}/${total}] ${heading} — ${qLabel}`));
       console.log(chalk.white(`  ${question}`));
+
+      const normalizedOptions = Array.isArray(options)
+        ? options
+          .map((opt) => (typeof opt === 'string'
+            ? { label: opt.trim(), recommended: false }
+            : { label: String(opt?.label || '').trim(), recommended: Boolean(opt?.recommended) }))
+          .filter((opt) => opt.label.length > 0)
+        : [];
+
+      if (normalizedOptions.length > 0) {
+        const choice = await navSelect({
+          message: 'Choose an option or write your own answer:',
+          choices: [
+            ...normalizedOptions.map((opt) => ({
+              name: opt.recommended ? `(Recommended) ${opt.label}` : opt.label,
+              value: { kind: 'option', label: opt.label }
+            })),
+            { name: 'Type my own answer…', value: { kind: 'custom' } },
+            { name: 'Skip', value: { kind: 'skip' } },
+            { name: 'Skip all', value: { kind: 'skipAll' } },
+            { name: 'Open all in editor', value: { kind: 'editor' } }
+          ],
+          showBackHint: false
+        });
+        if (isEscapeBack(choice)) {
+          return { answer: '', skip: false, skipAll: true, openInEditor: false };
+        }
+        if (choice?.kind === 'option') {
+          return { answer: choice.label, skip: false, skipAll: false, openInEditor: false };
+        }
+        if (choice?.kind === 'skip') {
+          return { answer: '', skip: true, skipAll: false, openInEditor: false };
+        }
+        if (choice?.kind === 'skipAll') {
+          return { answer: '', skip: false, skipAll: true, openInEditor: false };
+        }
+        if (choice?.kind === 'editor') {
+          return { answer: '', skip: false, skipAll: false, openInEditor: true };
+        }
+      }
+
       const ans = await this.promptText({
         message: 'Answer (or type "skip", "skip all", or "editor" to answer all in editor):',
         defaultValue: '',

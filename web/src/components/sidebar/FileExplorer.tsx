@@ -5,26 +5,36 @@ import {
   ChevronRight,
   Database,
   Download,
+  Feather,
   FilePlus,
   FileText,
   Folder,
   FolderOpen,
   FolderPlus,
+  Globe,
   Layers,
+  MapPin,
   Pencil,
-  Search,
+  Plus,
+  Route,
   Trash2,
-  Upload
+  Upload,
+  User,
+  Wand2
 } from 'lucide-react';
-import type { ChapterEntry, RagStatus, WorkspaceFileNode, WorkspaceTree } from '../../types/ide';
+import type { BibleEntityKind, ChapterEntry, RagStatus, WorkspaceFileNode, WorkspaceTree } from '../../types/ide';
 
 interface FileExplorerProps {
   tree: WorkspaceTree | null;
   activeFilePath: string | null;
   isPaid: boolean;
   onOpenFile: (relPath: string, jumpBeatNum?: number) => void;
+  onOpenBibleEntity?: (kind: BibleEntityKind, name: string) => void;
+  onCreateBibleEntity?: (kind: BibleEntityKind) => void;
+  onDeleteBibleEntity?: (kind: BibleEntityKind, name: string) => Promise<void>;
   onCreateFile: (relPath: string) => Promise<void>;
   onCreateChapter: (chapterNum: number) => Promise<void>;
+  onOpenChapterWizard?: (chapterNum: number, mode: 'new' | 'resume') => void;
   onRenameChapter?: (chapterNum: number, newTitle: string) => Promise<void>;
   onRenameEntry: (oldPath: string, newPath: string) => Promise<void>;
   onDeleteEntry: (relPath: string) => Promise<void>;
@@ -36,7 +46,7 @@ interface FileExplorerProps {
 function RagBadge({ status }: { status?: RagStatus }) {
   if (!status || status === 'untracked') return null;
   if (status === 'indexed') {
-    return (
+  return (
       <span
         title="Indexed in LanceDB Hybrid RAG"
         className="w-1.5 h-1.5 rounded-full shrink-0"
@@ -45,7 +55,7 @@ function RagBadge({ status }: { status?: RagStatus }) {
     );
   }
   if (status === 'omitted-free-tier') {
-    return (
+  return (
       <span
         title="Omitted from RAG on Free Tier (upgrade to Paid tier for custom lore & references)"
         className="text-[9px] px-1 rounded shrink-0 border"
@@ -67,32 +77,17 @@ function RagBadge({ status }: { status?: RagStatus }) {
   );
 }
 
-function filterNodes(nodes: WorkspaceFileNode[], query: string): WorkspaceFileNode[] {
-  if (!query) return nodes;
-  const q = query.toLowerCase();
-  const out: WorkspaceFileNode[] = [];
-  for (const node of nodes) {
-    if (node.type === 'file') {
-      if (node.name.toLowerCase().includes(q) || node.path.toLowerCase().includes(q)) {
-        out.push(node);
-      }
-    } else {
-      const children = filterNodes(node.children || [], query);
-      if (children.length > 0 || node.name.toLowerCase().includes(q)) {
-        out.push({ ...node, children });
-      }
-    }
-  }
-  return out;
-}
-
 export function FileExplorer({
   tree,
   activeFilePath,
   isPaid,
   onOpenFile,
+  onOpenBibleEntity,
+  onCreateBibleEntity,
+  onDeleteBibleEntity,
   onCreateFile,
   onCreateChapter,
+  onOpenChapterWizard,
   onRenameChapter,
   onRenameEntry,
   onDeleteEntry,
@@ -100,8 +95,13 @@ export function FileExplorer({
   onExportChapter,
   onTriggerCommand
 }: FileExplorerProps) {
-  const [search, setSearch] = useState('');
-  const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
+  const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({
+    condensed: true,
+    directives: true
+  });
+  const [expandedBibleTile, setExpandedBibleTile] = useState<string | null>(null);
+  const [bottomMaxPx, setBottomMaxPx] = useState<number | null>(null);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
   const [expandedChapters, setExpandedChapters] = useState<Record<number, boolean>>({ 1: true });
   const [creatingIn, setCreatingIn] = useState<string | null>(null);
@@ -120,29 +120,26 @@ export function FileExplorer({
   const toggleDir = (p: string) =>
     setExpandedDirs((prev) => ({ ...prev, [p]: !prev[p] }));
 
-  const filteredBible = useMemo(() => filterNodes(tree?.storyBible || [], search), [tree?.storyBible, search]);
-  const filteredCondensed = useMemo(() => filterNodes(tree?.condensed || [], search), [tree?.condensed, search]);
-  const filteredExports = useMemo(() => filterNodes(tree?.exports || [], search), [tree?.exports, search]);
+  const filteredBible = useMemo(
+    () =>
+      (tree?.storyBible || []).filter(
+        (n) => !(n.type === 'file' && (n.path === 'story-bible/characters.md' || n.path === 'story-bible/locations.md'))
+      ),
+    [tree?.storyBible]
+  );
 
-  const filteredDirectives = useMemo(() => {
-    const items = [
+  const filteredCharacters = useMemo(() => tree?.characters?.entries || [], [tree?.characters?.entries]);
+  const filteredLocations = useMemo(() => tree?.locations?.entries || [], [tree?.locations?.entries]);
+  const filteredCondensed = useMemo(() => tree?.condensed || [], [tree?.condensed]);
+  const filteredExports = useMemo(() => tree?.exports || [], [tree?.exports]);
+  const filteredDirectives = useMemo(
+    () => [
       ...(tree?.instructionsFile ? [tree.instructionsFile] : []),
       ...(tree?.authorTasteFile ? [tree.authorTasteFile] : [])
-    ];
-    return filterNodes(items, search);
-  }, [tree?.instructionsFile, tree?.authorTasteFile, search]);
-
-  const filteredChapters = useMemo(() => {
-    const chs = tree?.chapters || [];
-    if (!search.trim()) return chs;
-    const q = search.toLowerCase();
-    return chs.filter(
-      (c) =>
-        c.title.toLowerCase().includes(q) ||
-        c.dirName.toLowerCase().includes(q) ||
-        c.files.some((f) => f.name.toLowerCase().includes(q))
-    );
-  }, [tree?.chapters, search]);
+    ],
+    [tree?.instructionsFile, tree?.authorTasteFile]
+  );
+  const filteredChapters = useMemo(() => tree?.chapters || [], [tree?.chapters]);
 
   const handleConfirmCreate = async () => {
     if (submittingCreateRef.current) return;
@@ -205,6 +202,11 @@ export function FileExplorer({
   const handleAddChapter = async () => {
     const existingNums = (tree?.chapters || []).map((c) => c.num);
     const nextNum = existingNums.length > 0 ? Math.max(...existingNums) + 1 : 1;
+    if (onOpenChapterWizard) {
+      onOpenChapterWizard(nextNum, 'new');
+      setExpandedChapters((prev) => ({ ...prev, [nextNum]: true }));
+      return;
+    }
     try {
       await onCreateChapter(nextNum);
       setExpandedChapters((prev) => ({ ...prev, [nextNum]: true }));
@@ -230,8 +232,8 @@ export function FileExplorer({
   const renderFileNodes = (nodes: WorkspaceFileNode[], depth = 0) => {
     return nodes.map((node) => {
       if (node.type === 'dir') {
-        const isOpen = search.trim() ? true : (expandedDirs[node.path] ?? depth === 0);
-        return (
+        const isOpen = expandedDirs[node.path] ?? depth === 0;
+  return (
           <div key={node.path}>
             <div
               className="group flex items-center justify-between px-2 py-1 rounded cursor-pointer text-xs hover:bg-[var(--bg-hover)]"
@@ -303,7 +305,7 @@ export function FileExplorer({
       const isActive = activeFilePath === node.path;
       const isRenaming = renamingPath === node.path;
 
-      return (
+  return (
         <div
           key={node.path}
           onClick={() => !isRenaming && onOpenFile(node.path)}
@@ -393,10 +395,10 @@ export function FileExplorer({
   };
 
   const renderChapterCard = (ch: ChapterEntry) => {
-    const isExpanded = search.trim() ? true : (expandedChapters[ch.num] ?? ch.num === tree?.activeChapter);
+    const isExpanded = expandedChapters[ch.num] ?? ch.num === tree?.activeChapter;
     const isRenamingCh = renamingChapterNum === ch.num;
 
-    return (
+  return (
       <div key={ch.dirName} className="mb-1">
         <div
           onClick={() => {
@@ -435,6 +437,19 @@ export function FileExplorer({
                   ? `${ch.proseWords} ${ch.proseWords === 1 ? 'word' : 'words'}`
                   : `${ch.plannedBeats.length} ${ch.plannedBeats.length === 1 ? 'beat' : 'beats'}`}
               </span>
+              {onOpenChapterWizard && (
+                <button
+                  type="button"
+                  title={`Open Chapter ${ch.num} in Wizard`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenChapterWizard(ch.num, 'resume');
+                  }}
+                  className="hidden group-hover:inline-flex p-0.5 rounded hover:bg-[var(--bg-elevated)] hover:text-[var(--accent-hover)]"
+                >
+                  <Wand2 className="w-3 h-3" />
+                </button>
+              )}
               {onRenameChapter && (
                 <button
                   type="button"
@@ -484,77 +499,117 @@ export function FileExplorer({
     );
   };
 
+  const startBottomResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const container = splitContainerRef.current;
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    const minPx = 72;
+    const maxPx = Math.max(minPx, Math.floor(rect.height * 0.78));
+
+    const onMove = (moveEvent: MouseEvent) => {
+      const nextHeight = Math.max(minPx, Math.min(maxPx, Math.round(rect.bottom - moveEvent.clientY)));
+      setBottomMaxPx(nextHeight);
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+    document.body.style.cursor = 'row-resize';
+    document.body.style.userSelect = 'none';
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
   return (
     <aside
       className="h-full flex flex-col select-none border-r"
       style={{ background: 'var(--bg-panel)', borderColor: 'var(--border)' }}
     >
       {/* Explorer Header */}
-      <div className="px-3 py-2 border-b flex items-center justify-between gap-2" style={{ borderColor: 'var(--border)' }}>
+      <div className="px-3 py-2 border-b flex items-center justify-between gap-2 shrink-0" style={{ borderColor: 'var(--border)' }}>
         <span className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
           Novel Explorer
         </span>
       </div>
 
-      {/* Search */}
-      <div className="px-2 py-1.5 border-b" style={{ borderColor: 'var(--border)' }}>
-        <div
-          className="flex items-center gap-1.5 px-2 py-1 rounded border"
-          style={{ background: 'var(--bg-input)', borderColor: 'var(--border)' }}
-        >
-          <Search className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
-          <input
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Filter files & chapters…"
-            className="w-full bg-transparent text-xs outline-none"
-            style={{ color: 'var(--text-primary)' }}
-          />
-        </div>
-      </div>
-
-      {/* Tree Content */}
-      <div className="flex-1 overflow-y-auto px-1.5 py-2 space-y-3">
-        {/* Manuscript Chapters */}
-        <div>
-          <div className="flex items-center justify-between px-1.5 py-1">
-            <button
-              type="button"
-              onClick={() => toggleSection('chapters')}
-              className="flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              {collapsedSections.chapters ? <ChevronRight className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
-              <Layers className="w-3 h-3" style={{ color: 'var(--cyan)' }} />
-              <span>Manuscript</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleAddChapter}
-              title="Create Next Chapter"
-              className="p-0.5 rounded hover:bg-[var(--bg-hover)]"
-              style={{ color: 'var(--text-muted)' }}
-            >
-              <FolderPlus className="w-3 h-3" />
-            </button>
+      {/* Auto-Fit Bottom-Pinned Split: Manuscript fills space, Bottom Dock hugs content at bottom */}
+      <div ref={splitContainerRef} className="flex-1 min-h-0 flex flex-col overflow-hidden">
+        <div className="flex-1 min-h-0 overflow-y-auto px-1.5 py-2 space-y-3">
+          {/* Manuscript Chapters */}
+          <div>
+            <div className="flex items-center justify-between px-1.5 py-1">
+              <button
+                type="button"
+                onClick={() => toggleSection('chapters')}
+                className="flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                {collapsedSections.chapters ? <ChevronRight className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                <Layers className="w-3 h-3" style={{ color: 'var(--cyan)' }} />
+                <span>Manuscript</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleAddChapter}
+                title="Create Next Chapter"
+                className="p-0.5 rounded hover:bg-[var(--bg-hover)]"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                <FolderPlus className="w-3 h-3" />
+              </button>
+            </div>
+            {!collapsedSections.chapters && (
+              <div className="mt-0.5">
+                {filteredChapters.length > 0 ? (
+                  filteredChapters.map(renderChapterCard)
+                ) : (
+                  <div className="px-3 py-1.5 text-xs" style={{ color: 'var(--text-muted)' }}>
+                    No chapters yet. Click + or run <code>/plan 1</code>.
+                  </div>
+                )}
+              </div>
+            )}
           </div>
-          {!collapsedSections.chapters && (
-            <div className="mt-0.5">
-              {filteredChapters.length > 0 ? (
-                filteredChapters.map(renderChapterCard)
-              ) : search.trim() ? (
-                <div className="px-3 py-1.5 text-xs" style={{ color: 'var(--text-muted)' }}>
-                  No matching chapters.
-                </div>
-              ) : (
-                <div className="px-3 py-1.5 text-xs" style={{ color: 'var(--text-muted)' }}>
-                  No chapters yet. Click + or run <code>/plan 1</code>.
-                </div>
-              )}
+
+          {/* Exports */}
+          {filteredExports.length > 0 && (
+            <div>
+              <button
+                type="button"
+                onClick={() => toggleSection('exports')}
+                className="w-full flex items-center gap-1 px-1.5 py-1 text-[11px] font-semibold uppercase tracking-wider"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                {collapsedSections.exports ? <ChevronRight className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                <span>Exports</span>
+              </button>
+              {!collapsedSections.exports && <div className="mt-0.5">{renderFileNodes(filteredExports)}</div>}
             </div>
           )}
         </div>
 
+        {/* Drag handle (double-click resets to auto-fit height) */}
+        <div
+          onMouseDown={startBottomResize}
+          onDoubleClick={() => setBottomMaxPx(null)}
+          className="h-1.5 shrink-0 cursor-row-resize flex items-center justify-center transition-colors hover:bg-[var(--accent)]"
+          style={{ background: 'var(--border)' }}
+          title="Drag to resize (double-click to auto-fit content)"
+        >
+          <span className="w-8 h-0.5 rounded-full opacity-50" style={{ background: 'var(--text-muted)' }} />
+        </div>
+
+        {/* Bottom Dock: Hugs visible content snugly at the bottom, grows when expanded */}
+        <div
+          className="shrink-0 overflow-y-auto px-1.5 py-2 space-y-2"
+          style={{
+            background: 'var(--bg-panel)',
+            maxHeight: bottomMaxPx !== null ? `${bottomMaxPx}px` : '60%'
+          }}
+        >
         {/* Story Bible */}
         <div>
           <div className="flex items-center justify-between px-1.5 py-1">
@@ -607,9 +662,9 @@ export function FileExplorer({
           </div>
 
           {!collapsedSections.bible && (
-            <div className="mt-0.5">
+            <div className="mt-1 space-y-1.5 px-1">
               {creatingIn === 'story-bible' && (
-                <div className="px-3 py-1">
+                <div className="py-0.5">
                   <input
                     autoFocus
                     value={newName}
@@ -620,20 +675,318 @@ export function FileExplorer({
                     }}
                     onBlur={handleConfirmCreate}
                     placeholder="e.g. magic-system.md"
-                    className="w-full px-1.5 py-0.5 text-xs rounded border outline-none"
+                    className="w-full px-1.5 py-1 text-xs rounded border outline-none"
                     style={{ background: 'var(--bg-input)', borderColor: 'var(--accent)' }}
                   />
                 </div>
               )}
-              {filteredBible.length > 0 ? (
-                renderFileNodes(filteredBible)
-              ) : search.trim() ? (
-                <div className="px-3 py-1.5 text-xs" style={{ color: 'var(--text-muted)' }}>
-                  No matching Story Bible files.
+
+              {/* Compact 2x2 Grid (Single sleek row per tile) */}
+              <div className="grid grid-cols-2 gap-1">
+                {/* Characters Tile */}
+                <div
+                  onClick={() => setExpandedBibleTile((prev) => (prev === 'characters' ? null : 'characters'))}
+                  title="Characters (click to expand list)"
+                  className="group flex items-center justify-between gap-1 px-2 py-1.5 rounded-md border cursor-pointer transition-colors hover:bg-[var(--bg-hover)] min-w-0"
+                  style={{
+                    background: expandedBibleTile === 'characters' ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                    borderColor: expandedBibleTile === 'characters' ? 'var(--accent)' : 'var(--border)'
+                  }}
+                >
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <User className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-hover)' }} />
+                    <span className="text-[11px] font-medium truncate" style={{ color: 'var(--text-primary)' }}>
+                      Characters
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    <span className="text-[10px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                      {tree?.characters?.entries?.length || 0}
+                    </span>
+                    {onCreateBibleEntity && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onCreateBibleEntity('characters');
+                        }}
+                        title="Create New Character"
+                        className="p-0.5 rounded hover:bg-[var(--bg-panel)]"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
+                        <Plus className="w-3 h-3" />
+                      </button>
+                    )}
+                    <RagBadge status={tree?.characters?.ragStatus} />
+                  </div>
                 </div>
-              ) : (
-                <div className="px-3 py-2 text-xs space-y-1.5" style={{ color: 'var(--text-muted)' }}>
-                  <div>No Story Bible files yet.</div>
+
+                {/* Locations Tile */}
+                <div
+                  onClick={() => setExpandedBibleTile((prev) => (prev === 'locations' ? null : 'locations'))}
+                  title="Locations (click to expand list)"
+                  className="group flex items-center justify-between gap-1 px-2 py-1.5 rounded-md border cursor-pointer transition-colors hover:bg-[var(--bg-hover)] min-w-0"
+                  style={{
+                    background: expandedBibleTile === 'locations' ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                    borderColor: expandedBibleTile === 'locations' ? 'var(--accent)' : 'var(--border)'
+                  }}
+                >
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <MapPin className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--cyan)' }} />
+                    <span className="text-[11px] font-medium truncate" style={{ color: 'var(--text-primary)' }}>
+                      Locations
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    <span className="text-[10px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                      {tree?.locations?.entries?.length || 0}
+                    </span>
+                    {onCreateBibleEntity && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onCreateBibleEntity('locations');
+                        }}
+                        title="Create New Location"
+                        className="p-0.5 rounded hover:bg-[var(--bg-panel)]"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
+                        <Plus className="w-3 h-3" />
+                      </button>
+                    )}
+                    <RagBadge status={tree?.locations?.ragStatus} />
+                  </div>
+                </div>
+
+                {/* Plot Overview, World & Lore, and any extra Story Bible files/folders */}
+                {[...filteredBible]
+                  .sort((a, b) => {
+                    const rank = (n: WorkspaceFileNode) => {
+                      if (n.path === 'story-bible/plot-overview.md') return 0;
+                      if (n.path === 'story-bible/world-and-lore.md') return 1;
+                      return n.type === 'file' ? 2 : 3;
+                    };
+                    return rank(a) - rank(b);
+                  })
+                  .map((node) => {
+                    const isPlot = node.path === 'story-bible/plot-overview.md';
+                    const isWorld = node.path === 'story-bible/world-and-lore.md';
+                    const isDir = node.type === 'dir';
+                    const isActive = isDir
+                      ? expandedBibleTile === node.path
+                      : activeFilePath === node.path;
+
+                    const displayLabel = isPlot
+                      ? 'Plot Overview'
+                      : isWorld
+                        ? 'World & Lore'
+                        : node.name
+                            .replace(/\.(md|txt)$/i, '')
+                            .replace(/[-_]+/g, ' ')
+                            .replace(/\b\w/g, (c) => c.toUpperCase());
+
+                    const TileIcon = isPlot
+                      ? Route
+                      : isWorld
+                        ? Globe
+                        : isDir
+                          ? (isActive ? FolderOpen : Folder)
+                          : FileText;
+                    const iconColor = isPlot
+                      ? 'var(--success)'
+                      : isWorld
+                        ? 'var(--accent-hover)'
+                        : isDir
+                          ? '#fbbf24'
+                          : 'var(--text-secondary)';
+
+  return (
+                      <div
+                        key={node.path}
+                        onClick={() => {
+                          if (isDir) {
+                            setExpandedBibleTile((prev) => (prev === node.path ? null : node.path));
+                          } else {
+                            onOpenFile(node.path);
+                          }
+                        }}
+                        title={`${displayLabel} (${node.path}${node.wordCount ? ` · ${node.wordCount}w` : ''})`}
+                        className="group flex items-center justify-between gap-1 px-2 py-1.5 rounded-md border cursor-pointer transition-colors hover:bg-[var(--bg-hover)] min-w-0"
+                        style={{
+                          background: isActive ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                          borderColor: isActive ? 'var(--accent)' : 'var(--border)'
+                        }}
+                      >
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <TileIcon className="w-3.5 h-3.5 shrink-0" style={{ color: iconColor }} />
+                          <span className="text-[11px] font-medium truncate" style={{ color: 'var(--text-primary)' }}>
+                            {displayLabel}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          {isDir ? (
+                            <span className="text-[10px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                              {node.children?.length || 0}
+                            </span>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                title={`Delete ${node.name} (with backup)`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleDelete(node.path);
+                                }}
+                                className="hidden group-hover:inline-flex p-0.5 rounded hover:bg-[var(--bg-panel)] hover:text-red-400"
+                              >
+                                <Trash2 className="w-2.5 h-2.5" />
+                              </button>
+                              <RagBadge status={node.ragStatus} />
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+              </div>
+
+              {/* Expanded Drawer for Characters / Locations / Story Bible Folder */}
+              {expandedBibleTile === 'characters' && (
+                <div
+                  className="rounded-lg border p-1 space-y-0.5 max-h-40 overflow-y-auto"
+                  style={{ background: 'var(--bg-input)', borderColor: 'var(--border)' }}
+                >
+                  {filteredCharacters.length > 0 ? (
+                    filteredCharacters.map((entry) => {
+                      const entityKey = `story-bible/characters.md#${entry.name}`;
+                      const isActive = activeFilePath === entityKey;
+  return (
+                        <div
+                          key={entry.id}
+                          onClick={() => onOpenBibleEntity?.('characters', entry.name)}
+                          className="group flex items-center justify-between px-2 py-1 rounded cursor-pointer text-xs transition-colors"
+                          style={{
+                            background: isActive ? 'var(--accent-soft)' : 'transparent',
+                            color: isActive ? 'var(--text-primary)' : 'var(--text-secondary)'
+                          }}
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                            <User className="w-3 h-3 shrink-0" style={{ color: isActive ? 'var(--accent-hover)' : 'var(--text-muted)' }} />
+                            <span className="truncate">{entry.name}</span>
+                          </div>
+                          <div className="flex items-center gap-1.5 ml-1 shrink-0">
+                            <span className="text-[10px] tabular-nums group-hover:hidden" style={{ color: 'var(--text-muted)' }}>
+                              {entry.wordCount}w
+                            </span>
+                            {onDeleteBibleEntity && (
+                              <button
+                                type="button"
+                                title={`Delete ${entry.name} (with backup)`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (window.confirm(`Delete character "${entry.name}" from characters.md?\nA safety backup will be saved first.`)) {
+                                    onDeleteBibleEntity('characters', entry.name).catch((err) =>
+                                      window.alert(err?.message || 'Delete failed')
+                                    );
+                                  }
+                                }}
+                                className="hidden group-hover:inline-flex p-0.5 rounded hover:bg-[var(--bg-hover)] hover:text-red-400"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  ) : (
+                    <div className="px-2 py-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      No characters yet — click + on Characters.
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {expandedBibleTile === 'locations' && (
+                <div
+                  className="rounded-lg border p-1 space-y-0.5 max-h-40 overflow-y-auto"
+                  style={{ background: 'var(--bg-input)', borderColor: 'var(--border)' }}
+                >
+                  {filteredLocations.length > 0 ? (
+                    filteredLocations.map((entry) => {
+                      const entityKey = `story-bible/locations.md#${entry.name}`;
+                      const isActive = activeFilePath === entityKey;
+  return (
+                        <div
+                          key={entry.id}
+                          onClick={() => onOpenBibleEntity?.('locations', entry.name)}
+                          className="group flex items-center justify-between px-2 py-1 rounded cursor-pointer text-xs transition-colors"
+                          style={{
+                            background: isActive ? 'var(--accent-soft)' : 'transparent',
+                            color: isActive ? 'var(--text-primary)' : 'var(--text-secondary)'
+                          }}
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                            <MapPin className="w-3 h-3 shrink-0" style={{ color: isActive ? 'var(--cyan)' : 'var(--text-muted)' }} />
+                            <span className="truncate">{entry.name}</span>
+                          </div>
+                          <div className="flex items-center gap-1.5 ml-1 shrink-0">
+                            <span className="text-[10px] tabular-nums group-hover:hidden" style={{ color: 'var(--text-muted)' }}>
+                              {entry.wordCount}w
+                            </span>
+                            {onDeleteBibleEntity && (
+                              <button
+                                type="button"
+                                title={`Delete ${entry.name} (with backup)`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (window.confirm(`Delete location "${entry.name}" from locations.md?\nA safety backup will be saved first.`)) {
+                                    onDeleteBibleEntity('locations', entry.name).catch((err) =>
+                                      window.alert(err?.message || 'Delete failed')
+                                    );
+                                  }
+                                }}
+                                className="hidden group-hover:inline-flex p-0.5 rounded hover:bg-[var(--bg-hover)] hover:text-red-400"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  ) : (
+                    <div className="px-2 py-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      No locations yet — click + on Locations.
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {expandedBibleTile &&
+                expandedBibleTile !== 'characters' &&
+                expandedBibleTile !== 'locations' && (() => {
+                  const dirNode = filteredBible.find((n) => n.type === 'dir' && n.path === expandedBibleTile);
+                  if (!dirNode) return null;
+  return (
+                    <div
+                      className="rounded-lg border p-1 space-y-0.5 max-h-40 overflow-y-auto"
+                      style={{ background: 'var(--bg-input)', borderColor: 'var(--border)' }}
+                    >
+                      {dirNode.children && dirNode.children.length > 0 ? (
+                        renderFileNodes(dirNode.children, 0)
+                      ) : (
+                        <div className="px-2 py-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                          Empty folder.
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
+              {!(tree?.characters?.exists || tree?.locations?.exists) && filteredBible.length === 0 && (
+                <div className="px-1 pt-0.5 text-xs">
                   <button
                     type="button"
                     onClick={() => onTriggerCommand('/init')}
@@ -648,7 +1001,7 @@ export function FileExplorer({
           )}
         </div>
 
-        {/* Condensed Horizon */}
+        {/* Memory (formerly Condensed Horizon) */}
         <div>
           <button
             type="button"
@@ -658,16 +1011,12 @@ export function FileExplorer({
           >
             {collapsedSections.condensed ? <ChevronRight className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
             <Database className="w-3 h-3" style={{ color: 'var(--success)' }} />
-            <span>Condensed Horizon</span>
+            <span>Memory</span>
           </button>
           {!collapsedSections.condensed && (
             <div className="mt-0.5">
               {filteredCondensed.length > 0 ? (
                 renderFileNodes(filteredCondensed)
-              ) : search.trim() ? (
-                <div className="px-3 py-1 text-xs" style={{ color: 'var(--text-muted)' }}>
-                  No matching condensed files.
-                </div>
               ) : (
                 <div className="px-3 py-1 text-xs" style={{ color: 'var(--text-muted)' }}>
                   Generated automatically during /plan and /write.
@@ -680,28 +1029,22 @@ export function FileExplorer({
         {/* Prose Directives */}
         {filteredDirectives.length > 0 && (
           <div>
-            <div className="px-1.5 py-1 text-[11px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
-              Prose Directives
-            </div>
-            {renderFileNodes(filteredDirectives)}
-          </div>
-        )}
-
-        {/* Exports */}
-        {filteredExports.length > 0 && (
-          <div>
             <button
               type="button"
-              onClick={() => toggleSection('exports')}
+              onClick={() => toggleSection('directives')}
               className="w-full flex items-center gap-1 px-1.5 py-1 text-[11px] font-semibold uppercase tracking-wider"
               style={{ color: 'var(--text-secondary)' }}
             >
-              {collapsedSections.exports ? <ChevronRight className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
-              <span>Exports</span>
+              {collapsedSections.directives ? <ChevronRight className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+              <Feather className="w-3 h-3" style={{ color: 'var(--accent-hover)' }} />
+              <span>Prose Directives</span>
             </button>
-            {!collapsedSections.exports && <div className="mt-0.5">{renderFileNodes(filteredExports)}</div>}
+            {!collapsedSections.directives && (
+              <div className="mt-0.5">{renderFileNodes(filteredDirectives)}</div>
+            )}
           </div>
         )}
+        </div>
       </div>
     </aside>
   );

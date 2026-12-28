@@ -84,6 +84,7 @@ interface EditorPaneProps {
   onSubmitSpecialTab: (tab: OpenTab, submitted: boolean) => void;
   onSelectionChange: (selection: EditorContextSelection | null) => void;
   onTriggerCommand: (cmd: string) => void;
+  onOpenFullFile?: (relPath: string) => void;
   onInlineAssist?: (
     payload: InlineAssistRequest,
     onProgress?: (evt: InlineAssistProgressEvent) => void,
@@ -96,7 +97,7 @@ interface EditorPaneProps {
   ) => Promise<void>;
   onAuditCritic?: (payload: { path: string; beatNum: number; content: string }) => Promise<CriticAuditResponse>;
   onRunButterfly?: (payload: { chapterNum: number; beatNum: number; fileType: 'chapter' | 'plan'; content: string }) => void;
-  pendingJumpBeat?: { path: string; beatNum: number } | null;
+  pendingJumpBeat?: { path: string; beatNum?: number; line?: number } | null;
   onHandledJump?: () => void;
 }
 
@@ -118,6 +119,7 @@ export function EditorPane({
   onSubmitSpecialTab,
   onSelectionChange,
   onTriggerCommand,
+  onOpenFullFile,
   onInlineAssist,
   onCommitInlineAssist,
   onAuditCritic,
@@ -158,18 +160,28 @@ export function EditorPane({
   useEffect(() => {
     if (!activeTab || !pendingJumpBeat) return;
     if (activeTab.path !== pendingJumpBeat.path) return;
-    setSelectedBeatByTab((prev) => ({ ...prev, [activeTab.id]: pendingJumpBeat.beatNum }));
-    if (activeTab.viewMode === 'preview') {
-      queuedBeatRef.current = pendingJumpBeat.beatNum;
-      onChangeTabViewMode(activeTab.id, 'inline');
-      onHandledJump?.();
-      return;
+    if (pendingJumpBeat.beatNum !== undefined) {
+      setSelectedBeatByTab((prev) => ({ ...prev, [activeTab.id]: pendingJumpBeat.beatNum! }));
     }
-    const regex = activeTab.fileKind === 'plan'
-      ? new RegExp(`^###\\s+Beat\\s+${pendingJumpBeat.beatNum}\\b`, 'm')
-      : new RegExp(`<!--\\s*BEAT\\s+${pendingJumpBeat.beatNum}\\s*-->`, 'm');
+    if (activeTab.viewMode === 'preview') {
+      if (pendingJumpBeat.beatNum !== undefined) {
+        queuedBeatRef.current = pendingJumpBeat.beatNum;
+      }
+      onChangeTabViewMode(activeTab.id, 'inline');
+      if (pendingJumpBeat.line === undefined) {
+        onHandledJump?.();
+        return;
+      }
+    }
     const timer = setTimeout(() => {
-      cmRef.current?.scrollToPattern(regex);
+      if (pendingJumpBeat.line !== undefined) {
+        cmRef.current?.scrollToLine(pendingJumpBeat.line);
+      } else if (pendingJumpBeat.beatNum !== undefined) {
+        const regex = activeTab.fileKind === 'plan'
+          ? new RegExp(`^###\\s+Beat\\s+${pendingJumpBeat.beatNum}\\b`, 'm')
+          : new RegExp(`<!--\\s*BEAT\\s+${pendingJumpBeat.beatNum}\\s*-->`, 'm');
+        cmRef.current?.scrollToPattern(regex);
+      }
       onHandledJump?.();
     }, 60);
     return () => clearTimeout(timer);
@@ -480,6 +492,19 @@ export function EditorPane({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0 flex-nowrap">
+            {activeTab.bibleEntity && onOpenFullFile && (
+              <button
+                type="button"
+                onClick={() => onOpenFullFile(activeTab.bibleEntity!.filePath)}
+                title={`Open full ${activeTab.bibleEntity.filePath}`}
+                className="flex items-center gap-1 px-2 py-1 rounded border text-[11px] hover:bg-[var(--bg-hover)] whitespace-nowrap"
+                style={{ borderColor: 'var(--border)', color: 'var(--text-secondary)' }}
+              >
+                <FileText className="w-3 h-3" />
+                <span className="hidden sm:inline">Open full file</span>
+              </button>
+            )}
+
             {isMarkdownTab && (
               <div
                 className="flex items-center rounded border p-0.5 shrink-0"

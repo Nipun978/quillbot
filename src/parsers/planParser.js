@@ -295,6 +295,48 @@ export function updateBeatInPlan(planContent = '', targetBeatNum, newBeatBlock =
     : `${preamble}\n\n${beatsText}\n`;
 }
 
+function parseOptionLine(rawLine = '') {
+  const cleaned = String(rawLine || '')
+    .trim()
+    .replace(/^[-*]\s*/, '')
+    .replace(/^\*{0,2}Option(?:\s+\d+)?(?:\s*\(Recommended\))?\s*:\*{0,2}\s*/i, (m) => (
+      /\(recommended\)/i.test(m) ? '(Recommended) ' : ''
+    ))
+    .replace(/^\d+[.)]\s*/, '')
+    .trim();
+  if (!cleaned) return null;
+  const recommended = /\(\s*recommended\s*\)/i.test(cleaned);
+  const label = cleaned
+    .replace(/\*{0,2}\(\s*recommended\s*\)\*{0,2}\s*:?\s*/ig, '')
+    .replace(/^\*{1,2}|\*{1,2}$/g, '')
+    .replace(/^[-–—:]\s*/, '')
+    .trim();
+  if (!label) return null;
+  return { label, recommended };
+}
+
+function normalizeParsedOptions(rawOptions = []) {
+  const out = [];
+  const seen = new Set();
+  for (const opt of rawOptions) {
+    if (!opt || !opt.label) continue;
+    const key = opt.label.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ label: opt.label, recommended: Boolean(opt.recommended) });
+  }
+  // Ensure at most one (Recommended) — if any exists, put it first; otherwise keep order
+  const recIdx = out.findIndex((o) => o.recommended);
+  if (recIdx > 0) {
+    const [rec] = out.splice(recIdx, 1);
+    out.unshift(rec);
+  }
+  for (let i = 1; i < out.length; i++) {
+    out[i].recommended = false;
+  }
+  return out.slice(0, 4);
+}
+
 export function parseClarificationQuestions(markdown = '') {
   const text = String(markdown || '').trim();
   if (!text) return { header: '', items: [] };
@@ -318,14 +360,17 @@ export function parseClarificationQuestions(markdown = '') {
     const lines = body.split(/\r?\n/);
     let current = null;
     let inAnswer = false;
+    let inOptions = false;
 
     const flushCurrent = () => {
       if (current && current.question) {
         current.answer = current.answer.trim();
+        current.options = normalizeParsedOptions(current.options || []);
         items.push(current);
       }
       current = null;
       inAnswer = false;
+      inOptions = false;
     };
 
     for (const line of lines) {
@@ -338,6 +383,7 @@ export function parseClarificationQuestions(markdown = '') {
           beatTitle,
           qLabel: qMatch[1].trim(),
           question: qMatch[2].replace(/^\*{1,2}|\*{1,2}$/g, '').trim(),
+          options: [],
           answer: ''
         };
         continue;
@@ -345,13 +391,35 @@ export function parseClarificationQuestions(markdown = '') {
 
       if (!current) continue;
 
+      if (/^\s*[-*]?\s*\*{0,2}Options\s*:\*{0,2}\s*$/i.test(line)) {
+        inOptions = true;
+        inAnswer = false;
+        continue;
+      }
+
+      const inlineOptMatch = line.match(/^\s*[-*]\s*\*{0,2}Option(?:\s+\d+)?(?:\s*\(Recommended\))?\s*:\*{0,2}\s*(.+)$/i);
+      if (inlineOptMatch) {
+        inOptions = true;
+        inAnswer = false;
+        const parsedOpt = parseOptionLine(line);
+        if (parsedOpt) current.options.push(parsedOpt);
+        continue;
+      }
+
       const ansMatch = line.match(/^\s*\*{0,2}Answer\s*:\*{0,2}\s*(.*)$/i);
       if (ansMatch) {
         inAnswer = true;
+        inOptions = false;
         const ansPart = ansMatch[1].replace(/^\*{1,2}/, '').trim();
         if (ansPart) {
           current.answer = current.answer ? `${current.answer}\n${ansPart}` : ansPart;
         }
+        continue;
+      }
+
+      if (inOptions && /^\s*(?:[-*]|\d+[.)])\s+/.test(line)) {
+        const parsedOpt = parseOptionLine(line);
+        if (parsedOpt) current.options.push(parsedOpt);
         continue;
       }
 
@@ -389,6 +457,101 @@ export function serializeClarificationQuestions(items = [], headerTitle = '') {
     return `### Beat ${b.beatNum}: ${b.beatTitle}\n${qLines.join('\n')}`;
   });
 
+  const titleLine = headerTitle ? `${headerTitle.trim()}\n\n` : '';
+  return `${titleLine}${sections.join('\n\n')}\n`;
+}
+
+/**
+ * Parses Story Bible /init clarification markdown emitted by GENERATE_INIT_QUESTIONS_SYSTEM_PROMPT:
+ * ### Question 1: [Short Title]
+ * **Question:** [Text]
+ * **Options:**
+ * - (Recommended) [...]
+ * **Author Answer:** [Optional answer]
+ */
+export function parseInitClarificationQuestions(markdown = '') {
+  const text = String(markdown || '').trim();
+  if (!text) return { header: '', items: [] };
+
+  const qHeadingRegex = /^###\s*Question\s+(\d+)\s*(?::|\-|–|—)?\s*(.*)$/gim;
+  const matches = [...text.matchAll(qHeadingRegex)];
+  if (matches.length === 0) {
+    return { header: text, items: [] };
+  }
+
+  const header = text.slice(0, matches[0].index).trim();
+  const items = [];
+
+  for (let i = 0; i < matches.length; i++) {
+    const qNum = parseInt(matches[i][1], 10);
+    const title = (matches[i][2] || `Question ${qNum}`).trim();
+    const blockStart = matches[i].index + matches[i][0].length;
+    const blockEnd = i < matches.length - 1 ? matches[i + 1].index : text.length;
+    const body = text.slice(blockStart, blockEnd).trim();
+
+    let question = '';
+    let answer = '';
+    const options = [];
+    const lines = body.split(/\r?\n/);
+    let mode = 'none';
+
+    for (const line of lines) {
+      const qMatch = line.match(/^\s*\*{0,2}Question\s*:\*{0,2}\s*(.*)$/i);
+      if (qMatch) {
+        mode = 'question';
+        const rest = qMatch[1].replace(/^\*{1,2}/, '').trim();
+        if (rest) question = question ? `${question}\n${rest}` : rest;
+        continue;
+      }
+      if (/^\s*\*{0,2}Options\s*:\*{0,2}\s*$/i.test(line)) {
+        mode = 'options';
+        continue;
+      }
+      const aMatch = line.match(/^\s*\*{0,2}(?:Author\s+)?Answer\s*:\*{0,2}\s*(.*)$/i);
+      if (aMatch) {
+        mode = 'answer';
+        const rest = aMatch[1].replace(/^\*{1,2}/, '').trim();
+        if (rest) answer = answer ? `${answer}\n${rest}` : rest;
+        continue;
+      }
+      if (line.trim()) {
+        if (mode === 'options' && /^\s*(?:[-*]|\d+[.)])\s+/.test(line)) {
+          const parsedOpt = parseOptionLine(line);
+          if (parsedOpt) options.push(parsedOpt);
+        } else if (mode === 'answer') {
+          answer = answer ? `${answer}\n${line.trim()}` : line.trim();
+        } else if (mode === 'question' || mode === 'none') {
+          question = question ? `${question}\n${line.trim()}` : line.trim();
+        }
+      }
+    }
+
+    if (question) {
+      items.push({
+        id: `init-q${qNum}`,
+        index: i,
+        qNum,
+        qLabel: `Q${qNum}`,
+        title,
+        question: question.trim(),
+        options: normalizeParsedOptions(options),
+        answer: answer.trim()
+      });
+    }
+  }
+
+  return { header, items };
+}
+
+export function serializeInitClarificationQuestions(items = [], headerTitle = '') {
+  if (!Array.isArray(items) || items.length === 0) return '';
+  const sections = items.map((item, idx) => {
+    const qNum = item.qNum || idx + 1;
+    const title = (item.title || `Question ${qNum}`).trim();
+    const qText = String(item.question || '').trim();
+    const aText = String(item.answer || '').trim();
+    return `### Question ${qNum}: ${title}\n**Question:** ${qText}\n**Author Answer:** ${aText}`;
+  });
   const titleLine = headerTitle ? `${headerTitle.trim()}\n\n` : '';
   return `${titleLine}${sections.join('\n\n')}\n`;
 }
