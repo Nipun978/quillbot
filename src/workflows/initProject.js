@@ -8,6 +8,7 @@ import {
   INIT_LOCATIONS_SYSTEM_PROMPT,
   INIT_WORLD_LORE_SYSTEM_PROMPT,
   GENERATE_INIT_QUESTIONS_SYSTEM_PROMPT,
+  INIT_CONSISTENCY_AUDIT_SYSTEM_PROMPT,
   buildCreativityDirective
 } from '../llm/prompts.js';
 import { createSpinner, printMarkdown } from '../ui/renderer.js';
@@ -719,6 +720,46 @@ ${authorClarifications ? `\n<author_clarifications>\n${authorClarifications}\n</
     cwd
   });
   if (worldRes.aborted) return;
+
+  // STEP 4b: Lightweight cross-file Story Bible consistency audit
+  if (config.groqApiKey && typeof groqClient?.jsonCompletion === 'function') {
+    const auditSpinner = activeUi.spinner('Auditing cross-file Story Bible consistency...').start();
+    try {
+      const auditRes = await groqClient.jsonCompletion({
+        model: 'small',
+        messages: [
+          { role: 'system', content: INIT_CONSISTENCY_AUDIT_SYSTEM_PROMPT },
+          {
+            role: 'user',
+            content: `AUTHOR SYNOPSIS:\n${synopsis.trim()}\n\n--- plot-overview.md ---\n${overviewRes.content.slice(0, 2600)}\n\n--- characters.md ---\n${charactersRes.content.slice(0, 2600)}\n\n--- locations.md ---\n${locationsRes.content.slice(0, 1800)}\n\n--- world-and-lore.md ---\n${worldRes.content.slice(0, 2400)}`
+          }
+        ],
+        temperature: 0.1,
+        maxTokens: 1024,
+        reasoningEffort: 'low',
+        sessionId: 'init_consistency_audit',
+        workflow: 'INIT_CONSISTENCY_AUDIT'
+      });
+      const auditIssues = Array.isArray(auditRes?.issues) ? auditRes.issues.filter((i) => i && i.description) : [];
+      if (auditIssues.length === 0) {
+        auditSpinner.succeed('Cross-file Story Bible consistency check passed.');
+      } else {
+        auditSpinner.warn(`Cross-file audit flagged ${auditIssues.length} potential contradiction(s).`);
+        activeUi.emitMeta('critic_report', {
+          kind: 'bible_consistency',
+          passed: false,
+          severity: auditIssues.some((i) => i.severity === 'major') ? 'major' : 'minor',
+          issues: auditIssues
+        });
+        const formatted = auditIssues
+          .map((iss, i) => `  ${i + 1}. [${(iss.severity || 'minor').toUpperCase()}] (${(iss.files || []).join(', ')}) ${iss.description}${iss.fixSuggestion ? ` → Fix: ${iss.fixSuggestion}` : ''}`)
+          .join('\n');
+        activeUi.notify('warn', `\n⚠ Story Bible cross-file consistency warnings:\n${formatted}\n  Review or edit the flagged files in story-bible/ before planning Chapter 1.\n`);
+      }
+    } catch (err) {
+      auditSpinner.warn(`Cross-file consistency audit skipped: ${err.message}`);
+    }
+  }
 
   // STEP 5: Finalize and Index
   const storySoFarPath = path.join(cwd, '.condensed', 'story-so-far.md');

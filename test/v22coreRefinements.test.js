@@ -733,7 +733,7 @@ test('6. Exact categorized author changes: last-3 cap, retry-feedback exclusion,
     assert.doesNotMatch(planningCtx.xml, /Rain ticked against the tin awning/);
 
     // Verify system prompts enforce mirroring <learned_author_taste> cleanly
-    assert.match(WRITE_BEAT_SYSTEM_PROMPT, /actively mirror the author's demonstrated voice, dialogue cadence, imagery restraint/i);
+    assert.match(WRITE_BEAT_SYSTEM_PROMPT, /mirror demonstrated voice, dialogue cadence, imagery density/i);
     assert.match(PLAN_CHAPTER_SYSTEM_PROMPT, /scoped strictly to Planning Taste/i);
     assert.equal(extractProfileSection(savedTasteDoc, 'planning').includes('Number every step'), true);
     assert.equal(extractRecentExactChanges(savedTasteDoc, 'writing', 3).length, 3);
@@ -960,9 +960,9 @@ test('8. GroqClient.jsonCompletion & runContinuityCritic recover from 400 json_v
     assert.equal(criticRes.passed, true);
     assert.equal(requests.length, 2);
     assert.deepEqual(requests[0].response_format, { type: 'json_object' });
-    assert.equal(requests[0].max_tokens, 4096);
+    assert.equal(requests[0].max_tokens, 2048);
     assert.equal(requests[1].response_format, undefined);
-    assert.ok(requests[1].max_tokens >= 4096);
+    assert.ok(requests[1].max_tokens >= 2048);
 
     // Scenario B: 400 json_validate_failed with fenced JSON in failed_generation -> salvaged directly in 1 attempt
     scenario = 'fenced_failed_gen';

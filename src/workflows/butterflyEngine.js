@@ -254,6 +254,84 @@ export async function saveButterflyReport(cwd, reportParams) {
   return { relativePath, fileName, markdown };
 }
 
+export function extractEditSignals(beforeContent = '', afterContent = '') {
+  const before = String(beforeContent || '');
+  const after = String(afterContent || '');
+
+  const extractSet = (text, regex) => {
+    const out = new Set();
+    let m;
+    while ((m = regex.exec(text)) !== null) {
+      out.add((m[1] ?? m[0]).trim());
+    }
+    return out;
+  };
+  const diffAdded = (bSet, aSet) => [...aSet].filter((x) => !bSet.has(x));
+
+  const numberWordsRe = /\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|twenty|hundred)\b/gi;
+  const properNounRe = /\b([A-Z][a-zA-Z'-]{2,})\b/g;
+  const ownershipRe = /\b(owned|own|owns|rented|rent|rents|hired|borrowed|bought|purchased|sold|married|widow|widower|single|dead|died|killed|blind|paralyzed|exiled|impure)\b/gi;
+  const quoteRe = /"([^"\n]{3,140})"|“([^”\n]{3,140})”/g;
+  const revealRe = /\b(?:my name is|i am|told (?:him|her) (?:his|her|she was|he was)|she was|he was)\s+([^.,;!\n]{2,60})/gi;
+
+  const addedNumbers = diffAdded(
+    extractSet(before.toLowerCase(), numberWordsRe),
+    extractSet(after.toLowerCase(), numberWordsRe)
+  ).slice(0, 12);
+  const addedNames = diffAdded(
+    extractSet(before, properNounRe),
+    extractSet(after, properNounRe)
+  ).filter((w) => !STOP_WORDS.has(w.toLowerCase())).slice(0, 12);
+  const addedStates = diffAdded(
+    extractSet(before.toLowerCase(), ownershipRe),
+    extractSet(after.toLowerCase(), ownershipRe)
+  ).slice(0, 12);
+  const addedQuotes = diffAdded(
+    extractSet(before, quoteRe),
+    extractSet(after, quoteRe)
+  ).slice(0, 6);
+  const addedReveals = diffAdded(
+    extractSet(before, revealRe),
+    extractSet(after, revealRe)
+  ).slice(0, 6);
+
+  const lines = [];
+  if (addedNumbers.length) lines.push(`- Added/changed numbers (note: day-to-day counts differ normally): ${addedNumbers.join(', ')}`);
+  if (addedNames.length) lines.push(`- Newly introduced capitalized terms/names: ${addedNames.join(', ')}`);
+  if (addedStates.length) lines.push(`- Added/changed ownership, status, or condition terms: ${addedStates.join(', ')}`);
+  if (addedReveals.length) lines.push(`- Possible identity/backstory reveals added: ${addedReveals.map((r) => `"${r}"`).join('; ')}`);
+  if (addedQuotes.length) lines.push(`- Added/changed dialogue quotes: ${addedQuotes.map((q) => `"${q}"`).join('; ')}`);
+
+  return {
+    addedNumbers,
+    addedNames,
+    addedStates,
+    addedReveals,
+    addedQuotes,
+    formatted: lines.join('\n')
+  };
+}
+
+async function loadDirectBibleFallback(cwd, editTokens = new Set()) {
+  const sections = [];
+  for (const fileName of ['characters.md', 'plot-overview.md']) {
+    try {
+      const raw = await fs.readFile(path.join(cwd, 'story-bible', fileName), 'utf8');
+      const blocks = raw.split(/\n(?=##\s+)/).map((b) => b.trim()).filter(Boolean);
+      const scored = blocks
+        .map((b) => ({ b, score: scoreOverlap(b, editTokens) }))
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 2);
+      const picked = scored.length > 0 ? scored.map((x) => x.b) : blocks.slice(0, 1);
+      if (picked.length > 0) {
+        sections.push(`[story-bible/${fileName}]\n${picked.join('\n\n').slice(0, 900)}`);
+      }
+    } catch {}
+  }
+  return sections.join('\n\n').slice(0, 1800);
+}
+
 /**
  * Runs a batched outward-ripple Butterfly Engine continuity check using .condensed/ data.
  * Uses 1–3 small-model calls total and skips unrelated distant chapters deterministically.
@@ -337,7 +415,7 @@ export async function runButterflyCheck({
     storySoFar = (await fs.readFile(path.join(cwd, '.condensed', 'story-so-far.md'), 'utf8')).trim().slice(0, 1500);
   } catch {}
 
-  // Optional compact Tier 1 Story Bible canon matching edited entities
+  // Optional compact Tier 1 Story Bible canon matching edited entities (with direct-file fallback)
   let bibleSnippet = '';
   if (vectorStore && embedder && typeof embedder.embedQuery === 'function' && typeof vectorStore.hybridSearch === 'function') {
     try {
@@ -354,10 +432,15 @@ export async function runButterflyCheck({
           authorityTiers: [1],
           isPaid
         });
-        bibleSnippet = hits.slice(0, 3).map((h) => `[${h.source_path}] ${String(h.text || '').slice(0, 300)}`).join('\n\n');
+        bibleSnippet = hits.slice(0, 3).map((h) => `[${h.source_path}] ${String(h.text || '').slice(0, 350)}`).join('\n\n');
       }
     } catch {}
   }
+  if (!bibleSnippet) {
+    bibleSnippet = await loadDirectBibleFallback(cwd, editTokens);
+  }
+
+  const editSignals = beforeContent ? extractEditSignals(beforeContent, targetAfter) : { formatted: '' };
 
   const smallModel = groqClient?.resolveModel?.('small') || config?.models?.small || 'openai/gpt-oss-20b';
   const collected = [];
@@ -411,10 +494,10 @@ export async function runButterflyCheck({
     const userPrompt = `EDITED BEAT: Chapter ${chNum}, Beat ${bNum} (${fileType}.md)
 ${editSummary}
 
-${storySoFar ? `STORY SO FAR (Macro Context):\n${storySoFar}\n\n` : ''}${bibleSnippet ? `RELEVANT STORY BIBLE CANON:\n${bibleSnippet}\n\n` : ''}TARGET WAVE TO CHECK (${wave.name}):
+${editSignals.formatted ? `<structured_edit_signals>\n${editSignals.formatted}\n</structured_edit_signals>\n\n` : ''}${storySoFar ? `STORY SO FAR (Macro Context):\n${storySoFar}\n\n` : ''}${bibleSnippet ? `RELEVANT STORY BIBLE CANON:\n${bibleSnippet}\n\n` : ''}TARGET WAVE TO CHECK (${wave.name}):
 ${itemsBlock}
 
-Identify ONLY genuine factual/causal/state ripple conflicts caused by the edited beat against the target wave above.`;
+Identify ONLY genuine factual/causal/state ripple conflicts (premature reveals, ownership/status flips, backstory contradictions, injury/fate mismatches) caused by the edited beat against the target wave or Story Bible canon. Do NOT flag different counts on different days.`;
 
     try {
       const parsed = await groqClient.jsonCompletion({

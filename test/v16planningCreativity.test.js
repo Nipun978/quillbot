@@ -32,13 +32,13 @@ test('1. Planning Mode Locked to Deterministic Balanced: Schema, single level, a
   assert.equal(PLANNING_CREATIVITY_TIERS.balanced.temperature, 0.1);
 });
 
-test('2. getExecutionProfile locks planning temperature to deterministic balanced (0.1) while keeping write temperature at 0.3', () => {
+test('2. getExecutionProfile locks planning temperature to deterministic balanced (0.1) and uses natural default prose voice (0.55)', () => {
   const freeBalanced = getExecutionProfile('PLAN_BEAT', {
     apiTier: 'free',
     generation: { planningCreativity: 'balanced' }
   });
   assert.equal(freeBalanced.temperaturePlan, 0.1);
-  assert.equal(freeBalanced.temperatureWrite, 0.3);
+  assert.equal(freeBalanced.temperatureWrite, 0.55);
 
   // Legacy config overrides are normalized to deterministic balanced (0.1)
   const legacyExpressive = getExecutionProfile('PLAN_BEAT', {
@@ -53,12 +53,12 @@ test('2. getExecutionProfile locks planning temperature to deterministic balance
   }, 'expressive');
   assert.equal(overridden.temperaturePlan, 0.1);
 
-  // Writing workflow: temperatureWrite is ALWAYS 0.3
+  // Writing workflow defaults to natural (0.55)
   const writeProfile = getExecutionProfile('WRITE_BEAT', {
     apiTier: 'free',
     generation: { planningCreativity: 'highly expressive' }
   });
-  assert.equal(writeProfile.temperatureWrite, 0.3);
+  assert.equal(writeProfile.temperatureWrite, 0.55);
 });
 
 test('3. buildPlanningCreativityDirective enforces deterministic complete scene blueprint and forbids hallucinations', () => {
@@ -95,14 +95,13 @@ test('5. Prompts enforce sequential numbered Beat Outlines and strict plan fidel
   assert.match(PLAN_SINGLE_BEAT_SYSTEM_PROMPT, /sequential numbered steps \(1\., 2\., 3\.\.\.\)/);
 
   // Write Beat
-  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /execute EVERY numbered step of the Beat Outline in sequence/);
-  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /Do NOT hallucinate ANY physical or sensory details not rooted in the approved beat plan/);
-  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /NEVER manufacture AI-invented props, actions, or secondary characters, unmentioned room furnishings/);
+  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /Execute EVERY numbered step of the Beat Outline in sequence/);
+  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /Never invent new named characters, backstories, plot events/);
 
   // Continuity Critic
-  assert.match(CONTINUITY_CRITIC_SYSTEM_PROMPT, /UNGROUNDED PHYSICAL & SENSORY INVENTIONS/);
+  assert.match(CONTINUITY_CRITIC_SYSTEM_PROMPT, /UNGROUNDED PHYSICAL INVENTIONS/);
   assert.match(CONTINUITY_CRITIC_SYSTEM_PROMPT, /ungrounded_physical_invention/);
-  assert.match(CONTINUITY_CRITIC_SYSTEM_PROMPT, /Natural prose connective tissue/);
+  assert.match(CONTINUITY_CRITIC_SYSTEM_PROMPT, /DESIRABLE craft/);
 });
 
 test('6. parseBeatsFromPlan extracts sequential numbered outline steps and dialogue tags', () => {

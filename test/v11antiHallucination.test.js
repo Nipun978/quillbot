@@ -37,20 +37,20 @@ import {
 import { parseBeatsFromPlan, parseBeatClarifications } from '../src/workflows/writeChapter.js';
 import { VectorStore } from '../src/rag/vectorStore.js';
 
-test('Permanent Fidelity: Invariant temperatures locked for deterministic zero-invention execution', () => {
+test('Permanent Fidelity: Invariant planning/summary temperatures locked and default prose voice uses natural (0.55)', () => {
   assert.equal(INVARIANT_TEMPERATURES.temperaturePlan, 0.1);
-  assert.equal(INVARIANT_TEMPERATURES.temperatureWrite, 0.3);
+  assert.equal(INVARIANT_TEMPERATURES.temperatureWrite, 0.55);
   assert.equal(INVARIANT_TEMPERATURES.temperatureSummaries, 0.1);
 
   const temps = getCreativityTemperatures('off');
   assert.equal(temps.temperaturePlan, 0.1);
-  assert.equal(temps.temperatureWrite, 0.3);
+  assert.equal(temps.temperatureWrite, 0.55);
   assert.equal(temps.temperatureSummaries, 0.1);
 
   // Fallbacks also return invariant temperatures
   const anyLevel = getCreativityTemperatures('any_level');
   assert.equal(anyLevel.temperaturePlan, 0.1);
-  assert.equal(anyLevel.temperatureWrite, 0.3);
+  assert.equal(anyLevel.temperatureWrite, 0.55);
 });
 
 test('Permanent Fidelity: buildCreativityDirective injects strict zero-extrapolation constraints', () => {
@@ -76,10 +76,10 @@ test('Dialogue Speaker Attribution & Integrity: Enforced in planning and writing
 
   // Beat writing prose prompt
   assert.match(WRITE_BEAT_SYSTEM_PROMPT, /1\. SUPREME PRECEDENCE OF AUTHOR'S NOTES & BEAT OUTLINE:/);
-  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /2\. BAN PURPLE PROSE & EXPLANATORY FILLER:/);
+  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /2\. CANON FIDELITY & ZERO PLOT HALLUCINATION:/);
   assert.match(WRITE_BEAT_SYSTEM_PROMPT, /3\. STRICT DIALOGUE FIDELITY & PRESERVED SILENCE:/);
   assert.match(WRITE_BEAT_SYSTEM_PROMPT, /4\. AI STYLE HARMONIZATION:/);
-  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /unmistakable clarity regarding who is speaking/);
+  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /Keep speakers unmistakably clear/);
 });
 
 test('Reasoning Execution Profile: Gating, baseline medium for scenes, and 120B open questions profile', () => {
@@ -89,7 +89,7 @@ test('Reasoning Execution Profile: Gating, baseline medium for scenes, and 120B 
   const freeProfile = getExecutionProfile('WRITE_BEAT', { apiTier: 'free', generation: { defaultReasoningEffort: 'low' } });
   assert.equal(freeProfile.reasoningEffort, 'medium');
   assert.equal(freeProfile.maxTokens, 4096);
-  assert.equal(freeProfile.temperatureWrite, 0.3);
+  assert.equal(freeProfile.temperatureWrite, 0.55);
 
   // Free Tier attempting 'high' for scenes gets clamped to 'medium'
   const freeHighAttempt = getExecutionProfile('PLAN_BEAT', { apiTier: 'free', generation: { defaultReasoningEffort: 'high' } });
@@ -117,7 +117,8 @@ test('Reasoning Config Persistence: Paid tier gating and auto-clamping on load',
     const defaults = getDefaultConfig();
     assert.equal(defaults.generation.defaultReasoningEffort, 'medium');
     assert.equal(defaults.generation.temperaturePlan, 0.1);
-    assert.equal(defaults.generation.temperatureWrite, 0.3);
+    assert.equal(defaults.generation.temperatureWrite, 0.55);
+    assert.equal(defaults.generation.defaultProseVoice, 'natural');
 
     // Free tier: save with 'medium' -> stays 'medium'
     const medConfig = {
@@ -377,7 +378,7 @@ test('Summaries & Condensing: Ban purple prose and enforce high-density factual 
 
 test('Continuity Critic: Flags repetitive scene stalling and character alignment contradictions', () => {
   assert.match(CONTINUITY_CRITIC_SYSTEM_PROMPT, /scene_stalling/);
-  assert.match(CONTINUITY_CRITIC_SYSTEM_PROMPT, /NARRATIVE PROGRESSION & ANTI-STALLING/i);
-  assert.match(CONTINUITY_CRITIC_SYSTEM_PROMPT, /repeating identical morning\/scenic routines/i);
+  assert.match(CONTINUITY_CRITIC_SYSTEM_PROMPT, /ANTI-STALLING/i);
+  assert.match(CONTINUITY_CRITIC_SYSTEM_PROMPT, /verbatim repetition/i);
 });
 

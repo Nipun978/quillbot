@@ -59,6 +59,9 @@ export function SettingsModal({
   const [writeGranularity, setWriteGranularity] = useState<'full_beat' | 'step_by_step' | 'skeleton_first'>(
     cfg.generation?.defaultWriteGranularity || 'full_beat'
   );
+  const [proseVoice, setProseVoice] = useState<'literal' | 'natural' | 'literary'>(
+    cfg.generation?.defaultProseVoice || 'natural'
+  );
   const [enableTasteLearning, setEnableTasteLearning] = useState(
     cfg.generation?.enableTasteLearning ?? true
   );
@@ -128,6 +131,7 @@ export function SettingsModal({
         enableContinuityCritic: enableCritic,
         enablePlanCritic,
         defaultWriteGranularity: writeGranularity,
+        defaultProseVoice: proseVoice,
         enableTasteLearning
       }
     };
@@ -384,6 +388,23 @@ export function SettingsModal({
                 className="w-full rounded-md border px-3 py-2 outline-none focus:border-[var(--accent)]"
                 style={{ background: 'var(--bg-input)', borderColor: 'var(--border)' }}
               />
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            <label className="font-semibold">Default Prose Voice (/write)</label>
+            <select
+              value={proseVoice}
+              onChange={(e) => setProseVoice(e.target.value as 'literal' | 'natural' | 'literary')}
+              className="w-full rounded-md border px-3 py-2 outline-none focus:border-[var(--accent)]"
+              style={{ background: 'var(--bg-input)', borderColor: 'var(--border)' }}
+            >
+              <option value="natural">Natural (0.55, Recommended — grounded rhythm, banter &amp; lived-in texture)</option>
+              <option value="literal">Literal (0.30 — bare outline fidelity, minimal embellishment)</option>
+              <option value="literary">Literary (0.70 — measured imagery, lyrical cadence &amp; deeper subtext)</option>
+            </select>
+            <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              Adjusts both temperature and drafting/critic prompts while keeping plot events and canon locked.
             </div>
           </div>
 

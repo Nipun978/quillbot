@@ -43,9 +43,10 @@ export function determineSourceMetadata(relativePath) {
   if (normalized.startsWith('project/')) {
     const match = normalized.match(/chapter-(\d+)/i);
     const chapterNum = match ? parseInt(match[1], 10) : 0;
-    const isSummary = normalized.endsWith('summary.md');
+    const isSummary = normalized.endsWith('summary.md') || normalized.endsWith('summary.txt');
+    const isPlan = /(?:^|\/)plan\.(?:md|txt)$/i.test(normalized);
     return {
-      source_type: isSummary ? 'chapter-summary' : 'chapter',
+      source_type: isSummary ? 'chapter-summary' : (isPlan ? 'chapter-plan' : 'chapter'),
       authority_tier: 2,
       chapter_num: chapterNum
     };

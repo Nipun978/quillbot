@@ -46,6 +46,9 @@ export function OnboardingModal({
   const [reasoningEffort, setReasoningEffort] = useState<'low' | 'medium' | 'high'>(
     cfg.generation?.defaultReasoningEffort || 'medium'
   );
+  const [proseVoice, setProseVoice] = useState<'literal' | 'natural' | 'literary'>(
+    cfg.generation?.defaultProseVoice || 'natural'
+  );
   const [ollamaUrl, setOllamaUrl] = useState(cfg.ollama?.baseUrl || 'http://127.0.0.1:11434');
   const [embeddingModel, setEmbeddingModel] = useState(
     cfg.ollama?.embeddingModel || 'embeddinggemma'
@@ -126,6 +129,7 @@ export function OnboardingModal({
           defaultReasoningEffort: isPaid ? reasoningEffort : reasoningEffort === 'high' ? 'medium' : reasoningEffort,
           defaultPlanningCreativity: 'balanced',
           planningCreativity: 'balanced',
+          defaultProseVoice: proseVoice,
           enableContinuityCritic: cfg.generation?.enableContinuityCritic ?? true
         }
       };
@@ -313,6 +317,20 @@ export function OnboardingModal({
           </div>
 
           {/* Generation & Reasoning */}
+          <div className="space-y-1">
+            <label className="font-semibold">Default Prose Voice (/write)</label>
+            <select
+              value={proseVoice}
+              onChange={(e) => setProseVoice(e.target.value as 'literal' | 'natural' | 'literary')}
+              className="w-full rounded-md border px-3 py-2 outline-none focus:border-[var(--accent)]"
+              style={{ background: 'var(--bg-input)', borderColor: 'var(--border)' }}
+            >
+              <option value="natural">Natural (0.55, Recommended — grounded rhythm &amp; banter)</option>
+              <option value="literal">Literal (0.30 — bare outline fidelity)</option>
+              <option value="literary">Literary (0.70 — measured imagery &amp; deeper subtext)</option>
+            </select>
+          </div>
+
           <div className="space-y-1">
             <label className="font-semibold">Reasoning Effort</label>
             <select

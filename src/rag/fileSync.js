@@ -304,6 +304,10 @@ async function runSyncAllFilesInternal({
       }
     }
 
+    if (vectorStore && 'needsResync' in vectorStore) {
+      vectorStore.needsResync = false;
+    }
+
     return {
       hasChanges,
       indexedCount,

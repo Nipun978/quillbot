@@ -7,6 +7,38 @@ import { enforceWorkflowCooldown } from '../../llm/quotaManager.js';
 import { isEscapeBack } from '../../ui/uiAdapter.js';
 
 export const WRITE_GRANULARITY_MODES = ['full_beat', 'step_by_step', 'skeleton_first'];
+export const PROSE_VOICE_MODES = ['literal', 'natural', 'literary'];
+
+export async function chooseProseVoice({
+  beat,
+  config = {},
+  activeUi,
+  isRevision = false
+}) {
+  const configured = PROSE_VOICE_MODES.includes(String(config?.generation?.defaultProseVoice || '').toLowerCase())
+    ? String(config.generation.defaultProseVoice).toLowerCase()
+    : 'natural';
+
+  if (isRevision || !activeUi?.isInteractive) {
+    return configured;
+  }
+
+  try {
+    const chosen = await activeUi.select({
+      message: `Prose voice for Beat ${beat.num}${beat.title ? `: ${beat.title}` : ''}:`,
+      choices: [
+        { name: 'Natural (0.55) — grounded rhythm, banter, and lived-in texture', value: 'natural' },
+        { name: 'Literal (0.30) — bare outline fidelity, minimal embellishment', value: 'literal' },
+        { name: 'Literary (0.70) — measured imagery, cadence, and deeper subtext', value: 'literary' }
+      ],
+      defaultValue: configured
+    });
+    if (isEscapeBack(chosen)) return '__back__';
+    return PROSE_VOICE_MODES.includes(chosen) ? chosen : configured;
+  } catch {
+    return configured;
+  }
+}
 
 /**
  * Groups sequential numbered outlineSteps into compact 1–2 step segments for Step-by-Step HITL drafting.

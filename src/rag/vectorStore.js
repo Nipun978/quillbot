@@ -13,6 +13,7 @@ export class VectorStore {
     this.db = null;
     this.table = null;
     this.vectorDim = config.ollama?.embeddingDimensions || 768;
+    this.needsResync = false;
   }
 
   updateConfig(config = {}) {
@@ -94,6 +95,7 @@ export class VectorStore {
         this.table = null;
       } catch {}
 
+      this.needsResync = true;
       console.log('[VectorStore] LanceDB index directory reset. State file hashes cleared for re-indexing.');
     } finally {
       this._isRepairing = false;

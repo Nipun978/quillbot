@@ -23,9 +23,8 @@ import {
 test('1. Anti-Bracket Prose Rule in WRITE_BEAT_SYSTEM_PROMPT', () => {
   assert.match(WRITE_BEAT_SYSTEM_PROMPT, /CRITICAL PROSE DIALOGUE RULE \(ZERO RAW PLANNING TAGS\)/);
   assert.match(WRITE_BEAT_SYSTEM_PROMPT, /NEVER output raw planning bracket tags/);
-  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /The bracket notation is strictly a planning blueprint for human review/);
-  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /transform these into natural, immersive literary dialogue/);
-  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /narrate the physical gesture, posture, or silence naturally in prose/);
+  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /Transform them into natural literary dialogue/);
+  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /Narrate silent beats through gesture, posture, or quiet action/);
 });
 
 test('2. Continuity Critic checks and catches leaked planning brackets in prose', async () => {

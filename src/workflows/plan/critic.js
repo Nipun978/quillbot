@@ -59,11 +59,27 @@ export async function loadKnownStoryBibleCharacterNames(cwd) {
 
 function extractKnownNamesFromText(text = '') {
   const names = new Set();
-  const matches = String(text || '').match(/\b[A-Z][a-zA-Z'-]{1,}\b/g) || [];
+  const str = String(text || '');
+  const matches = str.match(/\b[\p{L}][\p{L}'-]{2,}\b/gu) || [];
   for (const w of matches) {
     names.add(w.toLowerCase());
   }
   return names;
+}
+
+function normalizeTagPair(text = '') {
+  const m = String(text || '').match(/([\p{L}][\p{L}\s'.-]{0,30}?)\s+to\s+([\p{L}][\p{L}\s'.-]{0,30}?)(?:\s*\(|:)/iu);
+  if (!m) return '';
+  return `${m[1].trim().toLowerCase()}->${m[2].trim().toLowerCase()}`;
+}
+
+function isSelfIdenticalSpeakerFix(issue = {}) {
+  if (!issue || (issue.type !== 'speaker_mismatch' && issue.category !== 'speaker_aligned')) {
+    return false;
+  }
+  const qPair = normalizeTagPair(issue.quote);
+  const fPair = normalizeTagPair(issue.fixSuggestion);
+  return Boolean(qPair && fPair && qPair === fPair);
 }
 
 /**
@@ -238,13 +254,13 @@ export async function runPlanCritic({
 
     const userPrompt = `STORY BIBLE CANON:\n${bibleBlock}
 
-${chapterSummary ? `CHAPTER SUMMARY:\n${chapterSummary}\n\n` : ''}${priorBeatsText ? `PRIOR BEATS:\n${priorBeatsText.slice(0, 800)}\n\n` : ''}AUTHOR INPUT & GUIDANCE:\n${authorGuidance || '(None)'}
+${chapterSummary ? `CHAPTER SUMMARY:\n${chapterSummary}\n\n` : ''}${priorBeatsText ? `PRIOR BEATS:\n${priorBeatsText.slice(0, 800)}\n\n` : ''}AUTHOR INPUT & GUIDANCE (Authoritative — props, events, and names written here are NOT inventions even if lowercase):\n${authorGuidance || '(None)'}
 
 AUTHOR'S ORIGINAL NOTES:\n${authorOriginalNotes || '(None)'}
 
 BEAT PLAN DRAFT TO AUDIT:\n${stripCreativityComments(beatPlanMarkdown)}
 
-Audit speaker/listener alignment, zero-invention fidelity, and completeness. Return raw JSON only.`;
+Audit speaker/listener alignment, zero-invention fidelity, and completeness. Do NOT flag items already mentioned in AUTHOR INPUT & GUIDANCE. Return raw JSON only.`;
 
     try {
       const llmRes = await groqClient.jsonCompletion({
@@ -264,6 +280,7 @@ Audit speaker/listener alignment, zero-invention fidelity, and completeness. Ret
       const llmIssues = Array.isArray(llmRes?.issues) ? llmRes.issues : [];
       for (const li of llmIssues) {
         if (!li || !li.description) continue;
+        if (isSelfIdenticalSpeakerFix(li)) continue;
         // Avoid duplicates with deterministic checks
         const dup = issues.some((ex) => ex.description.toLowerCase() === String(li.description).toLowerCase());
         if (!dup) {

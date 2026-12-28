@@ -16,6 +16,10 @@ export const GROQ_OFFICIAL_QUOTAS = {
   'llama-3.3-70b-versatile': {
     free: { rpm: 30, tpm: 12000, rpd: 1000, tpd: 100000 },
     developer: { rpm: 1000, tpm: 250000, rpd: Infinity, tpd: Infinity }
+  },
+  'qwen/qwen3.8-27b': {
+    free: { rpm: 30, tpm: 8000, otpm: 1000, rpd: 100, tpd: 200000 },
+    developer: { rpm: 1000, tpm: 250000, otpm: Infinity, rpd: Infinity, tpd: Infinity }
   }
 };
 
@@ -23,6 +27,19 @@ export const DEFAULT_QUOTA = {
   free: { rpm: 30, tpm: 6000, rpd: 1000, tpd: 100000 },
   developer: { rpm: 1000, tpm: 250000, rpd: Infinity, tpd: Infinity }
 };
+
+export function getModelLimits(modelId = '', apiTier = 'free') {
+  const isPaid = apiTier === 'paid' || apiTier === 'developer';
+  const entry = GROQ_OFFICIAL_QUOTAS[modelId] || DEFAULT_QUOTA;
+  const limits = isPaid ? entry.developer : entry.free;
+  return {
+    rpm: limits.rpm,
+    tpm: limits.tpm,
+    otpm: Number.isFinite(limits.otpm) ? limits.otpm : Infinity,
+    rpd: limits.rpd,
+    tpd: limits.tpd
+  };
+}
 
 export function parseResetDurationSeconds(raw = '') {
   const str = String(raw || '').trim().toLowerCase();

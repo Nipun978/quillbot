@@ -756,6 +756,19 @@ function chunkMatchesScope(chunk = {}, scope = 'writing') {
   return !isPlanningChunk;
 }
 
+function isPlaceholderTasteChunk(chunk = {}) {
+  const text = String(chunk.text || '').trim();
+  if (!text) return true;
+  const meaningfulLines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.startsWith('- '));
+  if (meaningfulLines.length === 0) return false;
+  return meaningfulLines.every((l) =>
+    /^-\s*\((?:No edit lessons recorded yet|Learns\b)/i.test(l)
+  );
+}
+
 function isChunkDuplicateOfRecent(chunk = {}, recentChanges = []) {
   if (!recentChanges || recentChanges.length === 0) return false;
   const chunkText = String(chunk.text || '').toLowerCase();
@@ -803,7 +816,10 @@ export async function retrieveAuthorTasteContext({
       });
       if (candidates && candidates.length > 0) {
         const scopedCandidates = candidates.filter(
-          (c) => c.source_type === 'author-taste' && chunkMatchesScope(c, targetScope)
+          (c) =>
+            c.source_type === 'author-taste' &&
+            chunkMatchesScope(c, targetScope) &&
+            !isPlaceholderTasteChunk(c)
         );
         if (scopedCandidates.length > 0) {
           const ranked = await reranker.rerank({
@@ -815,6 +831,7 @@ export async function retrieveAuthorTasteContext({
             (c) =>
               c.source_type === 'author-taste' &&
               chunkMatchesScope(c, targetScope) &&
+              !isPlaceholderTasteChunk(c) &&
               !isChunkDuplicateOfRecent(c, recentChanges)
           );
         }

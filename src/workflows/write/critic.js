@@ -1,7 +1,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { CONTINUITY_CRITIC_SYSTEM_PROMPT } from '../../llm/prompts.js';
-import { loadInstructions } from '../../config/configManager.js';
+import { buildContinuityCriticSystemPrompt } from '../../llm/prompts.js';
+import { fitContextToBudget } from '../../llm/promptBudget.js';
+import { loadInstructions, resolveProseVoice } from '../../config/configManager.js';
 import {
   padChapter,
   stripCreativityComments,
@@ -14,8 +15,74 @@ import { loadCondensedBeats, loadStoryContextForChapter } from '../../config/con
 import { getProseBeforeBeat, retrieveBeatRagContext } from './context.js';
 
 /**
+ * Normalizes Unicode hyphens, dashes, spaces, and smart quotes before regex leak checks
+ * so cues like "matter\u2011of\u2011fact" cannot bypass ASCII-only checks.
+ */
+export function normalizeForChecks(text = '') {
+  return String(text || '')
+    .replace(/[\u2010-\u2015\u2212]/g, '-')
+    .replace(/[\u00A0\u202F\u2007]/g, ' ')
+    .replace(/[“”]/g, '"')
+    .replace(/[‘’]/g, "'");
+}
+
+/**
+ * Detects verbatim or near-verbatim overlapping spans (>= minWords consecutive words)
+ * repeated between Beat N-1's tail and Beat N's prose (0 LLM tokens).
+ */
+export function findVerbatimDuplicateSpan(previousText = '', currentText = '', minWords = 30) {
+  const prevNorm = normalizeForChecks(previousText).toLowerCase().replace(/[^\p{L}\p{N}\s']/gu, ' ').split(/\s+/).filter(Boolean);
+  const currWordsRaw = normalizeForChecks(currentText).split(/\s+/).filter(Boolean);
+  const currNorm = currWordsRaw.map((w) => w.toLowerCase().replace(/[^\p{L}\p{N}']/gu, ''));
+
+  if (prevNorm.length < minWords || currNorm.length < minWords) {
+    return null;
+  }
+
+  const prevWindows = new Set();
+  for (let i = 0; i <= prevNorm.length - minWords; i++) {
+    prevWindows.add(prevNorm.slice(i, i + minWords).join(' '));
+  }
+
+  for (let j = 0; j <= currNorm.length - minWords; j++) {
+    const win = currNorm.slice(j, j + minWords).join(' ');
+    if (prevWindows.has(win)) {
+      return currWordsRaw.slice(j, Math.min(currWordsRaw.length, j + minWords)).join(' ');
+    }
+  }
+  return null;
+}
+
+const CHECKLIST_ISSUE_FALLBACKS = {
+  planFollowed: {
+    type: 'plan_discrepancy',
+    category: 'plan_discrepancy',
+    description: 'Continuity Critic marked Plan Followed as failed without listing a specific issue; review beat outline coverage manually.',
+    fixSuggestion: 'Compare each numbered step in the Beat Outline against the drafted prose.'
+  },
+  authorVisionMet: {
+    type: 'purpose_vision',
+    category: 'purpose_vision',
+    description: 'Continuity Critic marked Author Vision as failed without listing a specific issue; review mood and subtext manually.',
+    fixSuggestion: 'Check whether the beat conveys the tone and intent in Author\'s Notes.'
+  },
+  instructionsFollowed: {
+    type: 'instructions_violation',
+    category: 'instructions_violation',
+    description: 'Continuity Critic marked Instructions Followed as failed without listing a specific issue; review pacing/voice directives.',
+    fixSuggestion: 'Check beat and chapter instructions for any violated tone or phrasing rule.'
+  },
+  grammarCorrect: {
+    type: 'grammar_spelling',
+    category: 'grammar_spelling',
+    description: 'Continuity Critic marked Grammar & Spelling as failed without listing a specific issue; proofread the draft.',
+    fixSuggestion: 'Check punctuation, spelling, broken words, and dialogue tags.'
+  }
+};
+
+/**
  * Runs an automated Continuity Critic audit on drafted beat prose
- * using the small model via groqClient.jsonCompletion + deterministic leak checks.
+ * using the small model via groqClient.jsonCompletion + deterministic leak & duplication checks.
  */
 export async function runContinuityCritic({
   beatProse,
@@ -30,10 +97,16 @@ export async function runContinuityCritic({
   beatClarifications = '',
   chapterInstructions = '',
   globalInstructions = '',
+  proseVoice = 'natural',
+  config = {},
   groqClient,
   sessionId = 'continuity_critic',
   signal = null
 }) {
+  const activeVoice = resolveProseVoice(proseVoice || config?.generation?.defaultProseVoice || 'natural');
+  const isPaid = Boolean(config?.apiTier === 'paid' || config?.apiTier === 'developer');
+  const smallModel = groqClient?.resolveModel?.('small') || config?.models?.small || 'openai/gpt-oss-20b';
+
   const formatChunks = (chunks) => {
     if (!chunks || chunks.length === 0) return '(None available)';
     return chunks
@@ -45,22 +118,38 @@ export async function runContinuityCritic({
     ? `Surrounding Beats (Condensed Continuity):\n${surroundingCondensedBeats.join('\n')}\n`
     : (planContent ? `Full Plan:\n${stripCreativityComments(planContent)}\n` : '');
 
-  const userPrompt = `### 1. TIER 1 STORY BIBLE CANON:
-${formatChunks(tier1Chunks)}
+  const budget = fitContextToBudget({
+    isPaid,
+    modelId: smallModel,
+    apiTier: config?.apiTier || 'free',
+    systemPrompt: buildContinuityCriticSystemPrompt({ proseVoice: activeVoice, compact: false }),
+    compactSystemPrompt: buildContinuityCriticSystemPrompt({ proseVoice: activeVoice, compact: true }),
+    desiredMaxTokens: 2048,
+    minOutputReserve: 1024,
+    preferredReasoningEffort: 'low',
+    sections: {
+      storyBibleXml: tier1Chunks.length > 0 ? `<story_bible_lore>\n${formatChunks(tier1Chunks)}\n</story_bible_lore>` : '(None available)',
+      macroContinuityBlock: [
+        pastChapterSummaries ? `Past Chapter Summaries:\n${pastChapterSummaries}` : '',
+        chapterSummary ? `Current Chapter Summary (background only — do NOT require events from other beats inside Target Beat ${beat?.num}):\n${chapterSummary}` : ''
+      ].filter(Boolean).join('\n\n'),
+      relatedTier2Xml: tier2Chunks.length > 0 ? `Related Manuscript Excerpts (Tier 2):\n${formatChunks(tier2Chunks)}` : '',
+      surroundingContextBlock
+    },
+    buildUserPrompt: (s) => `### 1. TIER 1 STORY BIBLE CANON:
+${s.storyBibleXml || '(None available)'}
 
 ### 2. PRECEDING SCENE CONTINUITY:
-${pastChapterSummaries ? `Past Chapter Summaries:\n${pastChapterSummaries}\n` : ''}
-${chapterSummary ? `Current Chapter Summary (whole-chapter background only — do NOT require events from other beats inside Target Beat ${beat?.num}):\n${chapterSummary}\n` : ''}
-${tier2Chunks.length > 0 ? `Related Manuscript Excerpts (Tier 2):\n${formatChunks(tier2Chunks)}\n` : ''}
-${lastProseSnippet ? `Verbatim Preceding Scene Tail:\n"...${lastProseSnippet}"\n` : '(Opening of chapter)'}
+${s.macroContinuityBlock || ''}
+${s.relatedTier2Xml ? `${s.relatedTier2Xml}\n` : ''}${lastProseSnippet ? `Verbatim Preceding Scene Tail:\n"...${lastProseSnippet}"\n` : '(Opening of chapter)'}
 
-### 3. CHAPTER & BEAT WRITING INSTRUCTIONS:
+### 3. CHAPTER & BEAT WRITING INSTRUCTIONS (PROSE VOICE: ${activeVoice.toUpperCase()}):
 ${chapterInstructions ? `Chapter Instructions:\n${chapterInstructions}\n` : ''}
-${beat?.instructions ? `Beat Instructions (Narrow & Specific to this Beat):\n${beat.instructions}\n` : ''}
+${beat?.instructions ? `Beat Instructions:\n${beat.instructions}\n` : ''}
 ${globalInstructions ? `Global Writing Directives:\n${globalInstructions}\n` : ''}
 
 ### 4. TARGET BEAT PLAN & AUTHOR'S NOTES:
-${surroundingContextBlock}Target Beat to Verify: Beat ${beat?.num} (${beat?.title || ''})
+${s.surroundingContextBlock || ''}Target Beat to Verify: Beat ${beat?.num} (${beat?.title || ''})
 Required Characters: ${beat?.characters || 'Unspecified'}
 Required Location: ${beat?.setting || beat?.location || 'Unspecified'}
 Beat Outline (Planned Actions & Spoken Dialogue):
@@ -71,26 +160,19 @@ ${beatClarifications ? `Author Beat Clarifications:\n${beatClarifications}\n` : 
 ### 5. DRAFTED BEAT PROSE TO AUDIT:
 ${beatProse}
 
-Audit the drafted Beat Prose against:
-1. Plan adherence (were planned events, character actions, and planned dialogue lines from the Target Beat Outline executed? Note: prose renders dialogue in standard literary novel format, NOT planning tags. Do NOT flag events that belong to other beats in the Current Chapter Summary or Surrounding Beats.)
-2. Author's Notes & Purpose (was the specific emotional texture, subtext, and creative vision achieved?)
-3. Beat & Chapter Instructions adherence (were pacing, tone, and emotional distance constraints followed?)
-4. Grammar, spelling, broken/split words (e.g., mid-word line breaks like "Har\\n\\nin"), and syntax flaws (including robotic/ungrammatical tags like "said personifying" or "said matter-of-fact")
-5. Story Bible canon and scene continuity
-6. Ungrounded physical inventions (check whether the prose manufactured new physical props, unprompted characters, unmentioned room furnishings, or ungrounded physical actions not derived from the plan. Allow natural prose connective tissue).
-
-Return your evaluation strictly as the JSON schema requested in your instructions.`;
+Audit ONLY Target Beat ${beat?.num} against the schema in your system instructions. Do NOT require events or dialogue belonging to other beats. Return raw JSON only.`
+  });
 
   try {
     const result = await groqClient.jsonCompletion({
       model: 'small',
       messages: [
-        { role: 'system', content: CONTINUITY_CRITIC_SYSTEM_PROMPT },
-        { role: 'user', content: userPrompt }
+        { role: 'system', content: budget.systemPrompt },
+        { role: 'user', content: budget.userPrompt }
       ],
       temperature: 0.1,
-      maxTokens: 4096,
-      reasoningEffort: 'low',
+      maxTokens: budget.maxTokens,
+      reasoningEffort: budget.reasoningEffort,
       signal,
       sessionId,
       workflow: 'CONTINUITY_CRITIC'
@@ -150,9 +232,11 @@ Return your evaluation strictly as the JSON schema requested in your instruction
       grammarCorrect: issues.every((i) => (i.category || i.type) !== 'grammar_spelling')
     };
 
-    // Deterministic check: raw planning bracket/dialogue tags leaked into prose
-    const leakedDialogueRegex = /(?:\[([^\]]+?)\s+to\s+([^\]]+?)(?:\s*\([^)]+\))?\]:\s*["“']|\[Non-verbal[^\]]*\]|^(?:[\p{L}\p{N}_\s'.-]+?)\s+to\s+(?:[\p{L}\p{N}_\s'.-]+?)(?:\s*\([^)]+\))?:\s*["“']|^Non-verbal\s*\/\s*silent interaction:)/imu;
-    const leakedMatch = beatProse.match(leakedDialogueRegex);
+    const normalizedProse = normalizeForChecks(beatProse);
+
+    // Deterministic check 1: raw planning bracket/dialogue tags leaked into prose
+    const leakedDialogueRegex = /(?:\[([^\]]+?)\s+to\s+([^\]]+?)(?:\s*\([^)]+\))?\]:\s*["']|\[Non-verbal[^\]]*\]|^(?:[\p{L}\p{N}_\s'.-]+?)\s+to\s+(?:[\p{L}\p{N}_\s'.-]+?)(?:\s*\([^)]+\))?:\s*["']|^Non-verbal\s*\/\s*silent interaction:)/imu;
+    const leakedMatch = normalizedProse.match(leakedDialogueRegex);
     if (leakedMatch) {
       checklist.planFollowed = false;
       const alreadyReported = issues.some((i) =>
@@ -170,12 +254,12 @@ Return your evaluation strictly as the JSON schema requested in your instruction
       }
     }
 
-    // Deterministic check: robotic delivery cues pasted literally into dialogue tags
-    const roboticCueRegex = /\b(?:said|asked|replied|answered|whispered|murmured|muttered|spoke)\s+(?:personifying|matter-of-fact|inquiring|questioningly|surprised)\b/i;
-    const roboticMatch = beatProse.match(roboticCueRegex);
+    // Deterministic check 2: robotic delivery cues pasted literally into dialogue tags (Unicode-normalized)
+    const roboticCueRegex = /\b(?:said|asked|replied|answered|whispered|murmured|muttered|spoke)\s+(?:personifying|matter-of-fact(?:ly)?|inquiring(?:ly)?|questioningly|surprised)\b/i;
+    const roboticMatch = normalizedProse.match(roboticCueRegex);
     if (roboticMatch) {
       checklist.grammarCorrect = false;
-      const alreadyReported = issues.some((i) => i.quote && i.quote.includes(roboticMatch[0]));
+      const alreadyReported = issues.some((i) => i.quote && normalizeForChecks(i.quote).includes(roboticMatch[0]));
       if (!alreadyReported) {
         issues.push({
           type: 'grammar_spelling',
@@ -187,9 +271,33 @@ Return your evaluation strictly as the JSON schema requested in your instruction
       }
     }
 
+    // Deterministic check 3: Beat N-1 -> Beat N verbatim duplicate span (>= 30 consecutive words)
+    const dupSpan = lastProseSnippet ? findVerbatimDuplicateSpan(lastProseSnippet, beatProse, 30) : null;
+    if (dupSpan) {
+      checklist.planFollowed = false;
+      issues.push({
+        type: 'scene_stalling',
+        category: 'plan_discrepancy',
+        description: 'Beat repeats a 30+ word verbatim span from the preceding beat prose.',
+        quote: dupSpan.slice(0, 140),
+        fixSuggestion: 'Delete the repeated opening/closing passage and begin directly with the new events of this beat.'
+      });
+    }
+
+    // Consistency guarantee: NEVER return passed: false or any false checklist key with issues: []
+    if (issues.length === 0) {
+      const failedKeys = Object.entries(checklist).filter(([, ok]) => !ok).map(([k]) => k);
+      for (const key of failedKeys) {
+        const fb = CHECKLIST_ISSUE_FALLBACKS[key];
+        if (fb) {
+          issues.push({ ...fb, quote: '' });
+        }
+      }
+    }
+
     const allChecklistPassed = Object.values(checklist).every(Boolean);
-    const passed = Boolean((onlyDiscardedHallucinations || result.passed !== false) && issues.length === 0 && allChecklistPassed) && !leakedMatch;
-    const severity = leakedMatch ? 'major' : (passed ? 'none' : (result.severity || 'minor'));
+    const passed = Boolean((onlyDiscardedHallucinations || result.passed !== false) && issues.length === 0 && allChecklistPassed) && !leakedMatch && !dupSpan;
+    const severity = (leakedMatch || dupSpan) ? 'major' : (passed ? 'none' : (result.severity && result.severity !== 'none' ? result.severity : 'minor'));
 
     return {
       passed,
@@ -278,6 +386,7 @@ export async function auditChapterBeatOnDemand({
   });
   const lastProseSnippet = await getProseBeforeBeat(chapterFile, targetBeatNum, config?.generation?.continuityTailWords || 350);
   const globalInstructions = await loadInstructions(cwd);
+  const proseVoice = resolveProseVoice(config?.generation?.defaultProseVoice || config?.defaultProseVoice || 'natural');
 
   const result = await runContinuityCritic({
     beatProse,
@@ -291,6 +400,8 @@ export async function auditChapterBeatOnDemand({
     beatClarifications,
     chapterInstructions,
     globalInstructions,
+    proseVoice,
+    config,
     groqClient,
     sessionId: `ondemand_critic_ch${chapterNum}_b${targetBeatNum}`,
     signal

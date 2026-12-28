@@ -1,6 +1,6 @@
 import { Groq } from 'groq-sdk';
 import { logLlmPayload } from '../config/logger.js';
-import { QuotaManager, quotaManager as defaultQuotaManager } from './quotaManager.js';
+import { QuotaManager, quotaManager as defaultQuotaManager, getModelLimits } from './quotaManager.js';
 
 const UTILITY_REASONING_WORKFLOWS = new Set([
   'INIT_CONDENSE',
@@ -184,6 +184,30 @@ export class GroqClient {
     return undefined;
   }
 
+  _clampMaxTokensForModel(resolvedModel, requestedMaxTokens = 4096) {
+    const isPaid = this.quotaManager?.isPaidTier?.() || this.config?.apiTier === 'paid' || this.config?.apiTier === 'developer';
+    const rawMax = Math.max(1, Number(requestedMaxTokens) || 4096);
+    if (isPaid) return rawMax;
+    const limits = getModelLimits(resolvedModel, this.config?.apiTier || 'free');
+    if (Number.isFinite(limits.otpm) && limits.otpm > 100) {
+      return Math.min(rawMax, limits.otpm - 50);
+    }
+    return rawMax;
+  }
+
+  _isNonRetryableSizeError(err) {
+    const status = Number(err?.status ?? err?.response?.status);
+    const msg = String(err?.message || '').toLowerCase();
+    return (
+      status === 413 ||
+      msg.includes('request too large') ||
+      msg.includes('payload too large') ||
+      msg.includes('expected output tokens exceed') ||
+      msg.includes('please reduce your message size') ||
+      msg.includes('reduce max_tokens')
+    );
+  }
+
   async _waitForTpmIfNeeded(resolvedModel, messages = [], maxTokens = 4096, signal = this.activeSignal, onRetryWait = this.onRetryWait) {
     if (!this.quotaManager || typeof this.quotaManager.getTpmWaitSeconds !== 'function') return;
     if (this.quotaManager.isPaidTier?.()) return;
@@ -193,7 +217,7 @@ export class GroqClient {
     if (tpmWait <= 0) return;
 
     if (typeof onRetryWait === 'function') {
-      await onRetryWait(tpmWait, resolvedModel, tpmWait, 0, signal);
+      await onRetryWait(tpmWait, resolvedModel, tpmWait, 0, signal, 'tpm_buffer');
     } else {
       await this._countdownWait(tpmWait, resolvedModel, tpmWait, signal);
     }
@@ -213,6 +237,11 @@ export class GroqClient {
         if (err?.name === 'AbortError' || signal?.aborted) {
           throw err;
         }
+        // Fail fast on HTTP 413 / single-request token-ceiling rejections even when
+        // provider error codes contain "rate_limit_exceeded".
+        if (this._isNonRetryableSizeError(err)) {
+          throw err;
+        }
         const is429 = err?.status === 429 ||
                       err?.message?.includes('429') ||
                       err?.message?.toLowerCase().includes('rate limit') ||
@@ -228,7 +257,7 @@ export class GroqClient {
 
           const retryHandler = onRetryWait !== undefined ? onRetryWait : this.onRetryWait;
           if (typeof retryHandler === 'function') {
-            await retryHandler(targetWait, model, waitSeconds, attempt, signal);
+            await retryHandler(targetWait, model, waitSeconds, attempt, signal, 'rate_limit_429');
           } else {
             await this._countdownWait(targetWait, model, waitSeconds, signal);
           }
@@ -279,7 +308,7 @@ export class GroqClient {
     workflow = 'chatCompletion'
   }) {
     const resolvedModel = this.resolveModel(model);
-    let effectiveMaxTokens = maxTokens;
+    let effectiveMaxTokens = this._clampMaxTokensForModel(resolvedModel, maxTokens);
     let effectiveEffort = this._resolveReasoningEffort(resolvedModel, reasoningEffort, workflow);
     let boostedAfterLength = false;
     const effectiveSignal = signal || this.activeSignal;
@@ -379,7 +408,7 @@ export class GroqClient {
     workflow = 'jsonCompletion'
   }) {
     const resolvedModel = this.resolveModel(model);
-    let effectiveMaxTokens = maxTokens;
+    let effectiveMaxTokens = this._clampMaxTokensForModel(resolvedModel, maxTokens);
     let effectiveEffort = this._resolveReasoningEffort(resolvedModel, reasoningEffort, workflow);
     let boostedAfterLength = false;
     let useResponseFormat = true;
@@ -543,7 +572,7 @@ export class GroqClient {
     workflow = 'streamChatCompletion'
   }) {
     const resolvedModel = this.resolveModel(model);
-    let effectiveMaxTokens = maxTokens;
+    let effectiveMaxTokens = this._clampMaxTokensForModel(resolvedModel, maxTokens);
     let effectiveEffort = this._resolveReasoningEffort(resolvedModel, reasoningEffort, workflow);
     let boostedAfterLength = false;
     const effectiveSignal = signal || this.activeSignal;
@@ -703,6 +732,9 @@ export class GroqClient {
       throw err;
     }
     const message = err?.message || String(err);
+    if (this._isNonRetryableSizeError(err)) {
+      throw new Error(`Groq Request Too Large (${model}): ${message}. Reduce prompt context or max_tokens.`);
+    }
     if (message.includes('401') || message.includes('invalid_api_key')) {
       throw new Error(`Groq Authentication Failed: Invalid API key. Please run /config or check .quillbot/config.json.`);
     }

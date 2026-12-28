@@ -49,7 +49,8 @@ test('Anti-Hallucination: Search query improviser forbids inventing chapters, sc
   assert.ok(GENERAL_QUERY_IMPROVISE_SYSTEM_PROMPT.includes('speculative plot causes'));
 
   assert.ok(BIBLE_QUERY_IMPROVISE_SYSTEM_PROMPT.includes('CRITICAL ANTI-HALLUCINATION RULE'));
-  assert.ok(BIBLE_QUERY_IMPROVISE_SYSTEM_PROMPT.includes('Never invent, guess, or extrapolate unmentioned characters'));
+  assert.ok(BIBLE_QUERY_IMPROVISE_SYSTEM_PROMPT.includes('Never invent unmentioned characters'));
+  assert.ok(BIBLE_QUERY_IMPROVISE_SYSTEM_PROMPT.includes('at most 20 words'));
 });
 
 test('POV & Tense Reconciliation: buildInstructionsContent reconciles Section 2 without contradictory rules', () => {

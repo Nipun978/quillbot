@@ -88,13 +88,13 @@ Amba steps onto the timber plank between them.
   assert.equal(beat.dialogueTags[2].line, 'Take the toll and lift the gate.');
 });
 
-test('3. Strict Minimalist Grounding in WRITE_BEAT_SYSTEM_PROMPT: bans unprompted metaphors, fluff, and invented props', () => {
+test('3. Strict Canon Fidelity in WRITE_BEAT_SYSTEM_PROMPT: bans purple prose, clichés, and invented plot details', () => {
   assert.match(WRITE_BEAT_SYSTEM_PROMPT, /SUPREME PRECEDENCE OF AUTHOR'S NOTES & BEAT OUTLINE/);
-  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /STRICT MINIMALIST GROUNDING/);
-  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /Do NOT write unprompted figurative language \(similes, metaphors\)/);
-  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /NEVER manufacture AI-invented props, actions, or secondary characters/);
+  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /CANON FIDELITY & ZERO PLOT HALLUCINATION/);
+  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /Ban purple prose, overwrought clichés/);
+  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /Never invent new named characters, backstories, plot events/);
   assert.match(WRITE_BEAT_SYSTEM_PROMPT, /INSTRUCTIONS HIERARCHY/);
-  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /Beat-Specific Instructions & Author's Notes \(Supreme Precedence/);
+  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /Author's Original Writing Notes & Beat-Specific Instructions \(Supreme Precedence/);
 });
 
 test('4. Expanded Continuity & Plan Critic: returns 4-point checklist and validates plan, vision, instructions, and grammar', async () => {

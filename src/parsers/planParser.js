@@ -250,25 +250,31 @@ export function updateBeatInPlan(planContent = '', targetBeatNum, newBeatBlock =
     return `# Chapter Plan\n\n## Beats\n\n${newBeatBlock.trim()}\n`;
   }
 
+  // Isolate any trailing ## Author Clarifications / ## Clarifications postscript so
+  // ### Beat N headers inside clarifications never collide with real beats in ## Beats.
+  const clarifyIdx = planContent.search(/\n##\s+(?:Author\s+Clarifications|Clarifications)\b/i);
+  const beatsRegion = clarifyIdx !== -1 ? planContent.slice(0, clarifyIdx) : planContent;
+  const clarifyPostscript = clarifyIdx !== -1 ? planContent.slice(clarifyIdx).trim() : '';
+
   const beatRegex = /^#{2,3}\s*Beat\s+(\d+)(?:\s*[:\-–—]|$)/gim;
-  const matches = [...planContent.matchAll(beatRegex)];
+  const matches = [...beatsRegion.matchAll(beatRegex)];
 
   if (matches.length === 0) {
-    if (planContent.includes('## Beats')) {
-      return `${planContent.trim()}\n\n${newBeatBlock.trim()}\n`;
-    }
-    return `${planContent.trim()}\n\n## Beats\n\n${newBeatBlock.trim()}\n`;
+    const base = beatsRegion.includes('## Beats')
+      ? `${beatsRegion.trim()}\n\n${newBeatBlock.trim()}`
+      : `${beatsRegion.trim()}\n\n## Beats\n\n${newBeatBlock.trim()}`;
+    return clarifyPostscript ? `${base}\n\n${clarifyPostscript}\n` : `${base}\n`;
   }
 
-  const preamble = planContent.slice(0, matches[0].index).trimEnd();
+  const preamble = beatsRegion.slice(0, matches[0].index).trimEnd();
   const lastBeatStartIndex = matches[matches.length - 1].index;
-  const afterLastBeat = planContent.slice(lastBeatStartIndex);
+  const afterLastBeat = beatsRegion.slice(lastBeatStartIndex);
 
-  let postscript = '';
+  let innerPostscript = '';
   const postSectionMatch = afterLastBeat.match(/\n(##\s+(?!Beat\s+\d+)[^\n]+[\s\S]*)$/);
-  let lastBeatEndIndex = planContent.length;
+  let lastBeatEndIndex = beatsRegion.length;
   if (postSectionMatch) {
-    postscript = postSectionMatch[1].trim();
+    innerPostscript = postSectionMatch[1].trim();
     lastBeatEndIndex = lastBeatStartIndex + postSectionMatch.index;
   }
 
@@ -277,7 +283,7 @@ export function updateBeatInPlan(planContent = '', targetBeatNum, newBeatBlock =
     const num = parseInt(matches[i][1], 10);
     const startIdx = matches[i].index;
     const endIdx = i < matches.length - 1 ? matches[i + 1].index : lastBeatEndIndex;
-    const rawBlock = planContent.slice(startIdx, endIdx).trim();
+    const rawBlock = beatsRegion.slice(startIdx, endIdx).trim();
     beats.push({ num, rawBlock });
   }
 
@@ -290,8 +296,9 @@ export function updateBeatInPlan(planContent = '', targetBeatNum, newBeatBlock =
   }
 
   const beatsText = beats.map((b) => b.rawBlock).join('\n\n');
-  return postscript
-    ? `${preamble}\n\n${beatsText}\n\n${postscript}\n`
+  const postParts = [innerPostscript, clarifyPostscript].filter(Boolean);
+  return postParts.length > 0
+    ? `${preamble}\n\n${beatsText}\n\n${postParts.join('\n\n')}\n`
     : `${preamble}\n\n${beatsText}\n`;
 }
 

@@ -217,6 +217,7 @@ export interface MaskedConfig {
     enableContinuityCritic: boolean;
     enablePlanCritic?: boolean;
     defaultWriteGranularity?: 'full_beat' | 'step_by_step' | 'skeleton_first';
+    defaultProseVoice?: 'literal' | 'natural' | 'literary';
     enableTasteLearning?: boolean;
   };
   defaultPlanningCreativity: string;

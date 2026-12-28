@@ -39,9 +39,9 @@ test('1. Prompt separation: CONDENSE prompts enforce Facts, Key Dialogue, and Se
   assert.ok(UPDATE_STORY_SO_FAR_SYSTEM_PROMPT.includes('Facts & Milestones'));
   assert.ok(UPDATE_STORY_SO_FAR_SYSTEM_PROMPT.includes('Sensory & Atmospheric Anchors'));
 
-  assert.ok(WRITE_BEAT_SYSTEM_PROMPT.includes('CONTINUITY INTEGRITY & CONTEXT HIERARCHY'));
+  assert.ok(WRITE_BEAT_SYSTEM_PROMPT.includes('CONTINUITY INTEGRITY'));
   assert.ok(WRITE_BEAT_SYSTEM_PROMPT.includes('HARD CANON MILESTONES'));
-  assert.ok(WRITE_BEAT_SYSTEM_PROMPT.includes('CONTINUITY TEXTURE'));
+  assert.ok(WRITE_BEAT_SYSTEM_PROMPT.includes('Sensory & Atmospheric Anchors'));
 });
 
 test('2. saveCondensedBeatPlan saves and parses multi-part structured beat plan', async () => {

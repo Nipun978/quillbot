@@ -6,9 +6,9 @@ import { runContinuityCritic } from '../src/workflows/writeChapter.js';
 test('1. WRITE_BEAT_SYSTEM_PROMPT: Mandates literary scene dramatization over mechanical outline expansion', () => {
   assert.match(WRITE_BEAT_SYSTEM_PROMPT, /LITERARY SCENE DRAMATIZATION VS MECHANICAL OUTLINE EXPANSION/);
   assert.match(WRITE_BEAT_SYSTEM_PROMPT, /NOT a 1:1 mechanical line-by-line translation/);
-  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /Group related actions, spatial blocking, and dialogue exchanges into natural, breathing narrative paragraphs/);
+  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /breathing narrative paragraphs/);
   assert.match(WRITE_BEAT_SYSTEM_PROMPT, /DELIVERY CUES ARE SUBTEXT GUIDANCE, NEVER LITERAL TAG WORDS/);
-  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /STRICTLY FORBIDDEN: "Padma said personifying", "Debu said matter-of-fact"/);
+  assert.match(WRITE_BEAT_SYSTEM_PROMPT, /STRICTLY FORBIDDEN: "said personifying", "said matter-of-fact"/);
   assert.match(WRITE_BEAT_SYSTEM_PROMPT, /NATURAL DIALOGUE CADENCE & ATTRIBUTION VARIETY/);
 });
 

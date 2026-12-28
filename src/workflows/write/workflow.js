@@ -3,12 +3,14 @@ import path from 'node:path';
 import chalk from 'chalk';
 import {
   WRITE_BEAT_SYSTEM_PROMPT,
+  buildWriteBeatSystemPrompt,
   CHAPTER_SUMMARY_SYSTEM_PROMPT,
   buildHierarchyContext,
   buildStoryBibleContext,
   buildCreativityDirective
 } from '../../llm/prompts.js';
-import { loadInstructions, getCreativityTemperatures, getCreativityExecutionProfile, getExecutionProfile } from '../../config/configManager.js';
+import { fitContextToBudget } from '../../llm/promptBudget.js';
+import { loadInstructions, getCreativityTemperatures, getCreativityExecutionProfile, getExecutionProfile, resolveProseVoice } from '../../config/configManager.js';
 import { createBackup } from '../../config/backupManager.js';
 import { setActiveBeat, loadState } from '../../config/stateManager.js';
 import {
@@ -33,7 +35,8 @@ import {
   pruneCondensedBeatsNotIn,
   condenseBeatPlan,
   condenseChapterProse,
-  updateStorySoFar
+  updateStorySoFar,
+  looksMidSentenceTruncated
 } from '../../config/condensedManager.js';
 import {
   learnFromAuthorChange,
@@ -51,6 +54,7 @@ import {
 import { runContinuityCritic, auditChapterBeatOnDemand } from './critic.js';
 import {
   chooseWriteGranularity,
+  chooseProseVoice,
   runStepByStepBeatDrafting,
   runSkeletonFirstBeatDrafting
 } from './steps.js';
@@ -627,6 +631,17 @@ export async function runWriteChapterWorkflow({
     const bibleQueryTerms = [beat.characters, beat.location, beat.title, (beat.action || '').slice(0, 220), beatEditNotes]
       .filter(Boolean)
       .join(' ');
+    // Ensure RAG index is re-populated if LanceDB auto-repair wiped it earlier in the session
+    if (vectorStore?.needsResync && embedder) {
+      const resyncSpinner = activeUi.spinner('Re-syncing repaired LanceDB index before drafting...').start();
+      try {
+        await syncAllFiles({ cwd, vectorStore, embedder, config });
+        resyncSpinner.succeed('Repaired LanceDB index re-synced.');
+      } catch (err) {
+        resyncSpinner.warn(`Index re-sync warning: ${err.message}`);
+      }
+    }
+
     let { tier1, tier2 } = await retrieveBeatRagContext({
       baseQueryTerms: bibleQueryTerms,
       embedder,
@@ -689,7 +704,24 @@ export async function runWriteChapterWorkflow({
       scope: 'writing'
     });
 
-    const profile = getExecutionProfile(isRevision ? 'EDIT_BEAT' : 'WRITE_BEAT', config);
+    // Adjustable Prose Voice (Literal 0.3 / Natural 0.55 / Literary 0.7) — default from config
+    let proseVoice = resolveProseVoice(config?.generation?.defaultProseVoice || config?.defaultProseVoice || 'natural');
+    if (!isRevision && activeUi.isInteractive) {
+      const chosenVoice = await chooseProseVoice({
+        beat,
+        config,
+        activeUi,
+        isRevision
+      });
+      if (chosenVoice === '__back__') {
+        if (isTargetedBeat || b === 0) return;
+        b -= 2;
+        continue;
+      }
+      proseVoice = resolveProseVoice(chosenVoice);
+    }
+
+    const profile = getExecutionProfile(isRevision ? 'EDIT_BEAT' : 'WRITE_BEAT', config, null, proseVoice);
     const creativityDirective = buildCreativityDirective('off');
     const writeTemp = profile.temperatureWrite;
     const reasoningEffort = profile.reasoningEffort;
@@ -700,29 +732,27 @@ export async function runWriteChapterWorkflow({
       ? (activeStyle && !instructions.includes(activeStyle)
           ? `${activeStyle}\n\n${instructions.trim()}`
           : instructions.trim())
-      : (activeStyle || '(Deliver immersive, sensory-rich prose in consistent POV and tense.)');
+      : (activeStyle || '(Deliver immersive, grounded prose in consistent POV and tense.)');
 
-    // STATIC PREFIX (System Message): Byte-identical for EVERY beat in Chapter N to maximize Groq prefix caching
-    const systemPrompt = `You are an acclaimed novelist writing narrative prose for a novel chapter.
-You write ONE BEAT at a time with uncompromising psychological depth, sensory immersion, and scene grounding.
+    const buildStaticSystem = (compact = false) => `You are an acclaimed novelist writing narrative prose for a novel chapter.
+You write ONE BEAT at a time with strict canon fidelity, sensory grounding, and human craft.
 
 <instruction_precedence>
-Hierarchy of Authority:
-1. Author's Original Writing Notes & Beat-Specific Instructions (Highest Precedence — exact tone, pacing, and scene blocking directives for this active beat)
-2. Learned Author Writing Taste & Last 3 Exact Author Changes (<learned_author_taste> — follow the author's demonstrated voice, dialogue cadence, imagery restraint, and prose rhythm whenever not overridden by Author's Original Notes)
-3. Chapter-Level Instructions (Middle Precedence — chapter-wide tension and pacing rules)
-4. Global Writing Style (Global Baseline Style)
-
-Truth Precedence: Specific Past Chapters & Manuscript Progress override global Story Bible lore when resolving continuity.
+1. Author's Original Writing Notes & Beat-Specific Instructions (Highest Precedence)
+2. Learned Author Writing Taste & Recent Exact Author Changes (<learned_author_taste>)
+3. Chapter-Level Instructions
+4. Global Writing Style
+Truth Precedence: Past Chapters & Progress override Story Bible lore.
 </instruction_precedence>
 
 <global_writing_instructions>
 ${globalInstructionsBlock}
 </global_writing_instructions>
 ${chapterInstructions ? `\n<chapter_writing_instructions>\n${chapterInstructions}\n</chapter_writing_instructions>\n` : ''}
-${creativityDirective}
+${compact ? '' : `${creativityDirective}\n\n`}${buildWriteBeatSystemPrompt({ proseVoice, compact })}`;
 
-${WRITE_BEAT_SYSTEM_PROMPT}`;
+    const systemPrompt = buildStaticSystem(false);
+    const compactSystemPrompt = buildStaticSystem(true);
 
     let revisionBlock = '';
     if (isRevision) {
@@ -877,11 +907,26 @@ ${beatEditNotes || 'Enhance the sensory immersion, dialogue rhythm, emotional de
 
       if (!beatProse || !firstAttempt && retryFeedback) {
         firstAttempt = false;
-        const dynamicUserPrompt = `${macroContinuityBlock ? `<macro_story_continuity>\n${macroContinuityBlock}\n</macro_story_continuity>\n\n` : ''}<chapter_scene_progression>
+        const budget = fitContextToBudget({
+          isPaid,
+          modelId: largeModel,
+          apiTier: config?.apiTier || 'free',
+          systemPrompt,
+          compactSystemPrompt,
+          desiredMaxTokens: maxTokens,
+          minOutputReserve: 2048,
+          preferredReasoningEffort: reasoningEffort,
+          sections: {
+            macroContinuityBlock,
+            storyBibleXml: activeStoryBibleXml,
+            relatedTier2Xml: relatedTier2Text ? `<related_manuscript_excerpts>\n${relatedTier2Text}\n</related_manuscript_excerpts>` : '',
+            tasteXml: tasteCtx.xml || ''
+          },
+          buildUserPrompt: (s) => `${s.macroContinuityBlock ? `<macro_story_continuity>\n${s.macroContinuityBlock}\n</macro_story_continuity>\n\n` : ''}<chapter_scene_progression>
 ${sceneProgressionBlock}
 </chapter_scene_progression>
 
-${activeStoryBibleXml ? `${activeStoryBibleXml}\n\n` : ''}${relatedTier2Text ? `<related_manuscript_excerpts>\n${relatedTier2Text}\n</related_manuscript_excerpts>\n\n` : ''}${tasteCtx.xml ? `${tasteCtx.xml}\n\n` : ''}### Immediate Narrative Seam:
+${s.storyBibleXml ? `${s.storyBibleXml}\n\n` : ''}${s.relatedTier2Xml ? `${s.relatedTier2Xml}\n\n` : ''}${s.tasteXml ? `${s.tasteXml}\n\n` : ''}### Immediate Narrative Seam:
 #### Verbatim Final Words from Preceding Scene:
 ${activeLastSnippet ? `"...${activeLastSnippet}"` : '(Opening of the chapter - establish setting and atmosphere)'}
 ${downstreamContext ? `\n${downstreamContext}` : ''}
@@ -895,26 +940,26 @@ ${downstreamContext ? `\n${downstreamContext}` : ''}
 ${beat.beatOutline || beat.action || 'Unspecified'}
 ${(beat.authorNotes || beat.goalHook) ? `- **Author's Notes (Supreme Vision for this Beat):**\n${beat.authorNotes || beat.goalHook}\n` : ''}${beat.instructions ? `- **Beat Instructions:** ${beat.instructions}\n` : ''}${beatClarifications ? `\n<beat_author_clarifications>\n${beatClarifications}\n</beat_author_clarifications>\n` : ''}${foresightBlock ? `\n${foresightBlock}\n` : ''}${revisionBlock ? `\n${revisionBlock}` : ''}
 ${retryFeedback ? `\n### Revision Notes (from previous attempt):\n${retryFeedback}\n` : ''}
-${isRevision ? `Write the revised and improved narrative prose for Beat ${beat.num}.` : `Write the continuous narrative prose for Beat ${beat.num} by dramatizing it into immersive literary fiction:
-- Transform the Beat Outline into fully realized narrative paragraphs with sensory atmosphere, physical blocking, spatial grounding, and natural dialogue cadence guided by the Author's Notes.
-- Group related actions, character gestures, and dialogue exchanges into breathing paragraphs.
-- Never output a mechanical line-by-line outline translation.
-- Convert all planned dialogue and delivery cues into natural literary dialogue, action beats, and physical gestures. Never copy delivery cues literally into dialogue tags (e.g. strictly no "said personifying" or "said matter-of-fact").
-- Output ONLY the continuous narrative prose for Beat ${beat.num}.`}`;
+${isRevision ? `Write the revised and improved narrative prose for Beat ${beat.num}.` : `Write the continuous narrative prose for Beat ${beat.num} following the active <prose_voice> (${proseVoice}) directive:
+- Transform the Beat Outline into breathing narrative paragraphs matching the voice register without skipping any numbered step.
+- Never output a mechanical line-by-line outline translation or repeat the closing passage of the previous beat.
+- Convert all planned dialogue and delivery cues into natural literary dialogue, action beats, and physical gestures (never literal cues like "said matter-of-fact").
+- Output ONLY the continuous narrative prose for Beat ${beat.num}.`}`
+        });
 
         await enforceWorkflowCooldown({
           groqClient,
           config,
           activeUi,
           modelKey: 'large',
-          estimatedTokens: 2000
+          estimatedTokens: Math.min(3000, budget.estimatedInputTokens + 800)
         });
 
         const sink = activeUi.createStreamSink({
           mode: 'raw',
           targetPath: relChapterPath,
           label: `Beat ${beat.num}: ${beat.title}`,
-          header: activeUi.isCli ? chalk.bold.green(`\nGenerating Beat ${beat.num} prose:\n\n`) : ''
+          header: activeUi.isCli ? chalk.bold.green(`\nGenerating Beat ${beat.num} prose (${proseVoice}):\n\n`) : ''
         });
         beatProse = '';
 
@@ -922,12 +967,12 @@ ${isRevision ? `Write the revised and improved narrative prose for Beat ${beat.n
           beatProse = await groqClient.streamChatCompletion({
             model: 'large',
             messages: [
-              { role: 'system', content: systemPrompt },
-              { role: 'user', content: dynamicUserPrompt }
+              { role: 'system', content: budget.systemPrompt },
+              { role: 'user', content: budget.userPrompt }
             ],
             temperature: writeTemp,
-            maxTokens,
-            reasoningEffort,
+            maxTokens: budget.maxTokens,
+            reasoningEffort: budget.reasoningEffort,
             sessionId: `chapter_${chapterNum}_beat_${beat.num}`,
             workflow: isRevision ? 'EDIT_BEAT' : 'WRITE_BEAT',
             onChunk: (delta) => {
@@ -937,6 +982,9 @@ ${isRevision ? `Write the revised and improved narrative prose for Beat ${beat.n
           sink.end(beatProse);
           if (groqClient?.quotaManager) {
             groqClient.quotaManager.recordGenerationEnd();
+          }
+          if (looksMidSentenceTruncated(beatProse)) {
+            activeUi.notify('warn', `\n⚠ Warning: Beat ${beat.num} appears truncated mid-sentence. Consider pressing [R]etry before accepting.`);
           }
         } catch (err) {
           sink.end(beatProse);
@@ -974,6 +1022,8 @@ ${isRevision ? `Write the revised and improved narrative prose for Beat ${beat.n
             beatClarifications,
             chapterInstructions,
             globalInstructions: globalInstructionsBlock,
+            proseVoice,
+            config,
             groqClient,
             sessionId: `chapter_${chapterNum}_beat_${beat.num}`
           });

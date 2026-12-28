@@ -13,9 +13,34 @@ const CONFIG_FILE = 'config.json';
 const INSTRUCTIONS_FILE = 'instructions.md';
 
 export const REASONING_LEVELS = ['low', 'medium', 'high'];
+export const PROSE_VOICE_TIERS = {
+  literal: {
+    temperature: 0.3,
+    label: 'Literal (0.3) — Bare outline fidelity, minimal embellishment'
+  },
+  natural: {
+    temperature: 0.55,
+    label: 'Natural (0.55) — Grounded rhythm, banter, and lived-in texture'
+  },
+  literary: {
+    temperature: 0.7,
+    label: 'Literary (0.7) — Measured imagery, cadence, and deeper subtext'
+  }
+};
+export const PROSE_VOICE_LEVELS = Object.keys(PROSE_VOICE_TIERS);
+
+export function resolveProseVoice(voice = 'natural') {
+  const key = String(voice || '').trim().toLowerCase();
+  return PROSE_VOICE_LEVELS.includes(key) ? key : 'natural';
+}
+
+export function resolveProseTemperature(voice = 'natural') {
+  return PROSE_VOICE_TIERS[resolveProseVoice(voice)].temperature;
+}
+
 export const INVARIANT_TEMPERATURES = {
   temperaturePlan: 0.1,
-  temperatureWrite: 0.3,
+  temperatureWrite: PROSE_VOICE_TIERS.natural.temperature,
   temperatureSummaries: 0.1
 };
 
@@ -35,7 +60,7 @@ export function getCreativityTemperatures() {
   return { ...INVARIANT_TEMPERATURES };
 }
 
-export function getExecutionProfile(workflow = '', config = {}, overridePlanningCreativity = null) {
+export function getExecutionProfile(workflow = '', config = {}, overridePlanningCreativity = null, overrideProseVoice = null) {
   const isPaid = config.apiTier === 'paid' || config.apiTier === 'developer';
   let defaultEffort = String(config.generation?.defaultReasoningEffort || config.defaultReasoningEffort || 'medium').toLowerCase();
   if (!REASONING_LEVELS.includes(defaultEffort)) {
@@ -44,13 +69,19 @@ export function getExecutionProfile(workflow = '', config = {}, overridePlanning
   if (!isPaid && defaultEffort === 'high') {
     defaultEffort = 'medium';
   }
+  const proseVoice = resolveProseVoice(
+    overrideProseVoice || config.generation?.defaultProseVoice || config.defaultProseVoice || 'natural'
+  );
+  const proseTemp = resolveProseTemperature(proseVoice);
 
   // 1. Open Questions Workflows (120B model at high reasoning — allowed on both Free & Paid tier)
   if (workflow === 'INIT_QUESTIONS' || workflow === 'PLAN_BEAT_QUESTIONS') {
     return {
       reasoningEffort: 'high',
       maxTokens: 3072,
-      ...INVARIANT_TEMPERATURES
+      ...INVARIANT_TEMPERATURES,
+      proseVoice,
+      temperatureWrite: proseTemp
     };
   }
 
@@ -71,6 +102,8 @@ export function getExecutionProfile(workflow = '', config = {}, overridePlanning
       reasoningEffort: effort,
       maxTokens: 4096,
       ...INVARIANT_TEMPERATURES,
+      proseVoice,
+      temperatureWrite: proseTemp,
       ...(isPlanning ? { temperaturePlan: planTemp } : {})
     };
   }
@@ -79,7 +112,9 @@ export function getExecutionProfile(workflow = '', config = {}, overridePlanning
   return {
     reasoningEffort: defaultEffort,
     maxTokens: 2048,
-    ...INVARIANT_TEMPERATURES
+    ...INVARIANT_TEMPERATURES,
+    proseVoice,
+    temperatureWrite: proseTemp
   };
 }
 
@@ -195,6 +230,7 @@ export function getDefaultConfig() {
       enableContinuityCritic: true,
       enablePlanCritic: true,
       defaultWriteGranularity: 'full_beat',
+      defaultProseVoice: 'natural',
       enableTasteLearning: true
     },
     defaultPlanningCreativity: 'balanced',
@@ -238,7 +274,7 @@ export async function loadConfig(cwd = process.cwd()) {
         ...defaults.generation,
         ...(parsed.generation || {}),
         temperaturePlan: resolvePlanningTemperature(resolvedPlanningCreativity),
-        temperatureWrite: INVARIANT_TEMPERATURES.temperatureWrite,
+        temperatureWrite: resolveProseTemperature(parsed.generation?.defaultProseVoice || parsed.defaultProseVoice || 'natural'),
         temperatureSummaries: INVARIANT_TEMPERATURES.temperatureSummaries,
         defaultReasoningEffort: resolvedReasoning,
         defaultPlanningCreativity: resolvedPlanningCreativity,
@@ -254,7 +290,8 @@ export async function loadConfig(cwd = process.cwd()) {
           parsed.generation?.defaultWriteGranularity
         )
           ? parsed.generation.defaultWriteGranularity
-          : defaults.generation.defaultWriteGranularity
+          : defaults.generation.defaultWriteGranularity,
+        defaultProseVoice: resolveProseVoice(parsed.generation?.defaultProseVoice || parsed.defaultProseVoice || defaults.generation.defaultProseVoice)
       }
     };
     if (!config.groqApiKey && process.env.GROQ_API_KEY) {
@@ -585,6 +622,22 @@ export async function runOnboardingWizard(cwd = process.cwd()) {
 
   // Planning Mode is permanently locked to Balanced (0.1)
   const defaultPlanningCreativity = 'balanced';
+  let defaultProseVoice = 'natural';
+  if (process.stdin.isTTY) {
+    try {
+      defaultProseVoice = await select({
+        message: 'Default Prose Voice (/write):',
+        choices: [
+          { name: `${chalk.bold('natural')}  — Natural (0.55, Recommended): Grounded rhythm, banter, and lived-in texture`, value: 'natural' },
+          { name: `${chalk.bold('literal')}  — Literal (0.30): Bare outline fidelity, minimal embellishment`, value: 'literal' },
+          { name: `${chalk.bold('literary')} — Literary (0.70): Measured imagery, lyrical cadence, and deeper subtext`, value: 'literary' }
+        ],
+        default: 'natural'
+      });
+    } catch {
+      defaultProseVoice = 'natural';
+    }
+  }
 
   const newConfig = {
     ...defaults,
@@ -611,8 +664,9 @@ export async function runOnboardingWizard(cwd = process.cwd()) {
       defaultReasoningEffort,
       defaultPlanningCreativity,
       planningCreativity: defaultPlanningCreativity,
+      defaultProseVoice: resolveProseVoice(defaultProseVoice),
       temperaturePlan: resolvePlanningTemperature(defaultPlanningCreativity),
-      temperatureWrite: INVARIANT_TEMPERATURES.temperatureWrite,
+      temperatureWrite: resolveProseTemperature(defaultProseVoice),
       temperatureSummaries: INVARIANT_TEMPERATURES.temperatureSummaries,
       creativity: 'off'
     }
@@ -721,6 +775,12 @@ export async function validateAndSaveConfigUpdate(cwd = process.cwd(), updates =
   if (!isPaid && requestedEffort === 'high') requestedEffort = 'medium';
 
   const planningCreativity = 'balanced';
+  const nextProseVoice = resolveProseVoice(
+    updates.generation?.defaultProseVoice ||
+    updates.defaultProseVoice ||
+    existing.generation?.defaultProseVoice ||
+    defaults.generation.defaultProseVoice
+  );
 
   const nextConfig = {
     ...defaults,
@@ -757,8 +817,9 @@ export async function validateAndSaveConfigUpdate(cwd = process.cwd(), updates =
       defaultReasoningEffort: requestedEffort,
       defaultPlanningCreativity: planningCreativity,
       planningCreativity,
+      defaultProseVoice: nextProseVoice,
       temperaturePlan: resolvePlanningTemperature(planningCreativity),
-      temperatureWrite: INVARIANT_TEMPERATURES.temperatureWrite,
+      temperatureWrite: resolveProseTemperature(nextProseVoice),
       temperatureSummaries: INVARIANT_TEMPERATURES.temperatureSummaries,
       creativity: 'off'
     }
