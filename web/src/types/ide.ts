@@ -336,8 +336,9 @@ export interface OpenTab {
     originalName: string;
     filePath: string;
   };
-  // Special center-pane interactive tab kind (e.g. visual Memory mindmap)
-  tabKind?: 'memory';
+  // Special center-pane interactive tab kind (visual Memory mindmap or Bible directory)
+  tabKind?: 'memory' | 'bible-directory';
+  bibleDirectoryKind?: BibleEntityKind;
 }
 
 export interface CriticChecklist {

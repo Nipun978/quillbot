@@ -202,7 +202,9 @@ export default function App() {
 
   const syncOpenTabsWithDisk = useCallback(
     async (changedPaths: string[] = []) => {
-      const openRegularTabs = tabsRef.current.filter((t) => !t.specialKind && !t.bibleEntity && t.tabKind !== 'memory');
+      const openRegularTabs = tabsRef.current.filter(
+        (t) => !t.specialKind && !t.bibleEntity && t.tabKind !== 'memory' && t.tabKind !== 'bible-directory'
+      );
       const targets =
         changedPaths.length > 0
           ? openRegularTabs.filter((t) => changedPaths.includes(t.path))
@@ -818,6 +820,28 @@ export default function App() {
       tabKind: 'memory'
     };
     setTabs((prev) => [...prev, memoryTab]);
+    setActiveTabId(tabId);
+  }, []);
+
+  const openBibleDirectory = useCallback((kind: BibleEntityKind) => {
+    const tabId = `bible-dir:${kind}`;
+    const existing = tabsRef.current.find((t) => t.id === tabId);
+    if (existing) {
+      setActiveTabId(existing.id);
+      return;
+    }
+    const dirTab: OpenTab = {
+      id: tabId,
+      path: kind === 'characters' ? 'story-bible/characters.md' : 'story-bible/locations.md',
+      name: kind === 'characters' ? 'Characters' : 'Locations',
+      content: '',
+      savedContent: '',
+      wordCount: 0,
+      viewMode: 'preview',
+      tabKind: 'bible-directory',
+      bibleDirectoryKind: kind
+    };
+    setTabs((prev) => [...prev, dirTab]);
     setActiveTabId(tabId);
   }, []);
 
@@ -1595,6 +1619,7 @@ export default function App() {
                   onOpenFile={openFile}
                   onOpenMemory={openMemoryTab}
                   onOpenBibleEntity={openBibleEntity}
+                  onOpenBibleDirectory={openBibleDirectory}
                   onCreateBibleEntity={(kind) => setCreateBibleEntityKind(kind)}
                   onDeleteBibleEntity={handleDeleteBibleEntity}
                   onCreateFile={handleCreateFile}
@@ -1662,6 +1687,13 @@ export default function App() {
               onTriggerCommand={triggerCommand}
               onOpenFullFile={(relPath) => openFile(relPath)}
               onOpenBibleEntity={openBibleEntity}
+              bibleDirectoryApi={{
+                characters: tree?.characters?.entries || [],
+                locations: tree?.locations?.entries || [],
+                readFile: client.readFile,
+                createEntity: (kind) => setCreateBibleEntityKind(kind),
+                deleteEntity: handleDeleteBibleEntity
+              }}
               memoryApi={{
                 fetchMemory: client.fetchMemoryGraph,
                 saveLayout: client.saveMemoryLayout,

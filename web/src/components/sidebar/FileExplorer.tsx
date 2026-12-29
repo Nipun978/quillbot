@@ -14,6 +14,7 @@ import {
   Globe,
   Layers,
   MapPin,
+  Maximize2,
   Pencil,
   Plus,
   Route,
@@ -31,6 +32,7 @@ interface FileExplorerProps {
   onOpenFile: (relPath: string, jumpBeatNum?: number) => void;
   onOpenMemory?: () => void;
   onOpenBibleEntity?: (kind: BibleEntityKind, name: string) => void;
+  onOpenBibleDirectory?: (kind: BibleEntityKind) => void;
   onCreateBibleEntity?: (kind: BibleEntityKind) => void;
   onDeleteBibleEntity?: (kind: BibleEntityKind, name: string) => Promise<void>;
   onCreateFile: (relPath: string) => Promise<void>;
@@ -85,6 +87,7 @@ export function FileExplorer({
   onOpenFile,
   onOpenMemory,
   onOpenBibleEntity,
+  onOpenBibleDirectory,
   onCreateBibleEntity,
   onDeleteBibleEntity,
   onCreateFile,
@@ -505,7 +508,7 @@ export function FileExplorer({
     if (!container) return;
     const rect = container.getBoundingClientRect();
     const minPx = 72;
-    const maxPx = Math.max(minPx, Math.floor(rect.height * 0.78));
+    const maxPx = Math.max(minPx, Math.min(Math.floor(rect.height * 0.48), 385));
 
     const onMove = (moveEvent: MouseEvent) => {
       const nextHeight = Math.max(minPx, Math.min(maxPx, Math.round(rect.bottom - moveEvent.clientY)));
@@ -602,12 +605,12 @@ export function FileExplorer({
           <span className="w-8 h-0.5 rounded-full opacity-50" style={{ background: 'var(--text-muted)' }} />
         </div>
 
-        {/* Bottom Dock: Hugs visible content snugly at the bottom, grows when expanded */}
+        {/* Bottom Dock: Hugs visible content snugly at the bottom, capped at ~48% / 385px */}
         <div
           className="shrink-0 overflow-y-auto px-1.5 py-2 space-y-2"
           style={{
             background: 'var(--bg-panel)',
-            maxHeight: bottomMaxPx !== null ? `${bottomMaxPx}px` : '60%'
+            maxHeight: bottomMaxPx !== null ? `min(${bottomMaxPx}px, 48%, 385px)` : 'min(48%, 385px)'
           }}
         >
         {/* Story Bible */}
@@ -854,9 +857,27 @@ export function FileExplorer({
               {/* Expanded Drawer for Characters / Locations / Story Bible Folder */}
               {expandedBibleTile === 'characters' && (
                 <div
-                  className="rounded-lg border p-1 space-y-0.5 max-h-40 overflow-y-auto"
+                  className="rounded-lg border p-1 space-y-0.5"
                   style={{ background: 'var(--bg-input)', borderColor: 'var(--border)' }}
                 >
+                  <div className="flex items-center justify-between px-1.5 py-0.5">
+                    <span className="text-[10px] font-medium uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                      {filteredCharacters.length} Character{filteredCharacters.length === 1 ? '' : 's'}
+                    </span>
+                    {onOpenBibleDirectory && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenBibleDirectory('characters')}
+                        title="Expanded view — open all characters in center pane"
+                        aria-label="Open all characters in center pane"
+                        className="p-1 rounded-md hover:bg-[var(--bg-hover)] transition-colors"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
+                        <Maximize2 className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                  <div className="space-y-0.5 max-h-[84px] overflow-y-auto">
                   {filteredCharacters.length > 0 ? (
                     filteredCharacters.map((entry) => {
                       const entityKey = `story-bible/characters.md#${entry.name}`;
@@ -905,14 +926,33 @@ export function FileExplorer({
                       No characters yet — click + on Characters.
                     </div>
                   )}
+                  </div>
                 </div>
               )}
 
               {expandedBibleTile === 'locations' && (
                 <div
-                  className="rounded-lg border p-1 space-y-0.5 max-h-40 overflow-y-auto"
+                  className="rounded-lg border p-1 space-y-0.5"
                   style={{ background: 'var(--bg-input)', borderColor: 'var(--border)' }}
                 >
+                  <div className="flex items-center justify-between px-1.5 py-0.5">
+                    <span className="text-[10px] font-medium uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                      {filteredLocations.length} Location{filteredLocations.length === 1 ? '' : 's'}
+                    </span>
+                    {onOpenBibleDirectory && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenBibleDirectory('locations')}
+                        title="Expanded view — open all locations in center pane"
+                        aria-label="Open all locations in center pane"
+                        className="p-1 rounded-md hover:bg-[var(--bg-hover)] transition-colors"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
+                        <Maximize2 className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                  <div className="space-y-0.5 max-h-[84px] overflow-y-auto">
                   {filteredLocations.length > 0 ? (
                     filteredLocations.map((entry) => {
                       const entityKey = `story-bible/locations.md#${entry.name}`;
@@ -961,6 +1001,7 @@ export function FileExplorer({
                       No locations yet — click + on Locations.
                     </div>
                   )}
+                  </div>
                 </div>
               )}
 

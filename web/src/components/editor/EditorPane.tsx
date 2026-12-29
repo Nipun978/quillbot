@@ -11,14 +11,17 @@ import {
   FileText,
   GitCompare,
   Loader2,
+  MapPin,
   PencilLine,
   Save,
   Sparkles,
+  User,
   Wand2,
   X
 } from 'lucide-react';
 import type {
   BibleEntityKind,
+  BibleEntitySummary,
   CriticAuditResponse,
   EditorContextSelection,
   EditorViewMode,
@@ -38,6 +41,7 @@ import { DiffMergeView } from './DiffMergeView';
 import { InlineAssistPopover } from './InlineAssistPopover';
 import { MarkdownToolbar } from './MarkdownToolbar';
 import { MemoryTab } from '../memory/MemoryTab';
+import { BibleDirectoryTab } from '../bible/BibleDirectoryTab';
 
 export function isMarkdownFilePath(filePath = ''): boolean {
   const withoutHash = String(filePath || '').trim().split('#')[0];
@@ -92,6 +96,13 @@ interface EditorPaneProps {
   onTriggerCommand: (cmd: string) => void;
   onOpenFullFile?: (relPath: string) => void;
   onOpenBibleEntity?: (kind: BibleEntityKind, name: string) => void;
+  bibleDirectoryApi?: {
+    characters: BibleEntitySummary[];
+    locations: BibleEntitySummary[];
+    readFile: (relPath: string) => Promise<{ content: string }>;
+    createEntity: (kind: BibleEntityKind) => void;
+    deleteEntity: (kind: BibleEntityKind, name: string) => Promise<void>;
+  };
   memoryApi?: {
     fetchMemory: () => Promise<MemoryGraphData>;
     saveLayout: (layout: MemoryLayout) => Promise<{ layout: MemoryLayout }>;
@@ -152,6 +163,7 @@ export function EditorPane({
   onTriggerCommand,
   onOpenFullFile,
   onOpenBibleEntity,
+  bibleDirectoryApi,
   memoryApi,
   onInlineAssist,
   onCommitInlineAssist,
@@ -306,9 +318,11 @@ export function EditorPane({
   }
 
   const isMemoryTab = activeTab.tabKind === 'memory';
-  const isDirty = !isMemoryTab && !activeTab.specialKind && activeTab.content !== activeTab.savedContent;
-  const isMarkdownTab = Boolean(!isMemoryTab && (activeTab.bibleEntity || activeTab.specialKind || isMarkdownFilePath(activeTab.path)));
-  const isChapterTab = Boolean(!isMemoryTab && !activeTab.specialKind && activeTab.fileKind === 'chapter');
+  const isBibleDirTab = activeTab.tabKind === 'bible-directory' && Boolean(activeTab.bibleDirectoryKind);
+  const isCustomPaneTab = isMemoryTab || isBibleDirTab;
+  const isDirty = !isCustomPaneTab && !activeTab.specialKind && activeTab.content !== activeTab.savedContent;
+  const isMarkdownTab = Boolean(!isCustomPaneTab && (activeTab.bibleEntity || activeTab.specialKind || isMarkdownFilePath(activeTab.path)));
+  const isChapterTab = Boolean(!isCustomPaneTab && !activeTab.specialKind && activeTab.fileKind === 'chapter');
   const effectiveViewMode: EditorViewMode = isMarkdownTab
     ? (activeTab.viewMode === 'preview' || activeTab.viewMode === 'diff'
       ? activeTab.viewMode
@@ -376,11 +390,19 @@ export function EditorPane({
               >
                 {tab.tabKind === 'memory' ? (
                   <Database className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--success)' }} />
+                ) : tab.tabKind === 'bible-directory' ? (
+                  tab.bibleDirectoryKind === 'locations' ? (
+                    <MapPin className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--cyan)' }} />
+                  ) : (
+                    <User className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-hover)' }} />
+                  )
                 ) : (
                   <FileText className="w-3.5 h-3.5 shrink-0" style={{ color: tab.specialKind ? 'var(--cyan)' : undefined }} />
                 )}
                 <span>{tab.specialTitle || tab.name}</span>
-                {tab.tabKind !== 'memory' && dirty && <span className="w-2 h-2 rounded-full bg-amber-400" title="Unsaved changes" />}
+                {tab.tabKind !== 'memory' && tab.tabKind !== 'bible-directory' && dirty && (
+                  <span className="w-2 h-2 rounded-full bg-amber-400" title="Unsaved changes" />
+                )}
                 {!tab.specialKind && (
                   <button
                     type="button"
@@ -505,7 +527,7 @@ export function EditorPane({
       )}
 
       {/* Sub-header Line: File Path on Left + Inline Edit / Read Only / Autosave / Save on Right */}
-      {!activeTab.specialKind && !isMemoryTab && (
+      {!activeTab.specialKind && !isCustomPaneTab && (
         <div
           className="px-3 py-1.5 border-b flex items-center justify-between gap-2 flex-nowrap shrink-0"
           style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)' }}
@@ -599,7 +621,7 @@ export function EditorPane({
       )}
 
       {/* On-Demand Critic Results Drawer */}
-      {!activeTab.specialKind && !isMemoryTab && (criticLoading || criticReport || criticError) && (
+      {!activeTab.specialKind && !isCustomPaneTab && (criticLoading || criticReport || criticError) && (
         <div
           className="px-3 py-2 border-b text-xs space-y-1.5 max-h-48 overflow-y-auto shrink-0"
           style={{
@@ -690,7 +712,7 @@ export function EditorPane({
       )}
 
       {/* Beat Jump Buttons Row (placed below toolbar so beats wrap cleanly with no overflowing scrollbar) */}
-      {!activeTab.specialKind && !isMemoryTab && (activeTab.fileKind === 'plan' || activeTab.fileKind === 'chapter') && (
+      {!activeTab.specialKind && !isCustomPaneTab && (activeTab.fileKind === 'plan' || activeTab.fileKind === 'chapter') && (
         <div
           className="px-3 py-1.5 border-b shrink-0"
           style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)' }}
@@ -722,6 +744,18 @@ export function EditorPane({
             onSaveRaw={memoryApi.saveRaw}
             onOpenBibleEntity={onOpenBibleEntity}
             onOpenFile={onOpenFullFile}
+          />
+        </div>
+      ) : isBibleDirTab && bibleDirectoryApi && activeTab.bibleDirectoryKind ? (
+        <div className="flex-1 min-h-0 overflow-hidden flex">
+          <BibleDirectoryTab
+            kind={activeTab.bibleDirectoryKind}
+            entries={activeTab.bibleDirectoryKind === 'characters' ? bibleDirectoryApi.characters : bibleDirectoryApi.locations}
+            onReadFile={bibleDirectoryApi.readFile}
+            onOpenEntity={(k, name) => onOpenBibleEntity?.(k, name)}
+            onCreateEntity={bibleDirectoryApi.createEntity}
+            onDeleteEntity={bibleDirectoryApi.deleteEntity}
+            onOpenFullFile={(relPath) => onOpenFullFile?.(relPath)}
           />
         </div>
       ) : (
@@ -896,7 +930,7 @@ export function EditorPane({
       )}
 
       {/* Subtle Editor Footer */}
-      {!isMemoryTab && (
+      {!isCustomPaneTab && (
       <div
         className="h-6 px-3 border-t flex items-center justify-between text-[10px] shrink-0"
         style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)', color: 'var(--text-muted)' }}
