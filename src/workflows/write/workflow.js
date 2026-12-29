@@ -26,6 +26,7 @@ import { formatCriticFixFeedback } from '../../ui/reviewPrompt.js';
 import { syncAllFiles } from '../../rag/fileSync.js';
 import { resolveUiAdapter, isEscapeBack } from '../../ui/uiAdapter.js';
 import { enforceWorkflowCooldown } from '../../llm/quotaManager.js';
+import { autoTagTextWithWorkspaceBible } from '../../parsers/tagParser.js';
 import {
   loadStoryContextForChapter,
   loadCondensedBeats,
@@ -1257,7 +1258,13 @@ export async function generateChapterSummary({
     });
 
     await createBackup(summaryFile, cwd);
-    await fs.writeFile(summaryFile, summaryText.trim(), 'utf8');
+    const strippedSummaryBody = summaryText.trim().replace(/^\s*(?:[-*]\s*)?\*\*OKF:\*\*[^\n]*\n?/gim, '').trim();
+    const cleanSummaryBody = await autoTagTextWithWorkspaceBible(strippedSummaryBody, cwd, config, {
+      filePath: relSummaryPath,
+      removeLegacyBoilerplate: true,
+      stripUnresolvedTags: true
+    });
+    await fs.writeFile(summaryFile, `${cleanSummaryBody}\n`, 'utf8');
     spinner.succeed(`Saved summary to ${relSummaryPath}`);
 
     // Requirement 4 & 5: Update story-so-far.md

@@ -26,6 +26,7 @@ import {
   parseClarificationQuestions,
   serializeClarificationQuestions
 } from '../parsers/planParser.js';
+import { autoTagTextWithWorkspaceBible } from '../parsers/tagParser.js';
 import {
   saveCondensedBeatPlan,
   saveCondensedBeatProse,
@@ -41,7 +42,14 @@ import {
   assemblePlanningStyle,
   retrieveScopedPlanContext
 } from '../workflows/plan/context.js';
-import { runPlanCritic } from '../workflows/plan/critic.js';
+import {
+  runPlanCritic,
+  loadKnownStoryBibleCharacterNames,
+  loadKnownStoryBibleLocationNames,
+  filterResolvedMissingEntities
+} from '../workflows/plan/critic.js';
+import { loadIgnoredEntities, addIgnoredEntity } from '../config/ignoredEntitiesManager.js';
+import { loadStoryBibleGraphContext } from './graphService.js';
 import { getLastNWords, getFirstNWords, retrieveBeatRagContext } from '../workflows/write/context.js';
 import { runContinuityCritic } from '../workflows/write/critic.js';
 import { commitBeatToChapter, generateChapterSummary } from '../workflows/write/workflow.js';
@@ -753,13 +761,19 @@ Draft the Chapter Title, Chapter Summary (1-2 paragraphs), and Chapter Instructi
         chapterOriginalNotes: this.state.foundation.notes || '',
         beatOriginalNotes: beat.notes || ''
       });
+      const beatGraphXml = await loadStoryBibleGraphContext(this.cwd, config, [
+        beatGuidance,
+        this.state.chapterTitle || '',
+        header.chapterSummary || '',
+        prevBeat?.planDraft || ''
+      ]);
       const beatContextBlock = [
         priorSummaries.length > 0 ? `### Prior Beats in Chapter ${chNum}:\n${priorSummaries.map((s) => `- ${s}`).join('\n')}` : '',
         prevBeat?.planDraft ? `### Immediate Preceding Beat Plan (Beat ${beatNum - 1}):\n${stripCreativityComments(prevBeat.planDraft)}` : ''
       ].filter(Boolean).join('\n\n') || '(First beat of this chapter)';
 
       const profile = getExecutionProfile('PLAN_CHAPTER_BEAT', config);
-      const prompt = `${instructions ? `<system_instructions>\n${instructions.trim()}\n</system_instructions>\n\n` : ''}${storyBibleXml ? `${storyBibleXml}\n\n` : ''}${macroBlock ? `<macro_story_continuity>\n${macroBlock}\n</macro_story_continuity>\n\n` : ''}${beatOriginalXml ? `${beatOriginalXml}\n\n` : ''}${tasteCtx.xml ? `${tasteCtx.xml}\n\n` : ''}<chapter_foundation>
+      const prompt = `${instructions ? `<system_instructions>\n${instructions.trim()}\n</system_instructions>\n\n` : ''}${storyBibleXml ? `${storyBibleXml}\n\n` : ''}${beatGraphXml ? `${beatGraphXml}\n\n` : ''}${macroBlock ? `<macro_story_continuity>\n${macroBlock}\n</macro_story_continuity>\n\n` : ''}${beatOriginalXml ? `${beatOriginalXml}\n\n` : ''}${tasteCtx.xml ? `${tasteCtx.xml}\n\n` : ''}<chapter_foundation>
 Chapter Title: ${this.state.chapterTitle || header.title || `Chapter ${chNum}`}
 Chapter Summary: ${header.chapterSummary || this.state.foundation.events || ''}
 ${header.chapterInstructions ? `Chapter Instructions: ${header.chapterInstructions}` : ''}
@@ -808,7 +822,12 @@ Generate the deterministic, complete scene blueprint for Beat ${beatNum} definin
       });
       this.groqClient?.quotaManager?.recordGenerationEnd?.();
 
-      const planDraft = upsertBeatOriginalNotes(stripCreativityComments(draftRaw), beat.notes || '');
+      const rawPlanDraft = upsertBeatOriginalNotes(stripCreativityComments(draftRaw), beat.notes || '');
+      const planDraft = await autoTagTextWithWorkspaceBible(rawPlanDraft, this.cwd, config, {
+        filePath: `project/chapter-${padChapter(chNum)}/plan.md`,
+        removeLegacyBoilerplate: true,
+        stripUnresolvedTags: true
+      });
       const parsed = parseBeatsFromPlan(planDraft)[0];
       beat.title = parsed?.title || `Beat ${beatNum}`;
       beat.planDraft = planDraft;
@@ -993,6 +1012,43 @@ Generate the deterministic, complete scene blueprint for Beat ${beatNum} definin
     if (parsed?.title) beat.title = parsed.title;
     beat.planStatus = 'ready';
     this._emitState();
+    return this.getState();
+  }
+
+  async resolveMissingEntity({ kind, name, resolution = 'added' } = {}) {
+    if (!this.state) return null;
+    if (resolution === 'dismissed' && kind && name) {
+      await addIgnoredEntity(this.cwd, { kind, name });
+    }
+    return this.refreshMissingEntities();
+  }
+
+  async refreshMissingEntities() {
+    if (!this.state) return null;
+    const knownCharacterNames = await loadKnownStoryBibleCharacterNames(this.cwd);
+    const knownLocationNames = await loadKnownStoryBibleLocationNames(this.cwd);
+    const ignoredEntities = await loadIgnoredEntities(this.cwd);
+
+    let changed = false;
+    for (const beat of this.state.beats || []) {
+      const currentList = beat?.planCritic?.missingEntities;
+      if (!Array.isArray(currentList) || currentList.length === 0) continue;
+      const nextList = filterResolvedMissingEntities(currentList, {
+        knownCharacterNames,
+        knownLocationNames,
+        ignoredEntities
+      });
+      if (nextList.length !== currentList.length) {
+        beat.planCritic = {
+          ...beat.planCritic,
+          missingEntities: nextList
+        };
+        changed = true;
+      }
+    }
+    if (changed) {
+      this._emitState();
+    }
     return this.getState();
   }
 

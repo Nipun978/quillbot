@@ -3,11 +3,13 @@ import { EditorState, Compartment, StateEffect, StateField } from '@codemirror/s
 import { Decoration, type DecorationSet, EditorView, WidgetType, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap, redo, undo } from '@codemirror/commands';
 import { search, searchKeymap, highlightSelectionMatches, openSearchPanel } from '@codemirror/search';
+import { autocompletion, type CompletionContext, type CompletionResult } from '@codemirror/autocomplete';
 import { markdown } from '@codemirror/lang-markdown';
 import { syntaxHighlighting, HighlightStyle } from '@codemirror/language';
 import { tags } from '@lezer/highlight';
-import { isDarkTheme, type EditorContextSelection, type SelectionAnchorCoords, type ThemeMode } from '../../types/ide';
-import { beatActionsFacet, markdownTableField, obsidianLivePreviewExtension } from './obsidianLivePreview';
+import { isDarkTheme, type EditorContextSelection, type SelectionAnchorCoords, type TagSuggestion, type ThemeMode } from '../../types/ide';
+import { beatActionsFacet, markdownTableField, obsidianLivePreviewExtension, tagClickFacet } from './obsidianLivePreview';
+import { isManuscriptChapterPath, matchInlineTagsInLine } from './tagUtils';
 
 export interface CodeMirrorEditorHandle {
   scrollToPattern: (regex: RegExp) => void;
@@ -82,6 +84,9 @@ interface CodeMirrorEditorProps {
   onSave?: () => void;
   onBeatCritic?: (beatNum: number) => void;
   onBeatButterfly?: (beatNum: number) => void;
+  onOpenTag?: (rawTag: string) => void;
+  knownTagKeys?: ReadonlySet<string>;
+  onSuggestTags?: (params: { q: string; mode: 'at' | 'hash'; file?: string; targetFile?: string }) => Promise<{ items: TagSuggestion[] }>;
 }
 
 const markdownHighlight = HighlightStyle.define([
@@ -133,7 +138,10 @@ export const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, CodeMirrorEdi
       onQuickWrite,
       onSave,
       onBeatCritic,
-      onBeatButterfly
+      onBeatButterfly,
+      onOpenTag,
+      knownTagKeys,
+      onSuggestTags
     },
     ref
   ) {
@@ -150,6 +158,10 @@ export const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, CodeMirrorEdi
     const onSaveRef = useRef(onSave);
     const onBeatCriticRef = useRef(onBeatCritic);
     const onBeatButterflyRef = useRef(onBeatButterfly);
+    const onOpenTagRef = useRef(onOpenTag);
+    const knownTagKeysRef = useRef<ReadonlySet<string> | undefined>(knownTagKeys);
+    const onSuggestTagsRef = useRef(onSuggestTags);
+    const tagClickCompRef = useRef(new Compartment());
     const showHintRef = useRef(showQuickWriteHint);
     const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const filePathRef = useRef(filePath);
@@ -162,6 +174,9 @@ export const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, CodeMirrorEdi
     onSaveRef.current = onSave;
     onBeatCriticRef.current = onBeatCritic;
     onBeatButterflyRef.current = onBeatButterfly;
+    onOpenTagRef.current = onOpenTag;
+    knownTagKeysRef.current = knownTagKeys;
+    onSuggestTagsRef.current = onSuggestTags;
     showHintRef.current = showQuickWriteHint;
     filePathRef.current = filePath;
 
@@ -428,6 +443,81 @@ export const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, CodeMirrorEdi
         }
       ]);
 
+      const tagCompletionSource = async (context: CompletionContext): Promise<CompletionResult | null> => {
+        const suggestFn = onSuggestTagsRef.current;
+        if (!suggestFn || isManuscriptChapterPath(filePathRef.current)) return null;
+
+        // Pattern 1: @path/to/file.md#<query>
+        const fileHashMatch = context.matchBefore(/@([A-Za-z0-9_.\-/\\]+\.(?:md|txt))#[A-Za-z0-9_\s-]*$/i);
+        if (fileHashMatch) {
+          const hashIdx = fileHashMatch.text.lastIndexOf('#');
+          const targetFile = fileHashMatch.text.slice(1, hashIdx);
+          const q = fileHashMatch.text.slice(hashIdx + 1).trim();
+          try {
+            const res = await suggestFn({ q, mode: 'hash', file: filePathRef.current, targetFile });
+            if (!res.items.length) return null;
+            return {
+              from: fileHashMatch.from + hashIdx + 1,
+              options: res.items.map((it) => ({
+                label: it.label,
+                apply: it.insertText,
+                detail: it.detail,
+                type: 'constant'
+              })),
+              filter: false
+            };
+          } catch {
+            return null;
+          }
+        }
+
+        // Pattern 2: @<entity or file query>
+        const atMatch = context.matchBefore(/(?<![A-Za-z0-9._%+-])@[A-Za-z0-9_.\-/\\ ]*$/);
+        if (atMatch && (!atMatch.text.includes(' ') || atMatch.text.length <= 24)) {
+          const q = atMatch.text.slice(1).trim();
+          try {
+            const res = await suggestFn({ q, mode: 'at', file: filePathRef.current });
+            if (!res.items.length) return null;
+            return {
+              from: atMatch.from,
+              options: res.items.map((it) => ({
+                label: it.label,
+                apply: it.insertText,
+                detail: it.detail,
+                type: it.kind === 'character' ? 'variable' : it.kind === 'location' ? 'class' : 'text'
+              })),
+              filter: false
+            };
+          } catch {
+            return null;
+          }
+        }
+
+        // Pattern 3: standalone #<line query>
+        const lineHashMatch = context.matchBefore(/(?<![A-Za-z0-9/_&#\-:])#[A-Za-z0-9_-]*$/);
+        if (lineHashMatch) {
+          const q = lineHashMatch.text.slice(1).trim();
+          try {
+            const res = await suggestFn({ q, mode: 'hash', file: filePathRef.current, targetFile: filePathRef.current });
+            if (!res.items.length) return null;
+            return {
+              from: lineHashMatch.from + 1,
+              options: res.items.map((it) => ({
+                label: it.label,
+                apply: it.insertText,
+                detail: it.detail,
+                type: 'constant'
+              })),
+              filter: false
+            };
+          } catch {
+            return null;
+          }
+        }
+
+        return null;
+      };
+
       const state = EditorState.create({
         doc: value,
         extensions: [
@@ -448,6 +538,18 @@ export const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, CodeMirrorEdi
               onButterfly: onBeatButterflyRef.current ? (b) => onBeatButterflyRef.current?.(b) : undefined
             })
           ),
+          tagClickCompRef.current.of(
+            tagClickFacet.of({
+              enabled: Boolean(onOpenTagRef.current) && !isManuscriptChapterPath(filePathRef.current),
+              onOpenTag: (raw) => onOpenTagRef.current?.(raw),
+              knownTagKeys: knownTagKeysRef.current
+            })
+          ),
+          autocompletion({
+            override: [tagCompletionSource],
+            activateOnTyping: true,
+            maxRenderedOptions: 20
+          }),
           inlineCompRef.current.of(inlineMode ? [obsidianLivePreviewExtension(), markdownTableField] : []),
           quickWriteGhostField,
           saveKeymap,
@@ -455,6 +557,23 @@ export const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, CodeMirrorEdi
           EditorView.editorAttributes.of({ class: 'cm-mono-prose' }),
           readOnlyCompRef.current.of(EditorState.readOnly.of(readOnly)),
           EditorView.domEventHandlers({
+            mousedown: (event, view) => {
+              if ((event.ctrlKey || event.metaKey) && onOpenTagRef.current) {
+                const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
+                if (pos !== null) {
+                  const line = view.state.doc.lineAt(pos);
+                  const col = pos - line.from;
+                  const tagsInLine = matchInlineTagsInLine(line.text);
+                  const hit = tagsInLine.find((t) => col >= t.start && col <= t.end);
+                  if (hit) {
+                    event.preventDefault();
+                    onOpenTagRef.current(hit.raw);
+                    return true;
+                  }
+                }
+              }
+              return false;
+            },
             blur: (_event, view) => {
               clearIdleHint(view);
             },
@@ -585,6 +704,20 @@ export const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, CodeMirrorEdi
         )
       });
     }, [Boolean(onBeatCritic), Boolean(onBeatButterfly)]);
+
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      view.dispatch({
+        effects: tagClickCompRef.current.reconfigure(
+          tagClickFacet.of({
+            enabled: Boolean(onOpenTag) && !isManuscriptChapterPath(filePath),
+            onOpenTag: (raw) => onOpenTagRef.current?.(raw),
+            knownTagKeys
+          })
+        )
+      });
+    }, [Boolean(onOpenTag), filePath, knownTagKeys]);
 
     return <div ref={containerRef} className="h-full w-full overflow-hidden" />;
   }

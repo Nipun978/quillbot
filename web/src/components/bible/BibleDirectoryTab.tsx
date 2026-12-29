@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  ChevronDown,
+  ChevronRight,
   FileText,
   Loader2,
   MapPin,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Trash2,
   User,
   X
 } from 'lucide-react';
-import type { BibleEntityKind, BibleEntitySummary } from '../../types/ide';
+import type { BibleEntityKind, BibleEntitySummary, IgnoredEntitiesState } from '../../types/ide';
 
 interface BibleDirectoryTabProps {
   kind: BibleEntityKind;
@@ -20,6 +23,8 @@ interface BibleDirectoryTabProps {
   onCreateEntity: (kind: BibleEntityKind) => void;
   onDeleteEntity: (kind: BibleEntityKind, name: string) => Promise<void>;
   onOpenFullFile: (relPath: string) => void;
+  onFetchIgnored?: () => Promise<{ ignored: IgnoredEntitiesState }>;
+  onRestoreIgnored?: (kind: BibleEntityKind, name: string) => Promise<{ ignored: IgnoredEntitiesState }>;
 }
 
 interface ParsedSnippetMap {
@@ -70,11 +75,29 @@ export function BibleDirectoryTab({
   onOpenEntity,
   onCreateEntity,
   onDeleteEntity,
-  onOpenFullFile
+  onOpenFullFile,
+  onFetchIgnored,
+  onRestoreIgnored
 }: BibleDirectoryTabProps) {
   const [query, setQuery] = useState('');
   const [snippets, setSnippets] = useState<ParsedSnippetMap>({});
   const [loading, setLoading] = useState(false);
+  const [ignoredList, setIgnoredList] = useState<Array<{ name: string; key: string }>>([]);
+  const [ignoredOpen, setIgnoredOpen] = useState(false);
+
+  const loadIgnored = useCallback(async () => {
+    if (!onFetchIgnored) return;
+    try {
+      const res = await onFetchIgnored();
+      setIgnoredList(res?.ignored?.[kind] || []);
+    } catch {
+      setIgnoredList([]);
+    }
+  }, [onFetchIgnored, kind]);
+
+  useEffect(() => {
+    void loadIgnored();
+  }, [loadIgnored]);
 
   const isCharacters = kind === 'characters';
   const filePath = isCharacters ? 'story-bible/characters.md' : 'story-bible/locations.md';
@@ -283,6 +306,53 @@ export function BibleDirectoryTab({
                 </div>
               );
             })}
+          </div>
+        )}
+
+        {ignoredList.length > 0 && (
+          <div
+            className="max-w-6xl mx-auto mt-6 rounded-xl border overflow-hidden"
+            style={{ background: 'var(--bg-panel)', borderColor: 'var(--border)' }}
+          >
+            <button
+              type="button"
+              onClick={() => setIgnoredOpen((v) => !v)}
+              className="w-full px-3.5 py-2 flex items-center justify-between text-xs hover:bg-[var(--bg-hover)]"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              <span className="inline-flex items-center gap-1.5 font-medium">
+                {ignoredOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                Dismissed {title} ({ignoredList.length})
+              </span>
+              <span className="text-[10px] opacity-70">Hidden from planning Quick-Add flags</span>
+            </button>
+            {ignoredOpen && (
+              <div className="px-3.5 pb-3 pt-1 flex flex-wrap gap-1.5 border-t" style={{ borderColor: 'var(--border)' }}>
+                {ignoredList.map((item) => (
+                  <span
+                    key={item.key}
+                    className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px]"
+                    style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)' }}
+                  >
+                    <span>{item.name}</span>
+                    {onRestoreIgnored && (
+                      <button
+                        type="button"
+                        title={`Restore ${item.name} to planning Quick-Add checks`}
+                        onClick={async () => {
+                          const res = await onRestoreIgnored(kind, item.name);
+                          setIgnoredList(res?.ignored?.[kind] || []);
+                        }}
+                        className="p-0.5 rounded hover:bg-[var(--bg-hover)]"
+                        style={{ color: 'var(--accent-hover)' }}
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                      </button>
+                    )}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </div>

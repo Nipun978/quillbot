@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -22,10 +22,13 @@ import {
 import type {
   BibleEntityKind,
   BibleEntitySummary,
+  BibleRipplePatch,
   CriticAuditResponse,
   EditorContextSelection,
   EditorViewMode,
+  IgnoredEntitiesState,
   InlineAssistMode,
+  StoryBibleGraphData,
   InlineAssistProgressEvent,
   InlineAssistRequest,
   InlineAssistResponse,
@@ -33,8 +36,10 @@ import type {
   MemoryLayout,
   OpenTab,
   SelectionAnchorCoords,
+  TagSuggestion,
   ThemeMode
 } from '../../types/ide';
+import { isManuscriptChapterPath, isTagKnown, matchInlineTagsInLine } from './tagUtils';
 import { BeatBar } from './BeatBar';
 import { CodeMirrorEditor, type CodeMirrorEditorHandle } from './CodeMirrorEditor';
 import { DiffMergeView } from './DiffMergeView';
@@ -42,6 +47,7 @@ import { InlineAssistPopover } from './InlineAssistPopover';
 import { MarkdownToolbar } from './MarkdownToolbar';
 import { MemoryTab } from '../memory/MemoryTab';
 import { BibleDirectoryTab } from '../bible/BibleDirectoryTab';
+import { BibleGraphTab } from '../bible/BibleGraphTab';
 
 export function isMarkdownFilePath(filePath = ''): boolean {
   const withoutHash = String(filePath || '').trim().split('#')[0];
@@ -63,18 +69,83 @@ function isSafeMarkdownHref(href?: string): boolean {
   }
 }
 
-const SAFE_MARKDOWN_COMPONENTS = {
-  a: ({ href, children, ...rest }: any) => {
-    if (!isSafeMarkdownHref(href)) {
-      return <span>{children}</span>;
+function renderTextWithTagPills(
+  text: string,
+  onOpenTag?: (rawTag: string) => void,
+  knownTagKeys?: ReadonlySet<string>
+): ReactNode {
+  if (!onOpenTag || !text) return text;
+  const tags = matchInlineTagsInLine(text);
+  if (tags.length === 0) return text;
+  const nodes: ReactNode[] = [];
+  let cursor = 0;
+  tags.forEach((tag, idx) => {
+    if (tag.start > cursor) {
+      nodes.push(text.slice(cursor, tag.start));
     }
-    return (
-      <a href={href} target="_blank" rel="noopener noreferrer" {...rest}>
-        {children}
-      </a>
+    const known = isTagKnown(tag, knownTagKeys);
+    const modifier = !known
+      ? ' cm-live-tag-pill--missing'
+      : (tag.kind !== 'entity' ? ` cm-live-tag-pill--${tag.kind}` : '');
+    nodes.push(
+      <button
+        key={`${tag.raw}-${tag.start}-${idx}`}
+        type="button"
+        onClick={() => onOpenTag(tag.raw)}
+        title={known ? `Open ${tag.raw}` : `Unresolved tag (${tag.raw}) — not found in Story Bible`}
+        className={`cm-live-tag-pill${modifier}`}
+      >
+        {tag.kind === 'entity' ? `@${tag.displayLabel}` : tag.displayLabel}
+      </button>
+    );
+    cursor = tag.end;
+  });
+  if (cursor < text.length) {
+    nodes.push(text.slice(cursor));
+  }
+  return nodes;
+}
+
+function decorateChildrenWithTagPills(
+  children: ReactNode,
+  onOpenTag?: (rawTag: string) => void,
+  knownTagKeys?: ReadonlySet<string>
+): ReactNode {
+  if (!onOpenTag) return children;
+  if (typeof children === 'string') return renderTextWithTagPills(children, onOpenTag, knownTagKeys);
+  if (Array.isArray(children)) {
+    return children.map((child, i) =>
+      typeof child === 'string'
+        ? <Fragment key={i}>{renderTextWithTagPills(child, onOpenTag, knownTagKeys)}</Fragment>
+        : child
     );
   }
-};
+  return children;
+}
+
+function buildMarkdownComponents(
+  onOpenTag?: (rawTag: string) => void,
+  knownTagKeys?: ReadonlySet<string>
+) {
+  return {
+    a: ({ href, children, ...rest }: any) => {
+      if (!isSafeMarkdownHref(href)) {
+        return <span>{children}</span>;
+      }
+      return (
+        <a href={href} target="_blank" rel="noopener noreferrer" {...rest}>
+          {children}
+        </a>
+      );
+    },
+    p: ({ children, ...rest }: any) => <p {...rest}>{decorateChildrenWithTagPills(children, onOpenTag, knownTagKeys)}</p>,
+    li: ({ children, ...rest }: any) => <li {...rest}>{decorateChildrenWithTagPills(children, onOpenTag, knownTagKeys)}</li>,
+    td: ({ children, ...rest }: any) => <td {...rest}>{decorateChildrenWithTagPills(children, onOpenTag, knownTagKeys)}</td>,
+    h2: ({ children, ...rest }: any) => <h2 {...rest}>{decorateChildrenWithTagPills(children, onOpenTag, knownTagKeys)}</h2>,
+    h3: ({ children, ...rest }: any) => <h3 {...rest}>{decorateChildrenWithTagPills(children, onOpenTag, knownTagKeys)}</h3>,
+    blockquote: ({ children, ...rest }: any) => <blockquote {...rest}>{decorateChildrenWithTagPills(children, onOpenTag, knownTagKeys)}</blockquote>
+  };
+}
 
 interface EditorPaneProps {
   tabs: OpenTab[];
@@ -96,12 +167,34 @@ interface EditorPaneProps {
   onTriggerCommand: (cmd: string) => void;
   onOpenFullFile?: (relPath: string) => void;
   onOpenBibleEntity?: (kind: BibleEntityKind, name: string) => void;
+  onOpenTag?: (rawTag: string, currentFilePath?: string) => void;
+  knownTagKeys?: ReadonlySet<string>;
+  onSuggestTags?: (params: { q: string; mode: 'at' | 'hash'; file?: string; targetFile?: string }) => Promise<{ items: TagSuggestion[] }>;
+  pendingJumpLine?: { path: string; line: number } | null;
+  onClearJumpLine?: () => void;
   bibleDirectoryApi?: {
     characters: BibleEntitySummary[];
     locations: BibleEntitySummary[];
     readFile: (relPath: string) => Promise<{ content: string }>;
     createEntity: (kind: BibleEntityKind) => void;
     deleteEntity: (kind: BibleEntityKind, name: string) => Promise<void>;
+    fetchIgnored?: () => Promise<{ ignored: IgnoredEntitiesState }>;
+    restoreIgnored?: (kind: BibleEntityKind, name: string) => Promise<{ ignored: IgnoredEntitiesState }>;
+  };
+  bibleGraphApi?: {
+    fetchGraph: () => Promise<StoryBibleGraphData>;
+    saveLayout: (layout: { nodes: Record<string, { x: number; y: number }> }) => Promise<unknown>;
+    manageLink: (payload: {
+      sourceFilePath: string;
+      sourceHeading: string;
+      targetName: string;
+      relation: string;
+      previousRelation?: string;
+      mode: 'add' | 'remove' | 'update';
+      apply: boolean;
+    }) => Promise<{ filePath?: string; patch?: BibleRipplePatch; graph?: StoryBibleGraphData }>;
+    deleteEntity: (kind: BibleEntityKind, name: string) => Promise<void>;
+    startOkfTagging: () => void;
   };
   memoryApi?: {
     fetchMemory: () => Promise<MemoryGraphData>;
@@ -163,7 +256,13 @@ export function EditorPane({
   onTriggerCommand,
   onOpenFullFile,
   onOpenBibleEntity,
+  onOpenTag,
+  knownTagKeys,
+  onSuggestTags,
+  pendingJumpLine,
+  onClearJumpLine,
   bibleDirectoryApi,
+  bibleGraphApi,
   memoryApi,
   onInlineAssist,
   onCommitInlineAssist,
@@ -194,6 +293,31 @@ export function EditorPane({
   } | null>(null);
 
   const activeTab = tabs.find((t) => t.id === activeTabId) || null;
+  const activeTabPath = activeTab?.path || '';
+  const previewMarkdownComponents = useMemo(
+    () =>
+      buildMarkdownComponents(
+        onOpenTag && activeTabPath && !isManuscriptChapterPath(activeTabPath)
+          ? (rawTag: string) => onOpenTag(rawTag, activeTabPath)
+          : undefined,
+        knownTagKeys
+      ),
+    [onOpenTag, activeTabPath, knownTagKeys]
+  );
+
+  useEffect(() => {
+    if (!activeTab || !pendingJumpLine) return;
+    if (activeTab.path !== pendingJumpLine.path) return;
+    if (activeTab.viewMode === 'preview') {
+      onChangeTabViewMode(activeTab.id, 'inline');
+      return;
+    }
+    const timer = setTimeout(() => {
+      cmRef.current?.scrollToLine(pendingJumpLine.line);
+      onClearJumpLine?.();
+    }, 60);
+    return () => clearTimeout(timer);
+  }, [activeTab?.id, activeTab?.path, activeTab?.viewMode, pendingJumpLine, onClearJumpLine, onChangeTabViewMode]);
 
   useEffect(() => {
     setSelCoords(null);
@@ -319,7 +443,8 @@ export function EditorPane({
 
   const isMemoryTab = activeTab.tabKind === 'memory';
   const isBibleDirTab = activeTab.tabKind === 'bible-directory' && Boolean(activeTab.bibleDirectoryKind);
-  const isCustomPaneTab = isMemoryTab || isBibleDirTab;
+  const isBibleGraphTab = activeTab.tabKind === 'bible-graph';
+  const isCustomPaneTab = isMemoryTab || isBibleDirTab || isBibleGraphTab;
   const isDirty = !isCustomPaneTab && !activeTab.specialKind && activeTab.content !== activeTab.savedContent;
   const isMarkdownTab = Boolean(!isCustomPaneTab && (activeTab.bibleEntity || activeTab.specialKind || isMarkdownFilePath(activeTab.path)));
   const isChapterTab = Boolean(!isCustomPaneTab && !activeTab.specialKind && activeTab.fileKind === 'chapter');
@@ -756,6 +881,21 @@ export function EditorPane({
             onCreateEntity={bibleDirectoryApi.createEntity}
             onDeleteEntity={bibleDirectoryApi.deleteEntity}
             onOpenFullFile={(relPath) => onOpenFullFile?.(relPath)}
+            onFetchIgnored={bibleDirectoryApi.fetchIgnored}
+            onRestoreIgnored={bibleDirectoryApi.restoreIgnored}
+          />
+        </div>
+      ) : isBibleGraphTab && bibleGraphApi ? (
+        <div className="flex-1 min-h-0 overflow-hidden flex">
+          <BibleGraphTab
+            theme={theme}
+            onFetchGraph={bibleGraphApi.fetchGraph}
+            onSaveLayout={bibleGraphApi.saveLayout}
+            onManageLink={bibleGraphApi.manageLink}
+            onOpenBibleEntity={(k, name) => onOpenBibleEntity?.(k, name)}
+            onOpenFile={(relPath) => onOpenFullFile?.(relPath)}
+            onDeleteEntity={bibleGraphApi.deleteEntity}
+            onStartOkfTagging={bibleGraphApi.startOkfTagging}
           />
         </div>
       ) : (
@@ -780,7 +920,12 @@ export function EditorPane({
           />
         ) : isMarkdownTab && effectiveViewMode === 'preview' ? (
           <div className="flex-1 overflow-y-auto px-8 py-6 max-w-3xl mx-auto quill-markdown">
-            <ReactMarkdown remarkPlugins={[remarkGfm]} components={SAFE_MARKDOWN_COMPONENTS}>{readOnlyMarkdown}</ReactMarkdown>
+            <ReactMarkdown
+              remarkPlugins={[remarkGfm]}
+              components={previewMarkdownComponents}
+            >
+              {readOnlyMarkdown}
+            </ReactMarkdown>
           </div>
         ) : (
           <div className="flex-1 h-full overflow-hidden">
@@ -797,6 +942,9 @@ export function EditorPane({
               onSelectionCoords={isChapterTab ? setSelCoords : undefined}
               onQuickWrite={isChapterTab ? (coords) => openInlineAssist('quick_write', coords) : undefined}
               onSave={() => handleSave(activeTab)}
+              onOpenTag={onOpenTag && !isChapterTab ? (rawTag) => onOpenTag(rawTag, activeTab.path) : undefined}
+              knownTagKeys={knownTagKeys}
+              onSuggestTags={onSuggestTags && !isChapterTab ? onSuggestTags : undefined}
               onBeatCritic={
                 !activeTab.specialKind && (activeTab.fileKind === 'chapter' || activeTab.fileKind === 'plan') && onAuditCritic
                   ? async (beatNum) => {

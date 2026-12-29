@@ -275,6 +275,60 @@ body,
   color: var(--accent-hover);
   border: 1px solid var(--accent);
 }
+.cm-live-tag-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-family: inherit;
+  font-size: 0.88em;
+  font-weight: 600;
+  line-height: 1.25;
+  padding: 0 6px;
+  margin: 0 1px;
+  border-radius: 9999px;
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  cursor: pointer;
+  vertical-align: baseline;
+  transition: filter 120ms ease, border-color 120ms ease;
+}
+.cm-live-tag-pill:hover {
+  filter: brightness(1.12);
+  border-color: var(--accent);
+}
+.cm-live-tag-pill--file,
+.cm-live-tag-pill--heading,
+.cm-live-tag-pill--line {
+  background: rgba(34, 211, 238, 0.12);
+  color: var(--cyan, #22d3ee);
+  border-color: rgba(34, 211, 238, 0.35);
+}
+.cm-live-tag-pill--missing {
+  background: rgba(245, 158, 11, 0.10);
+  color: var(--warning, #f59e0b);
+  border: 1px dashed rgba(245, 158, 11, 0.65);
+  font-weight: 500;
+}
+.cm-live-tag-source {
+  color: var(--accent-hover);
+  background: var(--accent-soft);
+  border-radius: 3px;
+  padding: 0 2px;
+  cursor: pointer;
+}
+.cm-tooltip-autocomplete {
+  background: var(--bg-elevated) !important;
+  border: 1px solid var(--border-strong) !important;
+  border-radius: 8px !important;
+  color: var(--text-primary) !important;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35) !important;
+  overflow: hidden;
+}
+.cm-tooltip-autocomplete > ul > li[aria-selected] {
+  background: var(--accent-soft) !important;
+  color: var(--text-primary) !important;
+}
 .cm-editor .cm-live-beat-actions {
   display: inline-flex;
   align-items: center;
@@ -470,4 +524,84 @@ body,
   border: 1px solid var(--border-strong);
   border-radius: 8px;
   overflow: hidden;
+}
+
+/* Red / Green Diff Highlighting across DiffMergeView, BibleRippleModal, and ReviewCard */
+[data-theme='quillbot-dark'],
+:root {
+  --diff-add-bg: rgba(74, 222, 128, 0.16);
+  --diff-add-word: rgba(74, 222, 128, 0.34);
+  --diff-add-border: rgba(74, 222, 128, 0.65);
+  --diff-add-text: #bbf7d0;
+  --diff-del-bg: rgba(248, 113, 113, 0.16);
+  --diff-del-word: rgba(248, 113, 113, 0.36);
+  --diff-del-border: rgba(248, 113, 113, 0.68);
+  --diff-del-text: #fecaca;
+}
+
+[data-theme='quillbot-light'] {
+  --diff-add-bg: #dcfce7;
+  --diff-add-word: #86efac;
+  --diff-add-border: #16a34a;
+  --diff-add-text: #14532d;
+  --diff-del-bg: #fee2e2;
+  --diff-del-word: #fca5a5;
+  --diff-del-border: #dc2626;
+  --diff-del-text: #7f1d1d;
+}
+
+.cm-mergeView .cm-merge-a .cm-changedLine,
+.cm-mergeView .cm-deletedChunk {
+  background: var(--diff-del-bg) !important;
+}
+.cm-mergeView .cm-merge-b .cm-changedLine,
+.cm-mergeView .cm-inlineChangedLine {
+  background: var(--diff-add-bg) !important;
+}
+.cm-mergeView .cm-merge-a .cm-changedText,
+.cm-mergeView .cm-deletedChunk .cm-deletedText {
+  background: var(--diff-del-word) !important;
+  color: var(--diff-del-text) !important;
+  border-radius: 2px;
+}
+.cm-mergeView .cm-merge-b .cm-changedText {
+  background: var(--diff-add-word) !important;
+  color: var(--diff-add-text) !important;
+  border-radius: 2px;
+}
+.cm-mergeView .cm-merge-a .cm-changedLineGutter,
+.cm-mergeView .cm-deletedLineGutter {
+  background: var(--diff-del-border) !important;
+}
+.cm-mergeView .cm-merge-b .cm-changedLineGutter {
+  background: var(--diff-add-border) !important;
+}
+
+.qb-diff-remove {
+  background: var(--diff-del-bg);
+  border-left: 3px solid var(--diff-del-border);
+  color: var(--diff-del-text);
+  padding: 2px 8px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.qb-diff-add {
+  background: var(--diff-add-bg);
+  border-left: 3px solid var(--diff-add-border);
+  color: var(--diff-add-text);
+  padding: 2px 8px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.qb-diff-word-remove {
+  background: var(--diff-del-word);
+  border-radius: 2px;
+  padding: 0 2px;
+  text-decoration: line-through;
+}
+.qb-diff-word-add {
+  background: var(--diff-add-word);
+  border-radius: 2px;
+  padding: 0 2px;
+  font-weight: 600;
 }

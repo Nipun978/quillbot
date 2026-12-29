@@ -11,7 +11,8 @@ import {
   parseBibleEntries,
   upsertBibleEntryByHeading,
   deleteBibleEntryByHeading,
-  extractPrimaryHeadingName
+  extractPrimaryHeadingName,
+  extractEntryAliasesAndId
 } from '../parsers/bibleParser.js';
 
 const BLOCKED_PATH_PREFIXES = ['.git', 'node_modules', '.quillbot/index', '.quillbot/backups'];
@@ -765,18 +766,28 @@ export async function deleteBibleEntity(cwd, rawKind, name) {
   const { fullPath } = resolveSafeWorkspacePath(cwd, info.relPath, { forWrite: true });
   await assertRealPathInsideRoot(cwd, fullPath);
   const existing = await fs.readFile(fullPath, 'utf8');
+  const existingEntries = parseBibleEntries(existing);
+  const deletedEntry = existingEntries.find((e) => e.name.toLowerCase() === targetName.toLowerCase());
   const res = deleteBibleEntryByHeading(existing, targetName);
   if (!res.deleted) {
     const err = new Error(`${info.kind === 'characters' ? 'Character' : 'Location'} "${targetName}" not found.`);
     err.code = 'ENOENT';
     throw err;
   }
+  const meta = deletedEntry ? extractEntryAliasesAndId(deletedEntry.rawBlock) : { id: '', aliases: [] };
+  const deletedLineRange = deletedEntry
+    ? { startLine: deletedEntry.lineStart, endLine: deletedEntry.lineEnd }
+    : null;
   const backupPath = await createBackup(fullPath, cwd);
   await fs.writeFile(fullPath, res.content, 'utf8');
   return {
     kind: info.kind,
     filePath: info.relPath,
     deletedName: res.deletedName,
+    deletedId: meta.id || '',
+    deletedAliases: meta.aliases || [],
+    deletedLineRange,
+    deletedContent: deletedEntry?.rawBlock || '',
     backupPath: backupPath ? normalizeRelPath(path.relative(cwd, backupPath)) : null
   };
 }

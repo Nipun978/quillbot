@@ -12,15 +12,17 @@ import {
   Eye,
   FileText,
   Loader2,
+  MapPin,
   Minimize2,
   PencilLine,
   RefreshCw,
   Save,
   Sparkles,
+  UserPlus,
   Wand2,
   X
 } from 'lucide-react';
-import type { ChapterWizardState, WizardBeatState } from '../../types/ide';
+import type { BibleEntityKind, ChapterWizardState, MissingBibleEntity, WizardBeatState } from '../../types/ide';
 
 interface ChapterWizardModalProps {
   state: ChapterWizardState;
@@ -31,6 +33,8 @@ interface ChapterWizardModalProps {
   onUpdateFoundationDraft: (payload: { title?: string; content?: string }) => Promise<void>;
   onUpdateBeatPlanDraft: (payload: { beatNum: number; content: string }) => Promise<void>;
   onRetryBeatPlan: (payload: { beatNum: number; feedback?: string; fixCriticIndices?: number[] }) => Promise<void>;
+  onQuickAddEntity?: (entity: MissingBibleEntity) => void;
+  onResolveMissingEntity?: (payload: { kind: BibleEntityKind; name: string; resolution: 'added' | 'dismissed' }) => Promise<void>;
   onSavePlanOnly: () => Promise<void>;
   onApprovePlan: () => Promise<void>;
   onApprovePlanForQuestions: () => Promise<void>;
@@ -68,6 +72,8 @@ export function ChapterWizardModal({
   onUpdateFoundationDraft,
   onUpdateBeatPlanDraft,
   onRetryBeatPlan,
+  onQuickAddEntity,
+  onResolveMissingEntity,
   onSavePlanOnly,
   onApprovePlan: _onApprovePlan,
   onApprovePlanForQuestions,
@@ -669,6 +675,60 @@ export function ChapterWizardModal({
                               <Sparkles className="w-3 h-3" />
                               <span>Fix Critic Issues</span>
                             </button>
+                          </div>
+                        )}
+
+                        {Array.isArray(critic?.missingEntities) && critic!.missingEntities!.length > 0 && (
+                          <div
+                            className="rounded-lg border p-2.5 space-y-1.5 text-[11px]"
+                            style={{ background: 'var(--accent-soft)', borderColor: 'var(--accent)', color: 'var(--text-primary)' }}
+                          >
+                            <div className="font-semibold flex items-center gap-1.5" style={{ color: 'var(--accent-hover)' }}>
+                              <UserPlus className="w-3.5 h-3.5" />
+                              <span>New in Story Bible ({critic!.missingEntities!.length})</span>
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {critic!.missingEntities!.map((ent) => (
+                                <div
+                                  key={`${ent.kind}:${ent.name}`}
+                                  className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border"
+                                  style={{ background: 'var(--bg-panel)', borderColor: 'var(--border-strong)' }}
+                                  title={ent.context || `Not yet in story-bible/${ent.kind}.md`}
+                                >
+                                  {ent.kind === 'locations' ? (
+                                    <MapPin className="w-3 h-3 shrink-0" style={{ color: 'var(--cyan)' }} />
+                                  ) : (
+                                    <UserPlus className="w-3 h-3 shrink-0" style={{ color: 'var(--accent-hover)' }} />
+                                  )}
+                                  <span className="font-medium">{ent.name}</span>
+                                  {onQuickAddEntity && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onQuickAddEntity(ent)}
+                                      className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
+                                      style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
+                                    >
+                                      Quick Add
+                                    </button>
+                                  )}
+                                  {onResolveMissingEntity && (
+                                    <button
+                                      type="button"
+                                      disabled={busy !== null}
+                                      onClick={() =>
+                                        runAction(`dismiss-ent-${b.num}-${ent.name}`, () =>
+                                          onResolveMissingEntity({ kind: ent.kind, name: ent.name, resolution: 'dismissed' })
+                                        )
+                                      }
+                                      className="px-1.5 py-0.5 rounded border text-[10px] hover:bg-[var(--bg-hover)]"
+                                      style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+                                    >
+                                      Dismiss
+                                    </button>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
                           </div>
                         )}
 

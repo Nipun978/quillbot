@@ -7,6 +7,7 @@ import {
 } from '../llm/prompts.js';
 import { getCreativityTemperatures } from './configManager.js';
 import { parseBeatsFromPlan } from '../parsers/planParser.js';
+import { autoTagTextWithWorkspaceBible } from '../parsers/tagParser.js';
 
 export const CONDENSED_DIR = '.condensed';
 export const CHAPTER_SO_FAR_FILE = 'chapter-so-far.md';
@@ -110,7 +111,9 @@ export function formatCondensedBeatForPrompt(beat) {
  * for token-efficient next-beat foresight without leaking dialogue or sensory details.
  */
 export function extractFactsOnlyFromCondensed(text = '') {
-  const trimmed = (text || '').trim();
+  const trimmed = String(text || '')
+    .replace(/^\s*(?:[-*]\s*)?\*\*OKF:\*\*[^\n]*\n?/gim, '')
+    .trim();
   if (!trimmed) return '';
 
   const factsMatch = trimmed.match(
@@ -224,6 +227,7 @@ function cleanCondensedBeatBody(rawText = '', beatNum) {
   return String(rawText || '')
     .trim()
     .replace(headingPrefix, '')
+    .replace(/^\s*(?:[-*]\s*)?\*\*OKF:\*\*[^\n]*\n?/gim, '')
     .replace(inlinePrefix, '')
     .trim();
 }
@@ -323,7 +327,12 @@ export async function saveCondensedBeatPlan({
     condensed = `- **Facts & Milestones:** ${fallbackClean}...\n- **Key Dialogue & Interactions:** Tagged interactions from Beat ${beatNum} outline.\n- **Sensory & Atmospheric Anchors:** Grounded setting from Beat ${beatNum} plan.`;
   }
 
-  const cleanBody = cleanCondensedBeatBody(condensed, beatNum);
+  const rawCleanBody = cleanCondensedBeatBody(condensed, beatNum);
+  const cleanBody = await autoTagTextWithWorkspaceBible(rawCleanBody, cwd, config, {
+    filePath: `.condensed/chapters/chapter-${padChapter(chapterNum)}/${CHAPTER_SO_FAR_FILE}`,
+    removeLegacyBoilerplate: true,
+    stripUnresolvedTags: true
+  });
   return upsertBeatIntoChapterSoFar({
     chapterNum,
     beatNum,
@@ -413,7 +422,12 @@ export async function saveCondensedBeatProse({
     condensed = `- **Facts & Milestones:** ${fallbackFacts}...\n- **Key Dialogue & Interactions:** Dialogue and actions as written in Beat ${beatNum}.\n- **Sensory & Atmospheric Anchors:** Atmospheric and environmental continuity preserved.`;
   }
 
-  const cleanBody = cleanCondensedBeatBody(condensed, beatNum);
+  const rawCleanBody = cleanCondensedBeatBody(condensed, beatNum);
+  const cleanBody = await autoTagTextWithWorkspaceBible(rawCleanBody, cwd, config, {
+    filePath: `.condensed/chapters/chapter-${padChapter(chapterNum)}/${CHAPTER_SO_FAR_FILE}`,
+    removeLegacyBoilerplate: true,
+    stripUnresolvedTags: true
+  });
   return upsertBeatIntoChapterSoFar({
     chapterNum,
     beatNum,
@@ -556,7 +570,13 @@ export async function updateStorySoFar({
   }
 
   const cleanHeader = `## Chapter ${chapterNum}${chapterTitle ? `: ${chapterTitle}` : ''}`;
-  const newEntry = `${cleanHeader}\n${body}`.trim();
+  const strippedSummaryBody = body.replace(/^\s*(?:[-*]\s*)?\*\*OKF:\*\*[^\n]*\n?/gim, '').trim();
+  const cleanSummaryBody = await autoTagTextWithWorkspaceBible(strippedSummaryBody, cwd, config, {
+    filePath: '.condensed/story-so-far.md',
+    removeLegacyBoilerplate: true,
+    stripUnresolvedTags: true
+  });
+  const newEntry = `${cleanHeader}\n${cleanSummaryBody}`.trim();
 
   const chapterBlockRegex = new RegExp(
     `(^|\\n)(?:##\\s*Chapter\\s+${chapterNum}(?:[:\\s\\(][^\\n]*)?|-\\s*\\*\\*Chapter\\s+${chapterNum}(?:\\s*\\([^)]+\\))?:?\\*\\*)[\\s\\S]*?(?=(\\n(?:##\\s*Chapter\\s+\\d+|-\\s*\\*\\*Chapter\\s+\\d+))|$)`,

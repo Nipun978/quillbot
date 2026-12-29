@@ -20,6 +20,7 @@ import {
   FileText,
   Layers,
   Loader2,
+  MapPin,
   Network,
   RefreshCw,
   RotateCcw,
@@ -34,6 +35,7 @@ import type {
   MemoryCharacterNode,
   MemoryGraphData,
   MemoryLayout,
+  MemoryLocationNode,
   MemoryStorySection,
   ThemeMode
 } from '../../types/ide';
@@ -70,7 +72,8 @@ type SelectedMemoryItem =
   | { kind: 'beat'; beat: MemoryBeatNode }
   | { kind: 'storySection'; section: MemoryStorySection }
   | { kind: 'chapter'; chapter: MemoryChapterNode }
-  | { kind: 'character'; character: MemoryCharacterNode };
+  | { kind: 'character'; character: MemoryCharacterNode }
+  | { kind: 'location'; location: MemoryLocationNode };
 
 function StoryHubNode({ data }: NodeProps) {
   const d = data as { label: string; chapterCount: number; beatCount: number; totalWords: number };
@@ -175,24 +178,37 @@ function BeatCardNode({ data, selected }: NodeProps) {
       <div className="text-[10px] mt-1 line-clamp-2 leading-snug" style={{ color: 'var(--text-secondary)' }}>
         {d.beat.facts || 'No facts recorded yet.'}
       </div>
-      {d.beat.characters.length > 0 && (
+      {((d.beat.characters.length > 0) || ((d.beat.locations?.length || 0) > 0)) && (
         <div className="flex flex-wrap gap-1 mt-1.5">
-          {d.beat.characters.slice(0, 3).map((ch) => (
+          {d.beat.characters.slice(0, 2).map((ch) => (
             <span
-              key={ch}
+              key={`c-${ch}`}
               className="text-[9px] px-1.5 py-0.5 rounded-full border"
               style={{
-                borderColor: 'var(--border)',
-                background: 'var(--bg-elevated)',
-                color: 'var(--text-secondary)'
+                borderColor: 'var(--accent)',
+                background: 'var(--accent-soft)',
+                color: 'var(--accent-hover)'
               }}
             >
-              {ch}
+              @{ch}
             </span>
           ))}
-          {d.beat.characters.length > 3 && (
+          {(d.beat.locations || []).slice(0, 2).map((loc) => (
+            <span
+              key={`l-${loc}`}
+              className="text-[9px] px-1.5 py-0.5 rounded-full border"
+              style={{
+                borderColor: 'rgba(34, 211, 238, 0.45)',
+                background: 'rgba(34, 211, 238, 0.12)',
+                color: 'var(--cyan, #22d3ee)'
+              }}
+            >
+              @{loc}
+            </span>
+          ))}
+          {(d.beat.characters.length + (d.beat.locations?.length || 0)) > 4 && (
             <span className="text-[9px]" style={{ color: 'var(--text-muted)' }}>
-              +{d.beat.characters.length - 3}
+              +{d.beat.characters.length + (d.beat.locations?.length || 0) - 4}
             </span>
           )}
         </div>
@@ -214,8 +230,27 @@ function CharacterLinkNode({ data, selected }: NodeProps) {
     >
       <Handle type="source" position={Position.Left} style={{ background: 'var(--accent)' }} />
       <User className="w-3 h-3 shrink-0" style={{ color: 'var(--accent-hover)' }} />
-      <span className="text-[11px] font-medium whitespace-nowrap">{d.character.name}</span>
+      <span className="text-[11px] font-medium whitespace-nowrap">@{d.character.name}</span>
       <span className="text-[9px] opacity-70 tabular-nums">({d.character.linkedBeatIds.length})</span>
+    </div>
+  );
+}
+
+function LocationLinkNode({ data, selected }: NodeProps) {
+  const d = data as { location: MemoryLocationNode };
+  return (
+    <div
+      className="rounded-full border px-3 py-1.5 shadow-sm cursor-pointer transition-all flex items-center gap-1.5"
+      style={{
+        background: 'rgba(34, 211, 238, 0.12)',
+        borderColor: selected ? 'var(--cyan, #22d3ee)' : 'rgba(34, 211, 238, 0.5)',
+        color: 'var(--text-primary)'
+      }}
+    >
+      <Handle type="source" position={Position.Left} style={{ background: 'var(--cyan, #22d3ee)' }} />
+      <MapPin className="w-3 h-3 shrink-0" style={{ color: 'var(--cyan, #22d3ee)' }} />
+      <span className="text-[11px] font-medium whitespace-nowrap">@{d.location.name}</span>
+      <span className="text-[9px] opacity-70 tabular-nums">({d.location.linkedBeatIds.length})</span>
     </div>
   );
 }
@@ -225,7 +260,8 @@ const NODE_TYPES = {
   storySection: StorySectionNode,
   chapterNode: ChapterCardNode,
   beatNode: BeatCardNode,
-  characterNode: CharacterLinkNode
+  characterNode: CharacterLinkNode,
+  locationNode: LocationLinkNode
 };
 
 function buildGraphFromData(data: MemoryGraphData): { nodes: Node[]; edges: Edge[] } {
@@ -309,14 +345,14 @@ function buildGraphFromData(data: MemoryGraphData): { nodes: Node[]; edges: Edge
     });
   });
 
-  // Character link nodes parked along right edge
+  // Character & Location link nodes parked along right edge
   const charBaseX = totalCols * colSpacing + 60;
   data.characters.forEach((char, idx) => {
     const cId = `char:${char.id}`;
     nodes.push({
       id: cId,
       type: 'characterNode',
-      position: posFor(cId, { x: charBaseX, y: chapterY + idx * 62 }),
+      position: posFor(cId, { x: charBaseX, y: chapterY + idx * 58 }),
       data: { character: char }
     });
     char.linkedBeatIds.forEach((beatId) => {
@@ -327,6 +363,27 @@ function buildGraphFromData(data: MemoryGraphData): { nodes: Node[]; edges: Edge
         targetHandle: 'char-in',
         animated: false,
         style: { stroke: 'var(--accent)', strokeWidth: 1, strokeDasharray: '4 4', opacity: 0.55 }
+      });
+    });
+  });
+
+  const locStartY = chapterY + data.characters.length * 58 + (data.characters.length > 0 ? 36 : 0);
+  (data.locations || []).forEach((loc, idx) => {
+    const lId = `loc:${loc.id}`;
+    nodes.push({
+      id: lId,
+      type: 'locationNode',
+      position: posFor(lId, { x: charBaseX, y: locStartY + idx * 58 }),
+      data: { location: loc }
+    });
+    loc.linkedBeatIds.forEach((beatId) => {
+      edges.push({
+        id: `e-${lId}-${beatId}`,
+        source: lId,
+        target: `beat:${beatId}`,
+        targetHandle: 'char-in',
+        animated: false,
+        style: { stroke: 'var(--cyan, #22d3ee)', strokeWidth: 1, strokeDasharray: '3 3', opacity: 0.55 }
       });
     });
   });
@@ -433,6 +490,8 @@ export function MemoryTab({
       setSelected({ kind: 'chapter', chapter: (node.data as { chapter: MemoryChapterNode }).chapter });
     } else if (node.type === 'characterNode') {
       setSelected({ kind: 'character', character: (node.data as { character: MemoryCharacterNode }).character });
+    } else if (node.type === 'locationNode') {
+      setSelected({ kind: 'location', location: (node.data as { location: MemoryLocationNode }).location });
     } else {
       setSelected(null);
     }
@@ -518,7 +577,8 @@ export function MemoryTab({
 
   const statsLabel = useMemo(() => {
     if (!data) return '';
-    return `${data.stats.chapterCount} ch · ${data.stats.beatCount} beats · ${data.stats.characterCount} chars · ${data.stats.totalWords.toLocaleString()}w`;
+    const locPart = data.stats.locationCount ? ` · ${data.stats.locationCount} locs` : '';
+    return `${data.stats.chapterCount} ch · ${data.stats.beatCount} beats · ${data.stats.characterCount} chars${locPart} · ${data.stats.totalWords.toLocaleString()}w`;
   }, [data]);
 
   const isEmpty = Boolean(
@@ -708,7 +768,9 @@ export function MemoryTab({
                         ? 'Story Summary'
                         : selected.kind === 'chapter'
                           ? `Chapter ${selected.chapter.chapterNum}`
-                          : 'Character Link'}
+                          : selected.kind === 'location'
+                            ? 'Location Link'
+                            : 'Character Link'}
                   </div>
                   <div className="text-xs font-semibold truncate">
                     {selected.kind === 'beat'
@@ -717,7 +779,9 @@ export function MemoryTab({
                         ? selected.section.title
                         : selected.kind === 'chapter'
                           ? selected.chapter.title
-                          : selected.character.name}
+                          : selected.kind === 'location'
+                            ? `@${selected.location.name}`
+                            : `@${selected.character.name}`}
                   </div>
                 </div>
                 <button
@@ -796,7 +860,26 @@ export function MemoryTab({
                               style={{ borderColor: 'var(--accent)', color: 'var(--accent-hover)' }}
                             >
                               <User className="w-2.5 h-2.5" />
-                              <span>{name}</span>
+                              <span>@{name}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {(selected.beat.locations?.length || 0) > 0 && (
+                      <div className="space-y-1">
+                        <div className="text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>Linked Locations</div>
+                        <div className="flex flex-wrap gap-1">
+                          {(selected.beat.locations || []).map((name) => (
+                            <button
+                              key={name}
+                              type="button"
+                              onClick={() => onOpenBibleEntity?.('locations', name)}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] hover:bg-[var(--bg-hover)]"
+                              style={{ borderColor: 'rgba(34, 211, 238, 0.5)', color: 'var(--cyan, #22d3ee)' }}
+                            >
+                              <MapPin className="w-2.5 h-2.5" />
+                              <span>@{name}</span>
                             </button>
                           ))}
                         </div>
@@ -916,6 +999,46 @@ export function MemoryTab({
                             style={{ borderColor: 'var(--border)' }}
                           >
                             <span className="font-semibold" style={{ color: 'var(--accent-hover)' }}>
+                              Ch {found.chapterNum} · Beat {found.num}:
+                            </span>{' '}
+                            {found.title}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {selected.kind === 'location' && (
+                  <div className="space-y-3">
+                    <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                      Featured in {selected.location.linkedBeatIds.length} memory beat(s) across chapter(s) {selected.location.linkedChapterNums.join(', ')}.
+                    </div>
+                    {onOpenBibleEntity && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenBibleEntity('locations', selected.location.name)}
+                        className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium"
+                        style={{ background: 'var(--cyan, #22d3ee)', color: '#081018' }}
+                      >
+                        <MapPin className="w-3.5 h-3.5" />
+                        <span>Open Location Card</span>
+                      </button>
+                    )}
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>Linked Beats</div>
+                      {selected.location.linkedBeatIds.map((bId) => {
+                        const found = data?.chapters.flatMap((c) => c.beats).find((b) => b.id === bId);
+                        if (!found) return null;
+                        return (
+                          <button
+                            key={bId}
+                            type="button"
+                            onClick={() => setSelected({ kind: 'beat', beat: found })}
+                            className="w-full text-left px-2.5 py-1.5 rounded border text-[11px] hover:bg-[var(--bg-hover)]"
+                            style={{ borderColor: 'var(--border)' }}
+                          >
+                            <span className="font-semibold" style={{ color: 'var(--cyan, #22d3ee)' }}>
                               Ch {found.chapterNum} · Beat {found.num}:
                             </span>{' '}
                             {found.title}

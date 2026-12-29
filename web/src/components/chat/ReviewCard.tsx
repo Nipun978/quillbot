@@ -14,6 +14,7 @@ import {
   XCircle
 } from 'lucide-react';
 import type { ReviewRequestData } from '../../types/ide';
+import { DiffLinePreview } from '../editor/DiffLinePreview';
 
 interface ReviewCardProps {
   review: ReviewRequestData;
@@ -34,10 +35,15 @@ export function ReviewCard({
   const [selectedIssues, setSelectedIssues] = useState<number[]>(() =>
     (review.criticIssues || []).map((_, idx) => idx)
   );
+  const patchHunks = Array.isArray(review.patchHunks) ? review.patchHunks : [];
+  const [selectedPatchIds, setSelectedPatchIds] = useState<string[]>(() =>
+    patchHunks.map((p) => p.id)
+  );
 
   useEffect(() => {
     setCountdown(review.isPaid ? 0 : Number(review.cooldownSeconds) || 0);
     setSelectedIssues((review.criticIssues || []).map((_, idx) => idx));
+    setSelectedPatchIds((review.patchHunks || []).map((p) => p.id));
     setShowRetryInput(false);
     setRetryFeedback('');
   }, [review.requestId]);
@@ -255,15 +261,65 @@ export function ReviewCard({
         </div>
       )}
 
+      {/* Targeted Story Bible Patch Hunks */}
+      {patchHunks.length > 0 && (
+        <div
+          className="rounded border p-2 space-y-1.5"
+          style={{ background: 'var(--bg-panel)', borderColor: 'var(--border)' }}
+        >
+          <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
+            <span>
+              Patch Hunks ({selectedPatchIds.length}/{patchHunks.length})
+              {review.fileIndex && review.totalFiles ? ` · File ${review.fileIndex}/${review.totalFiles}` : ''}
+            </span>
+          </div>
+          <div className="space-y-1 max-h-40 overflow-y-auto pr-0.5">
+            {patchHunks.map((h) => {
+              const checked = selectedPatchIds.includes(h.id);
+              return (
+                <label
+                  key={h.id}
+                  className="flex items-start gap-2 p-1.5 rounded border cursor-pointer text-[11px]"
+                  style={{ borderColor: 'var(--border)', opacity: checked ? 1 : 0.6 }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() =>
+                      setSelectedPatchIds((prev) =>
+                        prev.includes(h.id) ? prev.filter((id) => id !== h.id) : [...prev, h.id]
+                      )
+                    }
+                    className="mt-0.5"
+                    style={{ accentColor: 'var(--accent)' }}
+                  />
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="font-semibold">
+                      [{h.operation}] ## {h.targetHeading}
+                    </div>
+                    <DiffLinePreview
+                      before={h.previewBefore}
+                      after={h.previewAfter}
+                      operation={h.operation}
+                    />
+                  </div>
+                </label>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Action Buttons */}
       <div className="flex flex-wrap items-center gap-1.5 pt-1">
         <button
           type="button"
-          disabled={cooldownBlocked}
+          disabled={cooldownBlocked || (patchHunks.length > 0 && selectedPatchIds.length === 0)}
           onClick={() =>
             onRespond(review.requestId, {
               action: 'accept',
-              content: activeContent
+              content: activeContent,
+              ...(patchHunks.length > 0 ? { selectedPatchIds } : {})
             })
           }
           className="flex items-center gap-1 px-2.5 py-1.5 rounded font-medium text-white disabled:opacity-40"
@@ -334,6 +390,22 @@ export function ReviewCard({
           </button>
         )}
 
+        {review.allowStopRemaining && (
+          <button
+            type="button"
+            onClick={() =>
+              onRespond(review.requestId, {
+                action: 'stop',
+                content: activeContent
+              })
+            }
+            className="flex items-center gap-1 px-2 py-1.5 rounded border hover:bg-[var(--bg-hover)]"
+            style={{ borderColor: 'var(--border)', color: 'var(--danger)' }}
+          >
+            Stop Remaining
+          </button>
+        )}
+
         <button
           type="button"
           onClick={() =>
@@ -346,7 +418,7 @@ export function ReviewCard({
           style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
         >
           <ArrowLeft className="w-3.5 h-3.5" />
-          Discard
+          {review.allowStopRemaining ? 'Skip File' : 'Discard'}
         </button>
       </div>
     </div>

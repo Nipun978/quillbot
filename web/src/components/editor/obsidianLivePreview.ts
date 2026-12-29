@@ -7,6 +7,52 @@ import {
   type ViewUpdate,
   WidgetType
 } from '@codemirror/view';
+import { isTagKnown, matchInlineTagsInLine, type InlineTagMatch } from './tagUtils';
+
+export interface TagClickConfig {
+  enabled: boolean;
+  onOpenTag?: (rawTag: string) => void;
+  knownTagKeys?: ReadonlySet<string>;
+}
+
+export const tagClickFacet = Facet.define<TagClickConfig, TagClickConfig>({
+  combine: (values) => values[values.length - 1] || { enabled: false }
+});
+
+class InlineTagPillWidget extends WidgetType {
+  constructor(private tag: InlineTagMatch, private known: boolean) {
+    super();
+  }
+  eq(other: InlineTagPillWidget) {
+    return this.tag.raw === other.tag.raw && this.tag.displayLabel === other.tag.displayLabel && this.known === other.known;
+  }
+  toDOM(view: EditorView) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    const modifier = !this.known
+      ? ' cm-live-tag-pill--missing'
+      : (this.tag.kind !== 'entity' ? ` cm-live-tag-pill--${this.tag.kind}` : '');
+    btn.className = `cm-live-tag-pill${modifier}`;
+    btn.textContent = this.tag.kind === 'entity' ? `@${this.tag.displayLabel}` : this.tag.displayLabel;
+    btn.title = this.known
+      ? `Open ${this.tag.raw}`
+      : `Unresolved tag (${this.tag.raw}) — not found in Story Bible`;
+    btn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const cfg = view.state.facet(tagClickFacet);
+      cfg.onOpenTag?.(this.tag.raw);
+    });
+    return btn;
+  }
+  ignoreEvent() {
+    return true;
+  }
+}
 
 export interface BeatInlineActions {
   enabled: boolean;
@@ -250,6 +296,28 @@ function decorateInlineMarkdown(
     if (!selectionOverlaps(view, start, end)) {
       out.push(Decoration.replace({}).range(start, labelStart));
       out.push(Decoration.replace({}).range(labelEnd, end));
+    }
+  }
+
+  // Inline Obsidian-style @entity, @file/Heading#line, and #line clickable pills
+  const tagCfg = view.state.facet(tagClickFacet);
+  if (tagCfg.enabled) {
+    const inlineTags = matchInlineTagsInLine(text);
+    for (const tag of inlineTags) {
+      const start = lineFrom + tag.start;
+      const end = lineFrom + tag.end;
+      if (overlapsOccupied(start, end)) continue;
+      occupied.push([start, end]);
+      if (!selectionOverlaps(view, start, end)) {
+        const known = isTagKnown(tag, tagCfg.knownTagKeys);
+        out.push(
+          Decoration.replace({
+            widget: new InlineTagPillWidget(tag, known)
+          }).range(start, end)
+        );
+      } else {
+        out.push(Decoration.mark({ class: 'cm-live-tag-source' }).range(start, end));
+      }
     }
   }
 }

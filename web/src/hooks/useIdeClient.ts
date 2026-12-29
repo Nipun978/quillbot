@@ -2,9 +2,17 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ArchivedSessionSummary,
   BibleEntityKind,
+  BibleRippleApplyResult,
+  BibleRippleCandidate,
+  BibleRippleMode,
+  BibleRipplePatch,
+  BibleRippleProposal,
   BootstrapState,
   ButterflyResult,
+  ChapterRefWarning,
   ChapterWizardState,
+  IgnoredEntitiesState,
+  StoryBibleGraphData,
   ConversationSession,
   CriticAuditResponse,
   DependencyCheckStatus,
@@ -16,6 +24,8 @@ import type {
   MemoryGraphData,
   MemoryLayout,
   QuotaDashboard,
+  TagResolveResult,
+  TagSuggestion,
   WorkspaceSearchResponse,
   WorkspaceTree
 } from '../types/ide';
@@ -640,10 +650,212 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
 
   const deleteBibleEntity = useCallback(
     (kind: BibleEntityKind, name: string) =>
-      apiJson<{ kind: BibleEntityKind; filePath: string; deletedName: string; backupPath: string | null }>(
+      apiJson<{
+        kind: BibleEntityKind;
+        filePath: string;
+        deletedName: string;
+        deletedId?: string;
+        deletedAliases?: string[];
+        deletedLineRange?: { startLine: number; endLine: number } | null;
+        deletedContent?: string;
+        backupPath: string | null;
+      }>(
         `/api/bible/entity?kind=${encodeURIComponent(kind)}&name=${encodeURIComponent(name)}`,
         { method: 'DELETE' }
       ),
+    []
+  );
+
+  const fetchIgnoredEntities = useCallback(
+    () => apiJson<{ ignored: IgnoredEntitiesState }>('/api/bible/ignored'),
+    []
+  );
+
+  const addIgnoredEntity = useCallback(
+    (kind: BibleEntityKind, name: string) =>
+      apiJson<{ ignored: IgnoredEntitiesState }>('/api/bible/ignored', {
+        method: 'POST',
+        body: JSON.stringify({ kind, name })
+      }),
+    []
+  );
+
+  const removeIgnoredEntity = useCallback(
+    (kind: BibleEntityKind, name: string) =>
+      apiJson<{ ignored: IgnoredEntitiesState }>(
+        `/api/bible/ignored?kind=${encodeURIComponent(kind)}&name=${encodeURIComponent(name)}`,
+        { method: 'DELETE' }
+      ),
+    []
+  );
+
+  const scanBibleRipple = useCallback(
+    (payload: {
+      mode?: BibleRippleMode;
+      kind: BibleEntityKind;
+      name: string;
+      content: string;
+      deletedId?: string;
+      deletedAliases?: string[];
+      deletedLineRange?: { startLine: number; endLine: number } | null;
+    }) =>
+      apiJson<{
+        mode: BibleRippleMode;
+        trigger: { kind: BibleEntityKind; name: string; filePath: string };
+        candidates: BibleRippleCandidate[];
+        chapterWarnings?: ChapterRefWarning[];
+      }>(
+        '/api/bible/ripple/scan',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        }
+      ),
+    []
+  );
+
+  const proposeBibleRippleStream = useCallback(
+    async (
+      payload: {
+        mode?: BibleRippleMode;
+        triggerKind: BibleEntityKind;
+        triggerName: string;
+        triggerContent: string;
+        deletedId?: string;
+        deletedAliases?: string[];
+        deletedLineRange?: { startLine: number; endLine: number } | null;
+        targetFilePath: string;
+        matchedSections?: string[];
+      },
+      onProgress?: (evt: { type: string; message?: string; remaining?: number; total?: number; reason?: string }) => void,
+      signal?: AbortSignal
+    ): Promise<BibleRippleProposal> => {
+      const res = await fetch('/api/bible/ripple/propose', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
+        body: JSON.stringify({ ...payload, stream: true }),
+        signal
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body?.error || `HTTP ${res.status}`);
+      }
+      const reader = res.body?.getReader();
+      if (!reader) return res.json();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let finalResult: BibleRippleProposal | null = null;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const evt = JSON.parse(line);
+          onProgress?.(evt);
+          if (evt.type === 'result' && evt.data) finalResult = evt.data as BibleRippleProposal;
+          if (evt.type === 'error') throw new Error(evt.error || 'Ripple inspection failed.');
+          if (evt.type === 'cancelled') {
+            const err = new Error('Cancelled.');
+            err.name = 'AbortError';
+            throw err;
+          }
+        }
+      }
+      if (!finalResult) throw new Error('Ripple inspection ended without results.');
+      return finalResult;
+    },
+    []
+  );
+
+  const applyBibleRipple = useCallback(
+    (payload: {
+      mode?: BibleRippleMode;
+      targetFilePath: string;
+      expectedMtimeMs?: number | null;
+      patches: BibleRipplePatch[];
+      selectedPatchIds: string[];
+      manualContent?: string | null;
+      excludedHeading?: string;
+      triggerKind: BibleEntityKind;
+      triggerName: string;
+      visitedKeys: string[];
+    }) =>
+      apiJson<BibleRippleApplyResult>('/api/bible/ripple/apply', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const fetchBibleGraph = useCallback(
+    () => apiJson<StoryBibleGraphData>('/api/bible/graph'),
+    []
+  );
+
+  const saveBibleGraphLayout = useCallback(
+    (layout: { nodes: Record<string, { x: number; y: number }> }) =>
+      apiJson<{ layout: { nodes: Record<string, { x: number; y: number }> } }>('/api/bible/graph/layout', {
+        method: 'PUT',
+        body: JSON.stringify(layout)
+      }),
+    []
+  );
+
+  const manageBibleGraphLink = useCallback(
+    (payload: {
+      sourceFilePath: string;
+      sourceHeading: string;
+      targetName: string;
+      relation: string;
+      previousRelation?: string;
+      mode: 'add' | 'remove' | 'update';
+      apply: boolean;
+    }) =>
+      apiJson<{
+        filePath?: string;
+        mtimeMs?: number;
+        patch?: BibleRipplePatch;
+        originalContent?: string;
+        applied?: BibleRippleApplyResult;
+        graph?: StoryBibleGraphData;
+      }>('/api/bible/graph/link', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const fetchTagSuggestions = useCallback(
+    (params: { q: string; mode: 'at' | 'hash'; file?: string; targetFile?: string }) => {
+      const qs = new URLSearchParams({
+        q: params.q,
+        mode: params.mode,
+        ...(params.file ? { file: params.file } : {}),
+        ...(params.targetFile ? { targetFile: params.targetFile } : {})
+      });
+      return apiJson<{ mode: 'at' | 'hash'; items: TagSuggestion[] }>(`/api/tags/suggest?${qs.toString()}`);
+    },
+    []
+  );
+
+  const resolveTag = useCallback(
+    (tag: string, currentFilePath = '') =>
+      apiJson<TagResolveResult>('/api/tags/resolve', {
+        method: 'POST',
+        body: JSON.stringify({ tag, currentFilePath })
+      }),
+    []
+  );
+
+  const resolveWizardMissingEntity = useCallback(
+    (payload: { kind: BibleEntityKind; name: string; resolution: 'added' | 'dismissed' }) =>
+      apiJson<{ state: ChapterWizardState | null }>('/api/wizard/plan/entity-resolved', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }),
     []
   );
 
@@ -950,6 +1162,18 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
     generateBibleEntity,
     saveBibleEntity,
     deleteBibleEntity,
+    fetchIgnoredEntities,
+    addIgnoredEntity,
+    removeIgnoredEntity,
+    scanBibleRipple,
+    proposeBibleRippleStream,
+    applyBibleRipple,
+    fetchBibleGraph,
+    saveBibleGraphLayout,
+    manageBibleGraphLink,
+    fetchTagSuggestions,
+    resolveTag,
+    resolveWizardMissingEntity,
     fetchWizardState,
     startWizard,
     submitWizardFoundation,
@@ -1028,6 +1252,18 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
     generateBibleEntity,
     saveBibleEntity,
     deleteBibleEntity,
+    fetchIgnoredEntities,
+    addIgnoredEntity,
+    removeIgnoredEntity,
+    scanBibleRipple,
+    proposeBibleRippleStream,
+    applyBibleRipple,
+    fetchBibleGraph,
+    saveBibleGraphLayout,
+    manageBibleGraphLink,
+    fetchTagSuggestions,
+    resolveTag,
+    resolveWizardMissingEntity,
     fetchWizardState,
     startWizard,
     submitWizardFoundation,

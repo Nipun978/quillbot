@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { padChapter } from '../../parsers/planParser.js';
+import { expandTagReferencesForRag } from '../../parsers/tagParser.js';
 
 export function buildMacroStorySummaryString({ storySoFar = '', previousChapterSummary = '', currentChapterNum = 1 }) {
   return [
@@ -34,15 +35,24 @@ export async function retrieveScopedPlanContext({
   reranker,
   topKBible = 5,
   topKSupp = 3,
-  isPaid = false
+  isPaid = false,
+  cwd = process.cwd(),
+  config = {}
 }) {
   if (!searchQuery || !searchQuery.trim() || !embedder || !vectorStore || !reranker) {
     return { tier1: [], tier2: [], tier3: [] };
   }
   try {
-    const queryVector = await embedder.embedQuery(searchQuery);
-    const bibleCandidates = await vectorStore.hybridSearch({
+    const tagExpanded = await expandTagReferencesForRag({
       queryText: searchQuery,
+      cwd,
+      config: { ...config, apiTier: isPaid ? 'paid' : (config?.apiTier || 'free') },
+      maxDirectChunks: 4
+    });
+    const effectiveQuery = tagExpanded.expandedQuery || searchQuery;
+    const queryVector = await embedder.embedQuery(effectiveQuery);
+    const bibleCandidates = await vectorStore.hybridSearch({
+      queryText: effectiveQuery,
       queryVector,
       vectorTopK: 15,
       bm25TopK: 15,
@@ -51,17 +61,26 @@ export async function retrieveScopedPlanContext({
       isPaid
     });
     const rerankedBible = await reranker.rerank({
-      queryText: searchQuery,
+      queryText: effectiveQuery,
       candidates: bibleCandidates,
       topK: topKBible
     });
-    const tier1 = rerankedBible.filter((c) => Number(c.authority_tier) === 1);
+    const directTier1 = tagExpanded.directChunks.filter((c) => Number(c.authority_tier) === 1);
+    const seenT1 = new Set();
+    const tier1 = [];
+    for (const c of [...directTier1, ...rerankedBible.filter((x) => Number(x.authority_tier) === 1)]) {
+      const k = `${c.source_path || ''}::${c.section_title || ''}`;
+      if (seenT1.has(k)) continue;
+      seenT1.add(k);
+      tier1.push(c);
+      if (tier1.length >= Math.max(topKBible, directTier1.length + 2)) break;
+    }
 
-    let tier2 = [];
+    let tier2 = tagExpanded.directChunks.filter((c) => Number(c.authority_tier) === 2);
     let tier3 = [];
     if (topKSupp > 0) {
       const suppCandidates = await vectorStore.hybridSearch({
-        queryText: searchQuery,
+        queryText: effectiveQuery,
         queryVector,
         vectorTopK: 10,
         bm25TopK: 10,
@@ -71,11 +90,17 @@ export async function retrieveScopedPlanContext({
       });
       if (suppCandidates && suppCandidates.length > 0) {
         const rerankedSupp = await reranker.rerank({
-          queryText: searchQuery,
+          queryText: effectiveQuery,
           candidates: suppCandidates,
           topK: topKSupp
         });
-        tier2 = rerankedSupp.filter((c) => Number(c.authority_tier) === 2);
+        const seenT2 = new Set(tier2.map((c) => `${c.source_path || ''}::${c.section_title || ''}`));
+        for (const c of rerankedSupp.filter((x) => Number(x.authority_tier) === 2)) {
+          const k = `${c.source_path || ''}::${c.section_title || ''}`;
+          if (seenT2.has(k)) continue;
+          seenT2.add(k);
+          tier2.push(c);
+        }
         tier3 = rerankedSupp.filter((c) => Number(c.authority_tier) === 3);
       }
     }

@@ -12,6 +12,7 @@ import {
   parseChapterBeats
 } from '../../parsers/planParser.js';
 import { loadCondensedBeats, loadStoryContextForChapter } from '../../config/condensedManager.js';
+import { detectLeakedTagsInProse } from '../../parsers/tagParser.js';
 import { getProseBeforeBeat, retrieveBeatRagContext } from './context.js';
 
 /**
@@ -254,6 +255,20 @@ Audit ONLY Target Beat ${beat?.num} against the schema in your system instructio
       }
     }
 
+    // Deterministic check 1b: Inline @tags, @[...], @file#line, or legacy [[...]] leaked into narrative prose
+    const leakedTags = detectLeakedTagsInProse(normalizedProse);
+    const leakedTagHit = leakedTags[0] || null;
+    if (leakedTagHit) {
+      checklist.planFollowed = false;
+      issues.unshift({
+        type: 'raw_dialogue_tags_leaked',
+        category: 'plan_discrepancy',
+        description: `Inline reference tag leaked into narrative prose ("${leakedTagHit.token}"). @tags, #line refs, and [[...]] belong only in story-bible/, plan.md, summary.md, and .condensed/.`,
+        quote: leakedTagHit.token,
+        fixSuggestion: 'Remove the @ / @[...] / #line / [[...]] syntax and keep only the natural plain character or location name in prose.'
+      });
+    }
+
     // Deterministic check 2: robotic delivery cues pasted literally into dialogue tags (Unicode-normalized)
     const roboticCueRegex = /\b(?:said|asked|replied|answered|whispered|murmured|muttered|spoke)\s+(?:personifying|matter-of-fact(?:ly)?|inquiring(?:ly)?|questioningly|surprised)\b/i;
     const roboticMatch = normalizedProse.match(roboticCueRegex);
@@ -296,8 +311,8 @@ Audit ONLY Target Beat ${beat?.num} against the schema in your system instructio
     }
 
     const allChecklistPassed = Object.values(checklist).every(Boolean);
-    const passed = Boolean((onlyDiscardedHallucinations || result.passed !== false) && issues.length === 0 && allChecklistPassed) && !leakedMatch && !dupSpan;
-    const severity = (leakedMatch || dupSpan) ? 'major' : (passed ? 'none' : (result.severity && result.severity !== 'none' ? result.severity : 'minor'));
+    const passed = Boolean((onlyDiscardedHallucinations || result.passed !== false) && issues.length === 0 && allChecklistPassed) && !leakedMatch && !leakedTagHit && !dupSpan;
+    const severity = (leakedMatch || leakedTagHit || dupSpan) ? 'major' : (passed ? 'none' : (result.severity && result.severity !== 'none' ? result.severity : 'minor'));
 
     return {
       passed,

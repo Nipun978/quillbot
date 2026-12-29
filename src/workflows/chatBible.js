@@ -11,6 +11,7 @@ export {
   mergeBibleEntryIntoFile,
   handleBibleCreate,
   handleBibleEdit,
+  handleBibleDelete,
   handleBibleList,
   handleBibleSave
 } from './bible/workflow.js';

@@ -76,9 +76,31 @@ export function createCliUiAdapter() {
       isPaid = false,
       quotaManager = null,
       config = null,
-      model = ''
+      model = '',
+      allowStopRemaining = false,
+      patchHunks = null
     }) {
-      return promptReviewWorkflow({
+      if (allowStopRemaining && process.stdin?.isTTY) {
+        const res = await promptReviewWorkflow({
+          draftContent,
+          itemLabel,
+          allowPause,
+          allowCreativityChange,
+          preferredEditor,
+          criticIssues,
+          cooldownSeconds,
+          isPaid,
+          quotaManager,
+          config,
+          model
+        });
+        if (res.action === 'pause') return { ...res, action: 'stop' };
+        return {
+          ...res,
+          selectedPatchIds: Array.isArray(patchHunks) ? patchHunks.map((p) => p.id) : undefined
+        };
+      }
+      const res = await promptReviewWorkflow({
         draftContent,
         itemLabel,
         allowPause,
@@ -91,6 +113,10 @@ export function createCliUiAdapter() {
         config,
         model
       });
+      return {
+        ...res,
+        selectedPatchIds: Array.isArray(patchHunks) ? patchHunks.map((p) => p.id) : undefined
+      };
     },
 
     async editDocument({ content = '', preferredEditor = '' }) {

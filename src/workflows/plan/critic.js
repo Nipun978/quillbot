@@ -2,6 +2,9 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { PLAN_CRITIC_SYSTEM_PROMPT } from '../../llm/prompts.js';
 import { parseBeatsFromPlan, stripCreativityComments } from '../../parsers/planParser.js';
+import { parseBibleEntries } from '../../parsers/bibleParser.js';
+import { parseLegacyOkfMetaLine, stripInlineTagSyntax } from '../../parsers/tagParser.js';
+import { loadIgnoredEntities, isEntityIgnored, normalizeEntityKey } from '../../config/ignoredEntitiesManager.js';
 
 const COMMON_NON_NAMES = new Set([
   'The', 'And', 'But', 'For', 'Nor', 'Yet', 'When', 'Where', 'While', 'What', 'Who',
@@ -42,15 +45,31 @@ export async function loadKnownStoryBibleCharacterNames(cwd) {
   const names = new Set();
   try {
     const raw = await fs.readFile(path.join(cwd, 'story-bible', 'characters.md'), 'utf8');
-    const headingRegex = /^#{2,3}\s+(.+?)\s*$/gm;
-    let m;
-    while ((m = headingRegex.exec(raw)) !== null) {
-      const cleaned = m[1].replace(/\s*\(.*?\)\s*/g, '').replace(/\*/g, '').trim();
+    const entries = parseBibleEntries(raw);
+    for (const entry of entries) {
+      const cleaned = entry.name.replace(/\s*\(.*?\)\s*/g, '').replace(/\*/g, '').trim();
       if (!cleaned) continue;
       if (/^(characters|notes|overview|summary|minor|major|supporting)/i.test(cleaned)) continue;
       names.add(cleaned.toLowerCase());
+      names.add(entry.name.toLowerCase().trim());
       for (const tok of cleaned.split(/\s+/)) {
         if (tok.length >= 2) names.add(tok.toLowerCase());
+      }
+      const meta = parseLegacyOkfMetaLine(entry.rawBlock);
+      if (meta.id) names.add(meta.id.toLowerCase());
+      for (const alias of meta.aliases || []) {
+        const aLower = alias.toLowerCase().trim();
+        if (aLower) {
+          names.add(aLower);
+          for (const tok of aLower.split(/\s+/)) {
+            if (tok.length >= 3) names.add(tok);
+          }
+        }
+      }
+      const parenMatch = entry.name.match(/\(([^)]+)\)/);
+      if (parenMatch) {
+        const pLower = parenMatch[1].toLowerCase().trim();
+        if (pLower) names.add(pLower);
       }
     }
   } catch {}
@@ -219,6 +238,188 @@ export function runDeterministicPlanChecks({
 /**
  * Runs Plan Critic: deterministic 0-token checks first, then optional lightweight 20B LLM audit.
  */
+const TIME_OF_DAY_PHRASES = /^(?:early\s+|late\s+|mid[- ]?)?(?:before\s+|after\s+|at\s+|near\s+|during\s+)?(?:dawn|sunrise|morning|noon|midday|afternoon|dusk|sunset|evening|night|midnight|twilight|winter|summer|spring|autumn|fall|day\s+\d+|the\s+next\s+(?:day|morning|night)|same\s+(?:day|evening|night)|present\s+day|flashback|unspecified|unknown|none|n\/a)$/i;
+
+export async function loadKnownStoryBibleLocationNames(cwd) {
+  const names = new Set();
+  try {
+    const raw = await fs.readFile(path.join(cwd, 'story-bible', 'locations.md'), 'utf8');
+    const entries = parseBibleEntries(raw);
+    for (const entry of entries) {
+      const cleaned = entry.name.replace(/\s*\(.*?\)\s*/g, '').replace(/\*/g, '').trim();
+      if (!cleaned) continue;
+      if (/^(locations|notes|overview|summary|minor|major|settings|places)/i.test(cleaned)) continue;
+      names.add(cleaned.toLowerCase());
+      names.add(entry.name.toLowerCase().trim());
+      const normKey = normalizeEntityKey(cleaned);
+      if (normKey) names.add(normKey);
+      const meta = parseLegacyOkfMetaLine(entry.rawBlock);
+      if (meta.id) names.add(meta.id.toLowerCase());
+      for (const alias of meta.aliases || []) {
+        const aLower = alias.toLowerCase().trim();
+        if (aLower) {
+          names.add(aLower);
+          const aKey = normalizeEntityKey(alias);
+          if (aKey) names.add(aKey);
+        }
+      }
+    }
+  } catch {}
+  return names;
+}
+
+function isNameKnownInSet(rawName = '', knownSet = new Set(), { allowPartialToken = false } = {}) {
+  const norm = normalizeEntityKey(rawName);
+  if (!norm) return true;
+  if (knownSet.has(norm) || knownSet.has(rawName.toLowerCase().trim())) return true;
+  if (allowPartialToken) {
+    const tokens = norm.split(/\s+/).filter((t) => t.length >= 3);
+    if (tokens.length > 0 && tokens.some((t) => knownSet.has(t))) return true;
+  } else {
+    // For locations: check if any known full location name appears as a phrase inside setting string
+    for (const known of knownSet) {
+      if (known.length >= 4 && norm.includes(known)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Filters a list of missing entities against live Story Bible names and ignored-entities.json
+ * without calling any LLM or regenerating the beat plan.
+ */
+export function filterResolvedMissingEntities(
+  missingEntities = [],
+  { knownCharacterNames = new Set(), knownLocationNames = new Set(), ignoredEntities = null } = {}
+) {
+  if (!Array.isArray(missingEntities) || missingEntities.length === 0) return [];
+  return missingEntities.filter((ent) => {
+    if (!ent || !ent.name) return false;
+    const kind = ent.kind === 'locations' ? 'locations' : 'characters';
+    if (isEntityIgnored(ignoredEntities, kind, ent.name)) return false;
+    if (kind === 'characters') {
+      return !isNameKnownInSet(ent.name, knownCharacterNames, { allowPartialToken: true });
+    }
+    return !isNameKnownInSet(ent.name, knownLocationNames, { allowPartialToken: false });
+  });
+}
+
+/**
+ * Deterministic 0-token detection of ALL characters and locations mentioned in a beat plan
+ * that are not yet present in story-bible/characters.md or story-bible/locations.md
+ * (flags BOTH author-typed and AI-introduced names, excluding .quillbot/ignored-entities.json).
+ */
+export function detectMissingBibleEntities({
+  beatPlanMarkdown = '',
+  knownCharacterNames = new Set(),
+  knownLocationNames = new Set(),
+  ignoredEntities = null,
+  llmMissingEntities = []
+} = {}) {
+  const cleanPlan = stripCreativityComments(beatPlanMarkdown);
+  const parsedBeats = parseBeatsFromPlan(cleanPlan);
+  const beat = parsedBeats[0] || {
+    characters: '',
+    setting: '',
+    beatOutline: cleanPlan,
+    dialogueTags: []
+  };
+
+  const results = [];
+  const seen = new Set();
+  const pushEntity = (kind, rawName, source, context = '', suggestedRole = '') => {
+    const unwrapped = stripInlineTagSyntax(rawName);
+    const clean = String(unwrapped || '')
+      .replace(/^\s*(?:the|a|an)\s+/i, (m) => (kind === 'locations' ? '' : m))
+      .replace(/\s*\([^)]*\)\s*/g, '')
+      .replace(/^["'“”‘’]+|["'“”‘’.,:;!?]+$/g, '')
+      .trim();
+    if (!clean || clean.length < 2) return;
+    if (COMMON_NON_NAMES.has(clean)) return;
+    if (/^(unspecified|unknown|none|n\/a|specified in story bible|as specified|silent|non-verbal)/i.test(clean)) return;
+    if (kind === 'locations' && TIME_OF_DAY_PHRASES.test(clean)) return;
+    const key = `${kind}:${normalizeEntityKey(clean)}`;
+    if (!key || key === `${kind}:` || seen.has(key)) return;
+    if (isEntityIgnored(ignoredEntities, kind, clean)) return;
+
+    const known = kind === 'characters'
+      ? isNameKnownInSet(clean, knownCharacterNames, { allowPartialToken: true })
+      : isNameKnownInSet(clean, knownLocationNames, { allowPartialToken: false });
+    if (known) return;
+
+    seen.add(key);
+    results.push({
+      kind,
+      name: clean,
+      source,
+      context: String(context || '').trim().slice(0, 180),
+      ...(suggestedRole ? { suggestedRole: String(suggestedRole).trim().slice(0, 100) } : {})
+    });
+  };
+
+  // 1. Declared Characters field
+  if (beat.characters) {
+    for (const entry of String(beat.characters).split(/[,;&]+/)) {
+      const roleMatch = entry.match(/\(([^)]+)\)/);
+      const cleanName = entry.replace(/\([^)]*\)/g, '').trim();
+      if (!cleanName) continue;
+      if (/[A-Z]/.test(cleanName)) {
+        pushEntity('characters', cleanName, 'deterministic', `Characters: ${beat.characters}`, roleMatch ? roleMatch[1] : '');
+      }
+    }
+  }
+
+  // 1b. Explicitly linked [[Entity]] tokens in Characters / Setting fields
+  if (Array.isArray(beat.linkedCharacters)) {
+    for (const lc of beat.linkedCharacters) {
+      pushEntity('characters', lc, 'deterministic', `Characters: ${beat.rawCharacters || beat.characters}`);
+    }
+  }
+  if (Array.isArray(beat.linkedLocations)) {
+    for (const ll of beat.linkedLocations) {
+      pushEntity('locations', ll, 'deterministic', `Setting: ${beat.rawSetting || beat.setting}`);
+    }
+  }
+
+  // 2. Dialogue tag speakers & listeners
+  if (Array.isArray(beat.dialogueTags)) {
+    for (const tag of beat.dialogueTags) {
+      if (tag.speaker && /[A-Z]/.test(tag.speaker)) {
+        pushEntity('characters', tag.speaker, 'deterministic', tag.fullTag || `${tag.speaker} to ${tag.listener}`);
+      }
+      if (tag.listener && /[A-Z]/.test(tag.listener)) {
+        pushEntity('characters', tag.listener, 'deterministic', tag.fullTag || `${tag.speaker} to ${tag.listener}`);
+      }
+    }
+  }
+
+  // 3. Declared Setting / Location field
+  const rawSetting = String(beat.setting || beat.location || '').trim();
+  if (rawSetting) {
+    const parts = rawSetting.split(/[,;/|]+|\s+[–—-]\s+/).map((p) => p.trim()).filter(Boolean);
+    for (const part of parts) {
+      if (TIME_OF_DAY_PHRASES.test(part)) continue;
+      if (/^(?:before|after|during|at|near|just\s+before|just\s+after)\s+/i.test(part) && !/[A-Z][a-z]+/.test(part.replace(/^(?:before|after|during|at|near)\s+/i, ''))) {
+        continue;
+      }
+      if (/[A-Z]/.test(part)) {
+        pushEntity('locations', part, 'deterministic', `Setting: ${rawSetting}`);
+      }
+    }
+  }
+
+  // 4. Merge structured LLM missingEntities (catches mid-outline / lowercase / implicit entities)
+  if (Array.isArray(llmMissingEntities)) {
+    for (const le of llmMissingEntities) {
+      if (!le || !le.name) continue;
+      const k = String(le.kind || '').toLowerCase().includes('loc') ? 'locations' : 'characters';
+      pushEntity(k, le.name, 'critic', le.context || '', le.suggestedRole || '');
+    }
+  }
+
+  return results;
+}
+
 export async function runPlanCritic({
   beatPlanMarkdown = '',
   authorOriginalNotes = '',
@@ -233,6 +434,8 @@ export async function runPlanCritic({
   sessionId = 'plan_critic'
 }) {
   const knownCharacterNames = await loadKnownStoryBibleCharacterNames(cwd);
+  const knownLocationNames = await loadKnownStoryBibleLocationNames(cwd);
+  const ignoredEntities = await loadIgnoredEntities(cwd);
   const det = runDeterministicPlanChecks({
     beatPlanMarkdown,
     authorOriginalNotes,
@@ -243,6 +446,7 @@ export async function runPlanCritic({
 
   const checklist = { ...det.checklist };
   const issues = [...det.issues];
+  let llmMissingEntities = [];
   let skipped = false;
   let skipReason = '';
 
@@ -260,7 +464,7 @@ AUTHOR'S ORIGINAL NOTES:\n${authorOriginalNotes || '(None)'}
 
 BEAT PLAN DRAFT TO AUDIT:\n${stripCreativityComments(beatPlanMarkdown)}
 
-Audit speaker/listener alignment, zero-invention fidelity, and completeness. Do NOT flag items already mentioned in AUTHOR INPUT & GUIDANCE. Return raw JSON only.`;
+Audit speaker/listener alignment, zero-invention fidelity, and completeness. Do NOT flag items already mentioned in AUTHOR INPUT & GUIDANCE inside "issues" — list ANY character or location missing from Story Bible Canon inside "missingEntities" instead. Return raw JSON only.`;
 
     try {
       const llmRes = await groqClient.jsonCompletion({
@@ -276,6 +480,10 @@ Audit speaker/listener alignment, zero-invention fidelity, and completeness. Do 
         sessionId,
         workflow: 'PLAN_CRITIC'
       });
+
+      if (Array.isArray(llmRes?.missingEntities)) {
+        llmMissingEntities = llmRes.missingEntities;
+      }
 
       const llmIssues = Array.isArray(llmRes?.issues) ? llmRes.issues : [];
       for (const li of llmIssues) {
@@ -312,6 +520,14 @@ Audit speaker/listener alignment, zero-invention fidelity, and completeness. Do 
     }
   }
 
+  const missingEntities = detectMissingBibleEntities({
+    beatPlanMarkdown,
+    knownCharacterNames,
+    knownLocationNames,
+    ignoredEntities,
+    llmMissingEntities
+  });
+
   const allOk = Object.values(checklist).every(Boolean);
   const passed = allOk && issues.length === 0;
   const severity = passed
@@ -325,6 +541,7 @@ Audit speaker/listener alignment, zero-invention fidelity, and completeness. Do 
     checklist,
     severity,
     issues,
+    missingEntities,
     skipped,
     skipReason,
     kind: 'plan'

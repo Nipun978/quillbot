@@ -4,6 +4,11 @@ import type { BibleEntityKind } from '../../types/ide';
 
 interface BibleEntryCreateModalProps {
   kind: BibleEntityKind;
+  initialValues?: {
+    name?: string;
+    role?: string;
+    description?: string;
+  };
   onClose: () => void;
   onGenerate: (payload: {
     kind: BibleEntityKind;
@@ -13,11 +18,12 @@ interface BibleEntryCreateModalProps {
     feedback?: string;
     previousDraft?: string;
   }) => Promise<{ draft: string; name: string }>;
-  onSave: (payload: { kind: BibleEntityKind; originalName?: string; content: string }) => Promise<{ name: string; filePath: string }>;
+  onSave: (payload: { kind: BibleEntityKind; originalName?: string; content: string }) => Promise<{ name: string; filePath: string; content?: string }>;
 }
 
 export function BibleEntryCreateModal({
   kind,
+  initialValues,
   onClose,
   onGenerate,
   onSave
@@ -27,9 +33,9 @@ export function BibleEntryCreateModal({
   const targetFile = isCharacter ? 'story-bible/characters.md' : 'story-bible/locations.md';
 
   const [step, setStep] = useState<'form' | 'preview'>('form');
-  const [name, setName] = useState('');
-  const [role, setRole] = useState('');
-  const [description, setDescription] = useState('');
+  const [name, setName] = useState(initialValues?.name || '');
+  const [role, setRole] = useState(initialValues?.role || '');
+  const [description, setDescription] = useState(initialValues?.description || '');
   const [draft, setDraft] = useState('');
   const [feedback, setFeedback] = useState('');
   const [busy, setBusy] = useState<'generating' | 'saving' | null>(null);
@@ -84,7 +90,7 @@ export function BibleEntryCreateModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4">
+    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/65 backdrop-blur-sm p-4">
       <div
         className="w-full max-w-xl rounded-2xl border shadow-2xl overflow-hidden flex flex-col max-h-[88vh]"
         style={{ background: 'var(--bg-panel)', borderColor: 'var(--border-strong)' }}

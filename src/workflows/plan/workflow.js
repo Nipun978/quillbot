@@ -29,6 +29,7 @@ import {
   parseClarificationQuestions,
   serializeClarificationQuestions
 } from '../../parsers/planParser.js';
+import { autoTagTextWithWorkspaceBible } from '../../parsers/tagParser.js';
 import { enforceWorkflowCooldown } from '../../llm/quotaManager.js';
 import { syncAllFiles } from '../../rag/fileSync.js';
 import { resolveUiAdapter, isEscapeBack, ESCAPE_BACK } from '../../ui/uiAdapter.js';
@@ -50,6 +51,9 @@ import {
   loadPastChapterSummaries
 } from './context.js';
 import { runPlanCritic } from './critic.js';
+import { addIgnoredEntity } from '../../config/ignoredEntitiesManager.js';
+import { handleBibleEdit } from '../bible/workflow.js';
+import { loadStoryBibleGraphContext } from '../../server/graphService.js';
 
 export {
   padChapter,
@@ -155,6 +159,66 @@ async function promptBeatInputs({
 }
 
 // Planning style, notes merge, scoped RAG, and summary helpers live in ./context.js
+
+async function promptResolveMissingEntities({
+  missingEntities = [],
+  chapterNum,
+  beatNum,
+  cwd,
+  groqClient,
+  vectorStore,
+  embedder,
+  reranker,
+  config,
+  activeUi
+}) {
+  if (!Array.isArray(missingEntities) || missingEntities.length === 0) return;
+  activeUi.emitMeta('missing_entities', { chapterNum, beatNum, entities: missingEntities });
+
+  if (!activeUi.isInteractive || typeof activeUi.select !== 'function') return;
+
+  for (const ent of missingEntities) {
+    const label = ent.kind === 'locations' ? 'location' : 'character';
+    const targetFile = ent.kind === 'locations' ? 'locations.md' : 'characters.md';
+    const choice = await activeUi.select({
+      message: `Beat ${beatNum} mentions new ${label} "${ent.name}" (not in story-bible/${targetFile}). What would you like to do?`,
+      choices: [
+        { name: `Quick Add "${ent.name}" to story-bible/${targetFile}`, value: 'add' },
+        { name: `Dismiss "${ent.name}" (ignore in .quillbot/ignored-entities.json)`, value: 'dismiss' },
+        { name: 'Skip for now', value: 'skip' }
+      ],
+      defaultValue: 'skip'
+    });
+    if (isEscapeBack(choice)) break;
+    if (choice === 'skip') continue;
+    if (choice === 'dismiss') {
+      await addIgnoredEntity(cwd, { kind: ent.kind, name: ent.name });
+      activeUi.notify('info', `Dismissed "${ent.name}" (${label}).`);
+      continue;
+    }
+    if (choice === 'add') {
+      const desc = [
+        `Add a new ${label} entry named "${ent.name}" introduced in Chapter ${chapterNum}, Beat ${beatNum}.`,
+        ent.suggestedRole ? `Suggested Role: ${ent.suggestedRole}` : '',
+        ent.context ? `Context from beat plan: ${ent.context}` : ''
+      ].filter(Boolean).join('\n');
+      await handleBibleEdit({
+        arg: targetFile,
+        initialInstructions: desc,
+        editModeOverride: 'ai',
+        confirmInputFirst: true,
+        entryOnly: true,
+        cwd,
+        groqClient,
+        vectorStore,
+        embedder,
+        reranker,
+        config,
+        ui: activeUi
+      });
+    }
+  }
+}
 
 export function validatePlanFormat(planText) {
   const beatRegex = /^### Beat (\d+): (.+)$/gm;
@@ -579,6 +643,12 @@ export async function runEditSingleBeatPlanWorkflow({
       chapterOriginalNotes: existingHeader.authorOriginalNotes || '',
       beatOriginalNotes: effectiveBeatOriginalNotes
     });
+    const graphXml = await loadStoryBibleGraphContext(cwd, config, [
+      guidance,
+      matchedBeat?.characters || '',
+      matchedBeat?.location || '',
+      existingHeader.chapterSummary || ''
+    ]);
     const beatContextBlock = [
       priorCondensedPlans.length > 0 ? `Prior Beats in Chapter ${chapterNum} (Condensed):\n${priorCondensedPlans.map((p) => `- ${p}`).join('\n')}` : '',
       previousBeatPlan ? `Immediate Preceding Beat Plan (Beat ${targetNum - 1} Full Plan):\n${previousBeatPlan}` : '',
@@ -630,7 +700,7 @@ export async function runEditSingleBeatPlanWorkflow({
       try {
         const userPrompt = `${hierarchyXml}
 
-${authorOriginalXml ? `${authorOriginalXml}\n\n` : ''}${tasteCtx.xml ? `${tasteCtx.xml}\n\n` : ''}<writing_style_and_pacing_rules>
+${graphXml ? `${graphXml}\n\n` : ''}${authorOriginalXml ? `${authorOriginalXml}\n\n` : ''}${tasteCtx.xml ? `${tasteCtx.xml}\n\n` : ''}<writing_style_and_pacing_rules>
 ${activeStyle || '(Standard literary prose guidelines)'}
 </writing_style_and_pacing_rules>
 
@@ -723,6 +793,11 @@ Generate the deterministic, complete scene blueprint for Beat ${targetNum} defin
           beatNum: targetNum,
           ...planCriticResult
         });
+        if (planCriticResult.missingEntities?.length > 0) {
+          activeUi.emitMeta('missing_entities', { chapterNum, beatNum: targetNum, entities: planCriticResult.missingEntities });
+          const summaryList = planCriticResult.missingEntities.map((e) => `${e.name} (${e.kind === 'locations' ? 'location' : 'character'})`).join(', ');
+          activeUi.notify('warn', `New in Story Bible (not yet recorded): ${summaryList}`);
+        }
       } catch {}
 
       const review = await activeUi.reviewDraft({
@@ -776,6 +851,20 @@ Generate the deterministic, complete scene blueprint for Beat ${targetNum} defin
           }
         }
         accepted = true;
+        if (planCriticResult.missingEntities?.length > 0) {
+          await promptResolveMissingEntities({
+            missingEntities: planCriticResult.missingEntities,
+            chapterNum,
+            beatNum: targetNum,
+            cwd,
+            groqClient,
+            vectorStore,
+            embedder,
+            reranker,
+            config,
+            activeUi
+          });
+        }
       } else if (review.action === 'retry') {
         if (review.feedback && review.feedback.trim()) {
           const tasteRes = await learnFromAuthorChange({
@@ -1726,8 +1815,14 @@ Draft the Chapter Title, Chapter Summary (1-2 paragraphs), and Chapter Instructi
             chapterOriginalNotes: chOriginalNotes || effectiveChapterOriginalNotes,
             beatOriginalNotes
           });
+          const beatGraphXml = await loadStoryBibleGraphContext(cwd, config, [
+            beatGuidance,
+            chSummary,
+            chapterAuthorOutline,
+            previousBeatPlan
+          ]);
 
-          const beatUserPrompt = `${sysInstrXml}${storyBibleXml ? `${storyBibleXml}\n\n` : ''}${macroContinuityBlock ? `<macro_story_continuity>\n${macroContinuityBlock}\n</macro_story_continuity>\n\n` : ''}${beatOriginalXml ? `${beatOriginalXml}\n\n` : ''}${beatTasteCtx.xml ? `${beatTasteCtx.xml}\n\n` : ''}${chapterAuthorOutline ? `<chapter_author_outline>\nFull Chapter Arc & Milestones specified by Author:\n${chapterAuthorOutline}\n</chapter_author_outline>\n\n` : ''}<chapter_foundation>
+          const beatUserPrompt = `${sysInstrXml}${storyBibleXml ? `${storyBibleXml}\n\n` : ''}${beatGraphXml ? `${beatGraphXml}\n\n` : ''}${macroContinuityBlock ? `<macro_story_continuity>\n${macroContinuityBlock}\n</macro_story_continuity>\n\n` : ''}${beatOriginalXml ? `${beatOriginalXml}\n\n` : ''}${beatTasteCtx.xml ? `${beatTasteCtx.xml}\n\n` : ''}${chapterAuthorOutline ? `<chapter_author_outline>\nFull Chapter Arc & Milestones specified by Author:\n${chapterAuthorOutline}\n</chapter_author_outline>\n\n` : ''}<chapter_foundation>
 Chapter Title: ${chTitle || `Chapter ${chapterNum}`}
 Chapter Summary: ${chSummary}
 ${chInstructions ? `Chapter Instructions: ${chInstructions}` : ''}
@@ -1784,10 +1879,15 @@ Generate the deterministic, complete scene blueprint for Beat ${currentBeatNum} 
           return { completed: false, error: err.message, chapterNum };
         }
 
-        const beatDraftForReview = upsertBeatOriginalNotes(
+        const rawBeatDraft = upsertBeatOriginalNotes(
           stripCreativityComments(beatPlanDraft),
           beatOriginalNotes
         );
+        const beatDraftForReview = await autoTagTextWithWorkspaceBible(rawBeatDraft, cwd, config, {
+          filePath: `project/chapter-${padChapter(chapterNum)}/plan.md`,
+          removeLegacyBoilerplate: true,
+          stripUnresolvedTags: true
+        });
 
         activeUi.printPreview(`--- Beat ${currentBeatNum} Plan Preview ---`, beatDraftForReview);
 
@@ -1812,6 +1912,11 @@ Generate the deterministic, complete scene blueprint for Beat ${currentBeatNum} 
             beatNum: currentBeatNum,
             ...beatPlanCritic
           });
+          if (beatPlanCritic.missingEntities?.length > 0) {
+            activeUi.emitMeta('missing_entities', { chapterNum, beatNum: currentBeatNum, entities: beatPlanCritic.missingEntities });
+            const summaryList = beatPlanCritic.missingEntities.map((e) => `${e.name} (${e.kind === 'locations' ? 'location' : 'character'})`).join(', ');
+            activeUi.notify('warn', `New in Story Bible (not yet recorded): ${summaryList}`);
+          }
         } catch {}
 
         const beatReview = await activeUi.reviewDraft({
@@ -1896,6 +2001,21 @@ Generate the deterministic, complete scene blueprint for Beat ${currentBeatNum} 
 
           activeUi.notify('success', `\nBeat ${currentBeatNum} saved into ${relPlanPath}`);
           activeUi.emitMeta('files_changed', { paths: [relPlanPath, relCondensedPath] });
+
+          if (beatPlanCritic.missingEntities?.length > 0) {
+            await promptResolveMissingEntities({
+              missingEntities: beatPlanCritic.missingEntities,
+              chapterNum,
+              beatNum: currentBeatNum,
+              cwd,
+              groqClient,
+              vectorStore,
+              embedder,
+              reranker,
+              config,
+              activeUi
+            });
+          }
 
           const handlePostBeatMenu = async () => {
             try {
@@ -2055,7 +2175,11 @@ You are editing and improving the existing Chapter ${chapterNum} plan above acco
       }
 
       // Preserve chapter-level and per-beat Author's Original Notes deterministically
-      let planForReview = stripCreativityComments(finalPlan);
+      let planForReview = await autoTagTextWithWorkspaceBible(stripCreativityComments(finalPlan), cwd, config, {
+        filePath: `project/chapter-${padChapter(chapterNum)}/plan.md`,
+        removeLegacyBoilerplate: true,
+        stripUnresolvedTags: true
+      });
       if (!/##\s+Author's Original Notes/i.test(planForReview) && effectiveChapterOriginalNotes) {
         planForReview = upsertChapterOriginalNotes(planForReview, effectiveChapterOriginalNotes);
       }

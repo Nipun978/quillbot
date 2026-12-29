@@ -26,6 +26,29 @@ import { runButterflyCheck, saveButterflyReport } from '../workflows/butterflyEn
 import { parseBeatsFromPlan, parseChapterPlanHeader } from '../parsers/planParser.js';
 import { BIBLE_ENTRY_ONLY_SYSTEM_PROMPT, GENERAL_QUERY_IMPROVISE_SYSTEM_PROMPT, buildStoryBibleContext } from '../llm/prompts.js';
 import { normalizeBibleEntityKind } from '../parsers/bibleParser.js';
+import {
+  loadIgnoredEntities,
+  addIgnoredEntity,
+  removeIgnoredEntity
+} from '../config/ignoredEntitiesManager.js';
+import {
+  scanBibleRippleCandidates,
+  proposeBibleFilePatches,
+  applyBibleRippleFile
+} from '../workflows/bible/ripple.js';
+import {
+  getStoryBibleGraphData,
+  saveStoryBibleGraphLayout,
+  loadStoryBibleGraphContext
+} from './graphService.js';
+import {
+  formatEntityTag,
+  formatFileTag,
+  buildEntityTagIndex,
+  buildLinkAddPatch,
+  buildLinkRemovePatch,
+  autoTagTextWithWorkspaceBible
+} from '../parsers/tagParser.js';
 import { enforceWorkflowCooldown } from '../llm/quotaManager.js';
 import { ChapterWizardManager } from './chapterWizardManager.js';
 import {
@@ -58,7 +81,8 @@ import {
   saveBibleEntity,
   deleteBibleEntity,
   searchWorkspaceContent,
-  resolveSafeWorkspacePath
+  resolveSafeWorkspacePath,
+  assertRealPathInsideRoot
 } from './workspaceService.js';
 
 function asyncRoute(fn) {
@@ -728,13 +752,14 @@ export function createIdeServer({
     } catch {}
 
     const entityLabel = info.kind === 'characters' ? 'character' : 'location';
+    const graphContextXml = await loadStoryBibleGraphContext(cwd, activeConfig, [cleanName, role, description], 1400);
     const schemaHint = info.kind === 'characters'
-      ? `Use this exact Markdown schema:\n## ${cleanName}\n- **Role & Alignment:** ...\n- **Physical Description:** ...\n- **Core Motivation & Arc:** ...\n- **Relationships:** ...\n- **Key Dialogue / Voice Cadence:** ...`
-      : `Use this exact Markdown schema:\n## ${cleanName}\n- **Layout & Landmarks:** ...\n- **Atmosphere & Sensory Anchors:** ...\n- **Social / Thematic Significance:** ...`;
+      ? `Use this exact Markdown schema (NO - **OKF:**, NO - **Links:**, NO [[...]] — weave inline @Varun / @[Multi Word (Role)] tags directly into the prose sentences):\n## ${cleanName}\n- **Role & Alignment:** ...\n- **Physical Description:** ...\n- **Core Motivation & Arc:** ...\n- **Relationships:** ... (tag related Story Bible characters/locations inline, e.g. ${formatEntityTag(cleanName)} is allied with @Mira.)\n- **Key Dialogue / Voice Cadence:** ...`
+      : `Use this exact Markdown schema (NO - **OKF:**, NO - **Links:**, NO [[...]] — weave inline @Varun / @[Multi Word (Role)] tags directly into the prose sentences):\n## ${cleanName}\n- **Layout & Landmarks:** ...\n- **Atmosphere & Sensory Anchors:** ...\n- **Social / Thematic Significance:** ... (tag connected Story Bible characters/locations inline as @Name or @[Multi Word].)`;
 
     const userPrompt = `Project Title: ${activeConfig?.projectTitle || 'Novel'}
 Writing Style: ${activeConfig?.writingStyle || 'Literary prose'}
-${existingCanonXml ? `\n${existingCanonXml}\n` : ''}
+${existingCanonXml ? `\n${existingCanonXml}\n` : ''}${graphContextXml ? `\n${graphContextXml}\n` : ''}
 Create a single grounded Story Bible ${entityLabel} entry for "${cleanName}".
 ${role ? `Role / Alignment: ${String(role).trim()}\n` : ''}Author Description & Notes:
 ${String(description || '').trim() || 'No extra details specified — keep omitted fields as "Not specified by author".'}
@@ -773,10 +798,15 @@ For any detail NOT explicitly stated by the author or established canon, write "
     });
     groqClient?.quotaManager?.recordGenerationEnd?.();
 
-    const cleanedDraft = String(draft || '')
+    const rawCleanedDraft = String(draft || '')
       .trim()
       .replace(/^```(?:markdown|md|text)?\s*\n([\s\S]*?)\n```$/i, '$1')
       .trim();
+    const cleanedDraft = await autoTagTextWithWorkspaceBible(rawCleanedDraft, cwd, activeConfig, {
+      filePath: info.relPath,
+      removeLegacyBoilerplate: true,
+      stripUnresolvedTags: true
+    });
 
     res.json({
       kind: info.kind,
@@ -789,6 +819,7 @@ For any detail NOT explicitly stated by the author or established canon, write "
   app.put('/api/bible/entity', asyncRoute(async (req, res) => {
     const { kind, originalName = '', content = '' } = req.body || {};
     const saved = await saveBibleEntity(cwd, kind, { originalName, content });
+    chapterWizard?.refreshMissingEntities?.().catch(() => {});
     broadcast('workspace:filesChanged', { paths: [saved.filePath], source: 'bible-entity' });
     performSync('save').catch(() => {});
     res.json(saved);
@@ -801,6 +832,421 @@ For any detail NOT explicitly stated by the author or established canon, write "
     broadcast('workspace:filesChanged', { paths: [deleted.filePath], source: 'bible-entity' });
     performSync('delete').catch(() => {});
     res.json(deleted);
+  }));
+
+  // ----------------------------
+  // Ignored / Dismissed Entities API (.quillbot/ignored-entities.json)
+  // ----------------------------
+  app.get('/api/bible/ignored', asyncRoute(async (_req, res) => {
+    const ignored = await loadIgnoredEntities(cwd);
+    res.json({ ignored });
+  }));
+
+  app.post('/api/bible/ignored', asyncRoute(async (req, res) => {
+    const { kind, name } = req.body || {};
+    const ignored = await addIgnoredEntity(cwd, { kind, name });
+    await chapterWizard?.refreshMissingEntities?.();
+    res.json({ ignored });
+  }));
+
+  app.delete('/api/bible/ignored', asyncRoute(async (req, res) => {
+    const kind = String(req.query.kind || '');
+    const name = String(req.query.name || '');
+    const ignored = await removeIgnoredEntity(cwd, { kind, name });
+    res.json({ ignored });
+  }));
+
+  // ----------------------------
+  // Story Bible Knowledge Graph API (inline @tags + natural relation extraction)
+  // ----------------------------
+  app.get('/api/bible/graph', asyncRoute(async (_req, res) => {
+    const graph = await getStoryBibleGraphData(cwd, activeConfig);
+    res.json(graph);
+  }));
+
+  app.put('/api/bible/graph/layout', asyncRoute(async (req, res) => {
+    const layout = await saveStoryBibleGraphLayout(cwd, req.body || {});
+    res.json({ layout });
+  }));
+
+  app.post('/api/bible/graph/link', asyncRoute(async (req, res) => {
+    const {
+      sourceFilePath = '',
+      sourceHeading = '',
+      targetName = '',
+      relation = 'related to',
+      previousRelation = '',
+      mode = 'add',
+      apply = false
+    } = req.body || {};
+
+    const { fullPath, normalized: safeRel } = resolveSafeWorkspacePath(cwd, sourceFilePath, { forWrite: Boolean(apply) });
+    await assertRealPathInsideRoot(cwd, fullPath);
+    const content = await fs.readFile(fullPath, 'utf8');
+    const stat = await fs.stat(fullPath);
+
+    let patch = null;
+    if (mode === 'remove') {
+      patch = buildLinkRemovePatch(content, { sourceHeading, targetName, relation: previousRelation || relation });
+      if (!patch) {
+        res.status(404).json({ error: `No matching link to "${targetName}" found in "${sourceHeading}".` });
+        return;
+      }
+    } else {
+      patch = buildLinkAddPatch(content, { sourceHeading, targetName, relation });
+    }
+
+    const enrichedPatch = {
+      id: 'link-1',
+      ...patch,
+      valid: true,
+      previewBefore: patch.before || `(In "${sourceHeading}")`,
+      previewAfter: patch.after || '(removed)'
+    };
+
+    if (!apply) {
+      res.json({ filePath: safeRel, mtimeMs: stat.mtimeMs, patch: enrichedPatch, originalContent: content });
+      return;
+    }
+
+    const applied = await applyBibleRippleFile({
+      cwd,
+      config: activeConfig,
+      mode: mode === 'remove' ? 'delete' : 'at_tag',
+      targetFilePath: safeRel,
+      expectedMtimeMs: stat.mtimeMs,
+      patches: [enrichedPatch],
+      selectedPatchIds: ['link-1'],
+      triggerKind: 'characters',
+      triggerName: sourceHeading,
+      vectorStore,
+      embedder,
+      performSync: async () => {
+        await performSync('bible-graph-link');
+      }
+    });
+    if (applied.changed) {
+      broadcast('workspace:filesChanged', { paths: [safeRel], source: 'bible-graph' });
+    }
+    const graph = await getStoryBibleGraphData(cwd, activeConfig);
+    res.json({ applied, graph });
+  }));
+
+  // ----------------------------
+  // Inline @ / # Tag Suggestion & Resolution API (autocomplete + click-to-jump)
+  // ----------------------------
+  async function loadWorkspaceTagFiles(extraFilePath = '') {
+    const isPaid = activeConfig?.apiTier === 'paid' || activeConfig?.apiTier === 'developer';
+    const collected = [];
+    const seen = new Set();
+    const walkDir = async (dirRel) => {
+      const root = path.join(cwd, dirRel);
+      let entries = [];
+      try { entries = await fs.readdir(root, { withFileTypes: true }); } catch { return; }
+      for (const e of entries) {
+        if (e.name.startsWith('.') && dirRel !== '.condensed') continue;
+        const childRel = `${dirRel}/${e.name}`.replace(/\\/g, '/');
+        if (e.isDirectory()) {
+          if (!isPaid && childRel.toLowerCase() === 'story-bible/references') continue;
+          await walkDir(childRel);
+        } else if (e.isFile() && /\.(md|txt)$/i.test(e.name)) {
+          if (!isPaid && childRel.toLowerCase().startsWith('story-bible/references/')) continue;
+          if (seen.has(childRel.toLowerCase())) continue;
+          seen.add(childRel.toLowerCase());
+          try {
+            const content = await fs.readFile(path.join(cwd, childRel), 'utf8');
+            collected.push({ filePath: childRel, content });
+          } catch {}
+        }
+      }
+    };
+    await walkDir('story-bible');
+    await walkDir('project');
+    await walkDir('.condensed');
+    if (extraFilePath) {
+      try {
+        const { fullPath, normalized } = resolveSafeWorkspacePath(cwd, extraFilePath);
+        await assertRealPathInsideRoot(cwd, fullPath);
+        if (!seen.has(normalized.toLowerCase()) && !(!isPaid && normalized.toLowerCase().startsWith('story-bible/references/'))) {
+          const content = await fs.readFile(fullPath, 'utf8');
+          collected.push({ filePath: normalized, content });
+        }
+      } catch {}
+    }
+    return collected;
+  }
+
+  app.get('/api/tags/suggest', asyncRoute(async (req, res) => {
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const mode = String(req.query.mode || 'at').toLowerCase() === 'hash' ? 'hash' : 'at';
+    const currentFile = String(req.query.file || '').trim();
+    const targetFile = String(req.query.targetFile || currentFile).trim();
+
+    const files = await loadWorkspaceTagFiles(targetFile || currentFile);
+    const index = buildEntityTagIndex(files);
+    const items = [];
+
+    if (mode === 'hash') {
+      const normTarget = targetFile.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+      let rec = index.filesByPath.get(normTarget);
+      if (!rec && normTarget) {
+        for (const [k, v] of index.filesByPath.entries()) {
+          if (k.endsWith(`/${normTarget}`)) { rec = v; break; }
+        }
+      }
+      if (rec) {
+        for (const h of rec.headings || []) {
+          const label = `${h.heading} (L${h.startLine})`;
+          if (q && !label.toLowerCase().includes(q) && !String(h.startLine).startsWith(q)) continue;
+          items.push({
+            kind: 'line',
+            label,
+            insertText: String(h.startLine),
+            detail: `${rec.filePath}#${h.startLine}`,
+            filePath: rec.filePath,
+            line: h.startLine
+          });
+        }
+        rec.lines.forEach((lineText, idx) => {
+          const beatMatch = lineText.match(/<!--\s*BEAT\s+(\d+)\s*-->/i);
+          if (!beatMatch) return;
+          const ln = idx + 1;
+          const label = `Beat ${beatMatch[1]} (L${ln})`;
+          if (q && !label.toLowerCase().includes(q) && !String(ln).startsWith(q)) return;
+          items.push({
+            kind: 'line',
+            label,
+            insertText: String(ln),
+            detail: `${rec.filePath}#${ln}`,
+            filePath: rec.filePath,
+            line: ln
+          });
+        });
+      }
+      res.json({ mode: 'hash', items: items.slice(0, 40) });
+      return;
+    }
+
+    // Entities first (characters, locations, plot, lore)
+    for (const node of index.nodes) {
+      const insertText = formatEntityTag(node.name);
+      if (q && !node.name.toLowerCase().includes(q) && !insertText.toLowerCase().includes(q) && !(node.aliases || []).some((a) => a.toLowerCase().includes(q))) {
+        continue;
+      }
+      items.push({
+        kind: node.kind === 'characters' ? 'character' : (node.kind === 'locations' ? 'location' : node.kind),
+        label: node.name,
+        insertText,
+        detail: `${node.type} · ${node.filePath}#${node.startLine}`,
+        filePath: node.filePath,
+        line: node.startLine
+      });
+    }
+
+    // Workspace files (story-bible/, project/, .condensed/)
+    for (const rec of index.filesByPath.values()) {
+      const insertText = formatFileTag(rec.filePath);
+      if (q && !rec.filePath.toLowerCase().includes(q) && !insertText.toLowerCase().includes(q)) continue;
+      items.push({
+        kind: 'file',
+        label: rec.filePath,
+        insertText,
+        detail: `${rec.lineCount} lines`,
+        filePath: rec.filePath,
+        line: 1
+      });
+    }
+
+    res.json({ mode: 'at', items: items.slice(0, 50) });
+  }));
+
+  app.post('/api/tags/resolve', asyncRoute(async (req, res) => {
+    const rawTag = String(req.body?.tag || '').trim();
+    const currentFilePath = String(req.body?.currentFilePath || '').trim();
+    if (!rawTag) {
+      res.status(400).json({ error: 'tag is required.' });
+      return;
+    }
+    const isPaid = activeConfig?.apiTier === 'paid' || activeConfig?.apiTier === 'developer';
+    // Guard explicit file refs against path traversal before loading
+    const maybeFileMatch = rawTag.match(/^@\[?([A-Za-z0-9_.\-/\\]+\.(?:md|txt))/i);
+    if (maybeFileMatch) {
+      try {
+        const { fullPath, normalized } = resolveSafeWorkspacePath(cwd, maybeFileMatch[1]);
+        await assertRealPathInsideRoot(cwd, fullPath);
+        if (!isPaid && normalized.toLowerCase().startsWith('story-bible/references/')) {
+          res.status(403).json({ error: 'Reference files are not accessible on the Free tier.' });
+          return;
+        }
+      } catch (err) {
+        res.status(400).json({ error: err.message || 'Invalid file reference path.' });
+        return;
+      }
+    }
+    const files = await loadWorkspaceTagFiles(currentFilePath);
+    const index = buildEntityTagIndex(files);
+    const resolved = index.resolveTag(rawTag, { currentFilePath });
+    res.json(resolved);
+  }));
+
+  // ----------------------------
+  // Story Bible Targeted Ripple Update API (Opt-in, 1 file at a time, NDJSON rate-limit safe)
+  // ----------------------------
+  app.post('/api/bible/ripple/scan', asyncRoute(async (req, res) => {
+    const {
+      mode = 'add',
+      kind = 'characters',
+      name = '',
+      content = '',
+      deletedId = '',
+      deletedAliases = [],
+      deletedLineRange = null
+    } = req.body || {};
+    const result = await scanBibleRippleCandidates({
+      cwd,
+      config: activeConfig,
+      mode,
+      kind,
+      entityName: name,
+      entityContent: content,
+      deletedId,
+      deletedAliases,
+      deletedLineRange,
+      vectorStore,
+      embedder,
+      reranker
+    });
+    res.json(result);
+  }));
+
+  app.post('/api/bible/ripple/propose', asyncRoute(async (req, res) => {
+    if (activeWorkflow) {
+      res.status(409).json({ error: `Another workflow (${activeWorkflow.command}) is running. Wait or cancel it first.` });
+      return;
+    }
+    if (!groqClient || typeof groqClient.jsonCompletion !== 'function') {
+      res.status(503).json({ error: 'LLM client is not configured.' });
+      return;
+    }
+
+    const {
+      mode = 'add',
+      triggerKind = 'characters',
+      triggerName = '',
+      triggerContent = '',
+      deletedId = '',
+      deletedAliases = [],
+      deletedLineRange = null,
+      targetFilePath = '',
+      matchedSections = [],
+      stream = false
+    } = req.body || {};
+
+    const wantsNdjson = Boolean(stream) || String(req.headers.accept || '').includes('application/x-ndjson');
+    const abortController = new AbortController();
+    const onDisconnect = () => {
+      if (!res.writableEnded) abortController.abort();
+    };
+    res.on('close', onDisconnect);
+
+    const writeNdjson = (obj) => {
+      if (!res.writableEnded && wantsNdjson) {
+        res.write(`${JSON.stringify(obj)}\n`);
+      }
+    };
+
+    try {
+      if (wantsNdjson) {
+        res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.flushHeaders?.();
+      }
+      const proposal = await proposeBibleFilePatches({
+        cwd,
+        config: activeConfig,
+        groqClient,
+        mode,
+        triggerKind,
+        triggerName,
+        triggerContent,
+        deletedId,
+        deletedAliases,
+        deletedLineRange,
+        targetFilePath,
+        matchedSections,
+        signal: abortController.signal,
+        onProgress: wantsNdjson ? (evt) => writeNdjson(evt) : null
+      });
+      if (wantsNdjson) {
+        writeNdjson({ type: 'result', data: proposal });
+        res.end();
+      } else {
+        res.json(proposal);
+      }
+    } catch (err) {
+      if (wantsNdjson) {
+        if (!res.writableEnded) {
+          writeNdjson({
+            type: err?.name === 'AbortError' ? 'cancelled' : 'error',
+            error: err?.message || 'Failed to inspect target Story Bible file.'
+          });
+          res.end();
+        }
+      } else {
+        throw err;
+      }
+    } finally {
+      res.off('close', onDisconnect);
+    }
+  }));
+
+  app.post('/api/bible/ripple/apply', asyncRoute(async (req, res) => {
+    const {
+      mode = 'add',
+      targetFilePath = '',
+      expectedMtimeMs = null,
+      patches = [],
+      selectedPatchIds = [],
+      manualContent = null,
+      excludedHeading = '',
+      triggerKind = 'characters',
+      triggerName = '',
+      visitedKeys = []
+    } = req.body || {};
+
+    const result = await applyBibleRippleFile({
+      cwd,
+      config: activeConfig,
+      mode,
+      targetFilePath,
+      expectedMtimeMs,
+      patches,
+      selectedPatchIds,
+      manualContent,
+      excludedHeading,
+      triggerKind,
+      triggerName,
+      visitedKeys,
+      vectorStore,
+      embedder,
+      performSync: async () => {
+        await performSync('bible-ripple');
+      }
+    });
+
+    if (result.changed) {
+      await chapterWizard?.refreshMissingEntities?.();
+      broadcast('workspace:filesChanged', { paths: [result.filePath], source: 'bible-ripple' });
+      if (conversationMgr?.recordWorkflowEvent) {
+        await conversationMgr.recordWorkflowEvent({
+          workflow: 'bible_ripple',
+          summary: `Applied ${result.applied.length} targeted update(s) to ${result.filePath}`,
+          filePath: result.filePath
+        }).catch(() => {});
+      }
+    }
+
+    res.json(result);
   }));
 
   // ----------------------------
@@ -852,6 +1298,11 @@ For any detail NOT explicitly stated by the author or established canon, write "
 
   app.post('/api/wizard/plan/beat/retry', asyncRoute(async (req, res) => {
     const state = await chapterWizard.retryBeatPlan(req.body || {});
+    res.json({ state });
+  }));
+
+  app.post('/api/wizard/plan/entity-resolved', asyncRoute(async (req, res) => {
+    const state = await chapterWizard.resolveMissingEntity(req.body || {});
     res.json({ state });
   }));
 

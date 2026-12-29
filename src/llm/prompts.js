@@ -270,10 +270,10 @@ EXACT OUTPUT SCHEMA:
 ## Beats
 
 ### Beat 1: [Short Beat Title]
-- **Characters:** [Comma-separated character names matching Story Bible]
-- **Setting:** [Location and time/environment]
+- **Characters:** [Comma-separated inline @tags for Story Bible characters, e.g. \`@Varun, @[Young Man (Protagonist)]\` — plain names only if not in Story Bible yet]
+- **Setting:** [Location and time/environment using inline @tags for Story Bible locations, e.g. \`@[Night Train]\` — optionally add \`@story-bible/locations.md#12\`]
 - **Beat Outline:**
-1. [Concrete physical action and level-appropriate grounded details]
+1. [Concrete physical action using inline @tags when referring to Story Bible characters/locations]
 2. Speaker to Listener (how): "Verbatim line"
 3. [Physical reaction, non-verbal interaction, or subsequent step]
 - **Author's Notes:** [Captures how and what the author wants to achieve: the emotional texture, subtext, and creative vision for this specific beat.]
@@ -318,10 +318,10 @@ CRITICAL ARCHITECTURAL & FIDELITY RULES:
 
 EXACT BEAT SCHEMA:
 ### Beat [N]: [Short Beat Title]
-- **Characters:** [Comma-separated character names matching Story Bible]
-- **Setting:** [Location and time/environment]
+- **Characters:** [Comma-separated inline @tags for Story Bible characters, e.g. \`@Varun, @[Young Man (Protagonist)]\` — plain names only if not in Story Bible yet]
+- **Setting:** [Location and time/environment using inline @tags for Story Bible locations, e.g. \`@[Night Train]\` — optionally add \`@story-bible/locations.md#12\`]
 - **Beat Outline:**
-1. [Concrete physical action and level-appropriate grounded details]
+1. [Concrete physical action using inline @tags when referring to Story Bible characters/locations]
 2. Speaker to Listener (how): "Verbatim line"
 3. [Physical reaction, non-verbal interaction, or subsequent step]
 - **Author's Notes:** [Captures how and what the author wants to achieve: the emotional texture, subtext, and creative vision for this specific beat.]
@@ -342,7 +342,7 @@ STRUCTURE STRICTLY AS:
 
 RULES:
 1. Strict word cap: 55-65 words total across all three bullets. Never exceed 65 words.
-2. Always write strictly in objective third-person using character proper names. BAN PURPLE PROSE AND LITERARY FLUFF: zero decorative similes, filler, or repeating the beat title.
+2. Always write strictly in objective third-person using character proper names, tagging known Story Bible characters and locations inline (\`@Varun\`, \`@[Young Man (Protagonist)]\`). Never emit \`- **OKF:**\` or \`[[...]]\`. BAN PURPLE PROSE AND LITERARY FLUFF: zero decorative similes, filler, or repeating the beat title.
 3. Keep Facts & Milestones dominant. Output ONLY starting with "- **Facts & Milestones:**".`;
 
 export const CONDENSE_BEAT_SYSTEM_PROMPT = CONDENSE_BEAT_PLAN_SYSTEM_PROMPT;
@@ -358,7 +358,7 @@ STRUCTURE STRICTLY AS:
 RULES:
 1. CROSS-REFERENCE BLUEPRINT & PROSE: Isolate primary factual milestones actually resolved in prose. Do not mistake atmosphere for plot.
 2. Strict word cap: 55-65 words total across all three bullets. Never exceed 65 words.
-3. Always write strictly in objective third-person using character proper names. NEVER use first-person ('I', 'me', 'my') or meta-narrator phrasing ('the narrator', 'the author'). BAN PURPLE PROSE AND LITERARY FLUFF; never repeat the beat title.
+3. Always write strictly in objective third-person using character proper names, tagging known Story Bible characters and locations inline (\`@Varun\`, \`@[Young Man (Protagonist)]\`). Never emit \`- **OKF:**\` or \`[[...]]\`. NEVER use first-person ('I', 'me', 'my') or meta-narrator phrasing ('the narrator', 'the author'). BAN PURPLE PROSE AND LITERARY FLUFF; never repeat the beat title.
 4. Keep Facts & Milestones dominant. Output ONLY starting with "- **Facts & Milestones:**".`;
 
 export const CONDENSE_PLAN_SYSTEM_PROMPT = `You are a terse, deterministic fiction editor.
@@ -395,7 +395,7 @@ STRUCTURE STRICTLY AS:
 RULES:
 1. Strict word cap: 60-80 words total for the entire chapter entry. Never exceed 80 words.
 2. EXACT SPELLING & FIDELITY: Copy every proper character and place name letter-for-letter from the input summary. Never abbreviate, drop letters, or alter names. Never merge dialogue from different scenes into one exchange or fabricate departures/trades that did not occur.
-3. Write strictly in objective third-person using character proper names.
+3. Write strictly in objective third-person using character proper names, tagging known Story Bible characters and locations inline (\`@Varun\`, \`@[Young Man (Protagonist)]\`). Never emit \`- **OKF:**\` or \`[[...]]\`.
 4. BAN PURPLE PROSE & STATIC ROUTINES: Record only high-density milestones that persist beyond trivial routines. Output ONLY starting with "## Chapter [N]:".`;
 
 export function buildProseVoiceDirective(proseVoice = 'natural', { compact = false } = {}) {
@@ -525,7 +525,7 @@ Rules:
    - Facts & Milestones and Key Dialogue & Interactions are HARD CANON MILESTONES — never contradict, undo, skip, or repeat them.
    - Sensory & Atmospheric Anchors maintain mood continuity across scenes without stalling momentum.
    - Past Chapters & Progress override global Story Bible lore when resolving continuity.
-9. OUTPUT FORMAT: Output ONLY the narrative prose for the target beat. Do not output beat headers, meta-commentary, camera directions, or author notes.`;
+9. OUTPUT FORMAT: Output ONLY the narrative prose for the target beat. Do not output beat headers, meta-commentary, camera directions, author notes, \`[[...]]\` brackets, or inline \`@tag\` / \`@[...]\` / \`#line\` planning tags — render plain natural character and place names in narrative prose.`;
 }
 
 export const WRITE_BEAT_SYSTEM_PROMPT = buildWriteBeatSystemPrompt({ proseVoice: 'natural', compact: false });
@@ -537,7 +537,7 @@ CRITICAL FORMATTING & STRUCTURE RULES:
 1. ZERO HALLUCINATION: Record ONLY facts, character traits, rules, or locations explicitly provided by the author. Do not extrapolate, interpret, or invent facts on your own. If information is missing, state "Not specified by author" or omit cleanly.
 2. Write exclusively in descriptive narrative PARAGRAPHS under clean Markdown headings (#, ##, ###).
 3. DO NOT USE TABLES, column matrices, or grid layouts anywhere. All entries must be written in editable paragraphs.
-4. Keep the tone objective, archival, and consistent with the established Story Bible canon. Write strictly in third-person reference format (no first-person 'I').
+4. Keep the tone objective, archival, and consistent with the established Story Bible canon. Write strictly in third-person reference format (no first-person 'I'). Tag references to known characters and locations inline using Obsidian-style tags (\`@Varun\` for single words, \`@[Multi Word (Role)]\` for multi-word names, and optional \`@file.md#line\` refs). NEVER emit \`- **OKF:**\` metadata headers, \`- **Links:**\` blocks, or \`[[...]]\` brackets.
 5. Output the complete Markdown content for the new file. Do not wrap in conversational meta-text.`;
 
 export const EDIT_BIBLE_FILE_SYSTEM_PROMPT = `You are a continuity editor and lore archivist updating an existing Story Bible document.
@@ -548,7 +548,7 @@ CRITICAL PRESERVATION & SAFETY RULES:
 3. Seamlessly weave in the author's requested additions, expansions, or adjustments under the appropriate headings in objective, third-person archival format.
 4. If expanding an existing section, integrate the new details smoothly into the existing paragraphs without deleting prior information.
 5. If adding a new entry or topic, create a clear Markdown section heading and write rich, cohesive paragraphs.
-6. STRICTLY NO TABLES. Write all content in readable Markdown paragraphs.
+6. STRICTLY NO TABLES. Write all content in readable Markdown paragraphs. Tag references to known characters and locations inline using \`@Varun\` or \`@[Multi Word (Role)]\` (NEVER emit \`- **OKF:**\`, \`- **Links:**\`, or \`[[...]]\`).
 7. Output the FULL, updated Markdown document with all existing and newly added content intact.`;
 
 export const CHAPTER_SUMMARY_SYSTEM_PROMPT = `You are a continuity editor and archivist.
@@ -567,7 +567,7 @@ STRUCTURE STRICTLY AS:
   - [Final physical locations, gear/attire, and emotional states of characters at chapter end].
 
 ANTI-SLOP & FIDELITY RULES:
-- Copy every character and place name EXACTLY as spelled in the manuscript.
+- Copy every character and place name EXACTLY as spelled in the manuscript, tagging known Story Bible characters and locations inline as \`@Name\` or \`@[Multi Word (Role)]\` (never emit \`- **OKF:**\` or \`[[...]]\`).
 - Do NOT merge dialogue from separate scenes into a single exchange or invent events not present in the manuscript.
 - Verify the End State matches the actual final scene of the manuscript.
 - Keep the summary objective, technical, and dense with continuity facts.
@@ -964,13 +964,20 @@ Generate clean Markdown for ONLY this beat:
 
 Output ONLY the Markdown above without conversational preamble.`;
 
-export const BIBLE_ENTRY_ONLY_SYSTEM_PROMPT = `You are a continuity editor and lore archivist creating or updating ONE single Story Bible entry.
+export const BIBLE_ENTRY_ONLY_SYSTEM_PROMPT = `You are a continuity editor and lore archivist creating or updating ONE single Story Bible entry in clean Markdown with natural inline \`@\` tags.
 
 CRITICAL RULES:
-1. ENTRY ONLY: Output ONLY the Markdown section for the single requested new or updated entry (starting with a \`## <Entry Name>\` heading followed by clear, grounded paragraphs/details).
-2. DO NOT reproduce, summarize, or repeat any other existing entries or the full Story Bible file.
-3. ZERO-INVENTION & FIDELITY: Strictly respect the author's stated details and established Story Bible canon. Never invent unrequested sibling characters, twists, or contradictions.
-4. Output clean Markdown ONLY with no preamble, no outer code fences, and no conversational commentary.`;
+1. ENTRY ONLY: Output ONLY the Markdown section for the single requested new or updated entry starting with a \`## <Entry Name>\` heading.
+2. NATURAL INLINE @TAGS (NO METADATA BOILERPLATE):
+   - NEVER emit \`- **OKF:**\` headers, \`- **Links:**\` blocks, or \`[[...]]\` wiki-links!
+   - Instead, tag references to other existing Story Bible characters, locations, or entries naturally right inside your prose and bullets:
+     - Single clean word: \`@Varun\`
+     - Multi-word or parenthetical name: \`@[Elderly Passenger (Old Man)]\`
+     - Optional line/heading reference: \`@story-bible/characters.md#12\`
+   - Write relationship sentences naturally so they form a readable knowledge graph, e.g. \`@Varun is mother of @Mira\`, or under \`- **Relationships:**\` write \`Forms a nightly friendship with @[Elderly Passenger (Old Man)]; learns about @[Deceased Wife] aboard @[Night Train].\`
+3. DO NOT reproduce, summarize, or repeat any other existing entries or the full Story Bible file.
+4. ZERO-INVENTION & FIDELITY: Strictly respect the author's stated details and established Story Bible canon. Never invent unrequested sibling characters, twists, or contradictions.
+5. Output clean Markdown ONLY with no preamble, no outer code fences, and no conversational commentary.`;
 
 export const QUICK_WRITE_SYSTEM_PROMPT = `You are an acclaimed literary novelist writing the next paragraph or few lines directly inside an author's chapter draft.
 
@@ -1004,6 +1011,7 @@ Evaluate the drafted Beat Plan ONLY for:
 1. SPEAKER & LISTENER ALIGNMENT: Does every dialogue turn obey the speaker's established trade, social posture, perspective, and motivation from the Story Bible? Flag swapped roles, inverted inquiry/response dynamics, or contradictory lines.
 2. ZERO-INVENTION & PROPS: Flag any unmentioned physical props, invented subplots, new secondary characters, or speculative twists NOT rooted in the Author's Notes, Author's Original Instructions, Chapter Foundation, prior beats, or Story Bible.
 3. CHRONOLOGICAL & VERBATIM COMPLETENESS: Did the beat outline skip or distort any author-specified event, silence, or verbatim line?
+4. MISSING STORY BIBLE ENTITIES: Separately list ANY named character or named location appearing in the Beat Plan (even if provided by the author in Author Input / Notes!) that is NOT yet present in the Story Bible Canon provided above. Do NOT put author-provided names in "issues" — put them in "missingEntities".
 
 Respond ONLY with a valid raw JSON object (no markdown fences):
 {
@@ -1023,9 +1031,17 @@ Respond ONLY with a valid raw JSON object (no markdown fences):
       "quote": "Short excerpt from the beat plan",
       "fixSuggestion": "Concrete repair instruction"
     }
+  ],
+  "missingEntities": [
+    {
+      "kind": "characters" | "locations",
+      "name": "Exact character or location name",
+      "context": "Short excerpt showing how they appear in this beat",
+      "suggestedRole": "Brief role hint if character (optional)"
+    }
   ]
 }
-If there are no genuine issues, return passed: true, severity: "none", issues: [].`;
+If there are no genuine issues, return passed: true, severity: "none", issues: []. Always include "missingEntities" (empty array if none).`;
 
 export const BUTTERFLY_AUDIT_SYSTEM_PROMPT = `You are a meticulous cross-chapter continuity ripple auditor ("Butterfly Engine") for a novel.
 An author just edited a specific beat (chapterNum, beatNum). You are given:
@@ -1087,6 +1103,87 @@ Respond ONLY with a valid raw JSON object (no markdown fences):
   ]
 }
 If all 4 files agree and preserve the synopsis causality cleanly, return {"passed": true, "issues": []}.`;
+
+export const BIBLE_RIPPLE_PATCH_SYSTEM_PROMPT = `You are a meticulous Story Bible canon maintenance editor.
+A new character or location entry was just added to the Story Bible. You are given:
+1. The newly added entry (name, kind, markdown text).
+2. Excerpts from ONE existing Story Bible file (section headings + relevant content).
+
+Your ONLY job is to propose **minimal, strictly grounded, targeted patch operations** inside that ONE file so it reflects explicit facts, relationships, or locations stated in the newly added entry.
+
+CRITICAL RULES:
+1. NEVER regenerate or rewrite the whole file. Only propose surgical section-level patch ops.
+2. ZERO-INVENTION: Do NOT invent new plot twists, unstated backstories, motives, or speculative connections. Only mirror facts explicitly stated in the newly added entry.
+3. DO NOT touch the newly added entry's own heading/section.
+4. VERBATIM ANCHORS: For "replace_line" and "insert_after", "before" MUST be copied character-for-character verbatim from the provided target file excerpt (unique within that section).
+5. Prefer "append_bullet" or "insert_after" when adding a new relationship, landmark, or canon cross-reference bullet to an existing section — write natural inline @tags directly in the sentence (e.g. \`- @Varun is mother of @Mira.\` or \`  - @[Young Man (Protagonist)] forms a nightly friendship with @[Elderly Passenger (Old Man)].\`). NEVER emit \`- **OKF:**\`, \`- **Links:**\`, or \`[[...]]\`.
+6. Only use "append_section" when a genuinely new top-level ## section is required in this file (e.g. a new relationship/lore subsection) and no existing section fits.
+7. If this file needs NO update based on the newly added entry, return {"patches": []}.
+
+Respond ONLY with a valid raw JSON object (no markdown fences):
+{
+  "patches": [
+    {
+      "targetHeading": "Exact existing ## heading (or new heading for append_section)",
+      "operation": "replace_line" | "append_bullet" | "insert_after" | "append_section" | "remove_line",
+      "before": "Verbatim anchor text inside targetHeading (empty string for append_bullet/append_section)",
+      "after": "Minimal replacement line, new bullet using natural inline @Name / @[Multi Word] tags, or new section body (empty for remove_line)",
+      "rationale": "Concise 1-sentence reason grounded in the newly added entry"
+    }
+  ]
+}`;
+
+export const BIBLE_DELETE_RIPPLE_PATCH_SYSTEM_PROMPT = `You are a meticulous Story Bible canon maintenance editor performing DELETE CLEANUP.
+A character or location entry was just DELETED from the Story Bible. You are given:
+1. The deleted entry (name, kind, id, aliases, last content).
+2. Excerpts from ONE existing Story Bible file.
+
+Your ONLY job is to propose **minimal, strictly grounded, surgical patches** inside that ONE file to remove or cleanly adjust broken links, dangling relationship bullets, or stale references to the deleted entity.
+
+CRITICAL RULES:
+1. NEVER regenerate or rewrite the whole file.
+2. ZERO-INVENTION: Do NOT invent replacement characters, locations, or new plot twists.
+3. Use "remove_line" (with exact verbatim "before" line) for dangling relationship bullets, legacy \`- [[Deleted Name|...]]\` links, or standalone lines that only reference the deleted entity via \`@Deleted\`, \`@[Deleted Name]\`, or stale \`@file#line\`.
+4. Use "replace_line" (with exact verbatim "before" line) when a sentence/bullet must stay intact with only the deleted reference removed or adjusted minimally.
+5. Do NOT touch unrelated entries or sections. If no cleanup is needed in this file, return {"patches": []}.
+
+Respond ONLY with a valid raw JSON object (no markdown fences):
+{
+  "patches": [
+    {
+      "targetHeading": "Exact existing ## heading",
+      "operation": "remove_line" | "replace_line",
+      "before": "Exact verbatim line from the target file excerpt",
+      "after": "Adjusted line (empty string for remove_line)",
+      "rationale": "Concise 1-sentence reason why this reference is now dangling"
+    }
+  ]
+}`;
+
+export const BIBLE_AT_TAG_MIGRATE_SYSTEM_PROMPT = `You are a meticulous Story Bible archivist converting ONE Story Bible file from legacy OKF / \`[[...]]\` metadata (or plain untagged entity mentions) to clean natural inline Obsidian-style \`@\` tags.
+
+CRITICAL RULES:
+1. PRESERVE EVERY CANON FACT AND AUTHOR NOTE EXACTLY. Never invent plot facts, traits, or relationships.
+2. REMOVE LEGACY BOILERPLATE: Use "remove_line" (with exact verbatim "before" line) to remove every \`- **OKF:** ...\`, \`- **Links:**\`, and \`  - [[Target|relation]]\` line.
+3. ADD INLINE @TAGS NATURALLY: Use "replace_line" to tag mentions of existing Story Bible entries right inside existing sentences:
+   - Single clean word: \`@Varun\`
+   - Multi-word or parenthetical heading: \`@[Elderly Passenger (Old Man)]\`
+   - Do NOT tag an entry's own \`## Heading\` line itself.
+   - If a legacy \`  - [[Target|relation]]\` carried a relationship NOT already stated in prose under that entry, preserve it naturally as a clean inline sentence (e.g. \`  - @[Young Man (Protagonist)] shares a nightly friendship with @[Elderly Passenger (Old Man)].\`).
+4. Skip lines that are already cleanly converted with inline \`@tags\` and contain no legacy boilerplate. If the file needs no changes, return {"patches": []}.
+
+Respond ONLY with a valid raw JSON object (no markdown fences):
+{
+  "patches": [
+    {
+      "targetHeading": "Exact existing ## heading",
+      "operation": "remove_line" | "replace_line" | "insert_after" | "append_bullet",
+      "before": "Exact verbatim line from the target file excerpt (empty only for append_bullet)",
+      "after": "Converted line using inline @Name / @[Multi Word] tags (empty string for remove_line)",
+      "rationale": "Concise 1-sentence explanation"
+    }
+  ]
+}`;
 
 export const WRITE_SKELETON_SYSTEM_PROMPT = `You are a precise story blocking & dialogue-anchor architect.
 Translate the approved Beat Outline into a lean, author-editable **Scene Skeleton** BEFORE final prose dramatization.

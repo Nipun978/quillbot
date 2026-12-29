@@ -1,4 +1,23 @@
 import { mergeBibleEntryIntoFile } from '../workflows/bible/workflow.js';
+import { parseLegacyOkfMetaLine, extractInlineTags, hasLegacyOkfBoilerplate } from './tagParser.js';
+
+/**
+ * Extracts inline tag metadata (and legacy OKF id/aliases if present) from a Story Bible entry block.
+ */
+export function extractEntryAliasesAndId(rawBlock = '') {
+  const meta = parseLegacyOkfMetaLine(rawBlock);
+  const inlineTags = extractInlineTags(rawBlock, { includeStandaloneLines: true });
+  return {
+    id: meta.id || '',
+    type: meta.type || '',
+    status: meta.status || 'active',
+    aliases: meta.aliases || [],
+    tags: meta.tags || [],
+    hasTags: inlineTags.length > 0,
+    hasLegacyBoilerplate: hasLegacyOkfBoilerplate(rawBlock),
+    hasOkfMeta: meta.hasOkfMeta
+  };
+}
 
 function countWords(text = '') {
   const trimmed = String(text || '').trim();

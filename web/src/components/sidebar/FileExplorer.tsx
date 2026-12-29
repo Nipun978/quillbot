@@ -15,6 +15,7 @@ import {
   Layers,
   MapPin,
   Maximize2,
+  Network,
   Pencil,
   Plus,
   Route,
@@ -31,6 +32,7 @@ interface FileExplorerProps {
   isPaid: boolean;
   onOpenFile: (relPath: string, jumpBeatNum?: number) => void;
   onOpenMemory?: () => void;
+  onOpenBibleGraph?: () => void;
   onOpenBibleEntity?: (kind: BibleEntityKind, name: string) => void;
   onOpenBibleDirectory?: (kind: BibleEntityKind) => void;
   onCreateBibleEntity?: (kind: BibleEntityKind) => void;
@@ -86,6 +88,7 @@ export function FileExplorer({
   isPaid,
   onOpenFile,
   onOpenMemory,
+  onOpenBibleGraph,
   onOpenBibleEntity,
   onOpenBibleDirectory,
   onCreateBibleEntity,
@@ -627,6 +630,17 @@ export function FileExplorer({
               <span>Story Bible</span>
             </button>
             <div className="flex items-center gap-1">
+              {onOpenBibleGraph && (
+                <button
+                  type="button"
+                  onClick={onOpenBibleGraph}
+                  title="Open Story Bible Graph (characters, locations & relationships)"
+                  className="p-0.5 rounded hover:bg-[var(--bg-hover)]"
+                  style={{ color: activeFilePath === 'story-bible#graph' ? 'var(--accent)' : 'var(--text-muted)' }}
+                >
+                  <Network className="w-3 h-3" />
+                </button>
+              )}
               {isPaid && (
                 <>
                   <input

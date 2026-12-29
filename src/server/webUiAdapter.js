@@ -166,6 +166,10 @@ export class WebUiAdapter {
     itemLabel = 'draft',
     allowPause = true,
     allowCreativityChange = false,
+    allowStopRemaining = false,
+    patchHunks = null,
+    fileIndex = null,
+    totalFiles = null,
     criticIssues = [],
     criticChecklist = null,
     cooldownSeconds = undefined,
@@ -202,6 +206,10 @@ export class WebUiAdapter {
       itemLabel: stripAnsi(itemLabel),
       allowPause,
       allowCreativityChange: false,
+      allowStopRemaining: Boolean(allowStopRemaining),
+      ...(Array.isArray(patchHunks) ? { patchHunks } : {}),
+      ...(fileIndex !== null ? { fileIndex } : {}),
+      ...(totalFiles !== null ? { totalFiles } : {}),
       criticIssues: Array.isArray(criticIssues) ? criticIssues : [],
       criticChecklist,
       cooldownSeconds: effectiveCooldown,
@@ -218,7 +226,8 @@ export class WebUiAdapter {
       action: res?.action || 'pause',
       content: typeof res?.content === 'string' ? res.content : draftContent,
       feedback: res?.feedback ? String(res.feedback).trim() : '',
-      selectedIssueIndices: Array.isArray(res?.selectedIssueIndices) ? res.selectedIssueIndices : undefined
+      selectedIssueIndices: Array.isArray(res?.selectedIssueIndices) ? res.selectedIssueIndices : undefined,
+      selectedPatchIds: Array.isArray(res?.selectedPatchIds) ? res.selectedPatchIds : undefined
     };
   }
 

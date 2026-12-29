@@ -172,6 +172,165 @@ export interface BibleEntityGroup {
   entries: BibleEntitySummary[];
 }
 
+export interface MissingBibleEntity {
+  kind: BibleEntityKind;
+  name: string;
+  source?: 'deterministic' | 'critic';
+  context?: string;
+  suggestedRole?: string;
+}
+
+export interface IgnoredEntityEntry {
+  name: string;
+  key: string;
+  ignoredAt: string;
+}
+
+export interface IgnoredEntitiesState {
+  version: number;
+  characters: IgnoredEntityEntry[];
+  locations: IgnoredEntityEntry[];
+}
+
+export type BiblePatchOp = 'replace_line' | 'append_bullet' | 'insert_after' | 'append_section' | 'remove_line';
+export type BibleRippleMode = 'add' | 'delete' | 'at_tag' | 'okf_tag';
+
+export interface TagSuggestion {
+  kind: 'character' | 'location' | 'plot' | 'lore' | 'custom' | 'file' | 'line';
+  label: string;
+  insertText: string;
+  detail: string;
+  filePath: string;
+  line: number;
+}
+
+export interface TagResolveResult {
+  kind: 'bible_entry' | 'heading' | 'file' | 'line' | 'missing';
+  raw: string;
+  exists: boolean;
+  targetKind?: BibleEntityKind | string;
+  name?: string;
+  heading?: string;
+  filePath?: string;
+  line?: number;
+  endLine?: number;
+}
+
+export interface ChapterRefWarning {
+  filePath: string;
+  beatNums: number[];
+  matchCount: number;
+  snippet: string;
+}
+
+export type StoryBibleNodeKind = 'characters' | 'locations' | 'plot' | 'lore' | 'custom';
+
+export interface StoryBibleGraphNode {
+  id: string;
+  okfId: string;
+  kind: StoryBibleNodeKind;
+  type: string;
+  name: string;
+  tag?: string;
+  filePath: string;
+  startLine?: number;
+  endLine?: number;
+  status: string;
+  aliases: string[];
+  tags: string[];
+  hasTags?: boolean;
+  hasLegacyBoilerplate?: boolean;
+  hasOkfMeta: boolean;
+  wordCount: number;
+  summary: string;
+  headingLevel: number;
+}
+
+export interface StoryBibleGraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  relation: string;
+  sourceKind: 'explicit' | 'inferred';
+  rawLink: string;
+}
+
+export interface StoryBibleUnresolvedLink {
+  sourceId: string;
+  sourceName: string;
+  filePath: string;
+  rawTarget: string;
+  relation: string;
+}
+
+export interface StoryBibleGraphData {
+  nodes: StoryBibleGraphNode[];
+  edges: StoryBibleGraphEdge[];
+  unresolvedLinks: StoryBibleUnresolvedLink[];
+  layout: { nodes: Record<string, { x: number; y: number }> };
+  files: string[];
+  stats: {
+    nodeCount: number;
+    edgeCount: number;
+    explicitEdgeCount: number;
+    inferredEdgeCount: number;
+    unresolvedCount: number;
+    untaggedCount: number;
+    legacyCount?: number;
+    untaggedFiles: string[];
+  };
+}
+
+export interface BibleRippleCandidate {
+  filePath: string;
+  score: number;
+  matchedSections: string[];
+  reason: string;
+  defaultSelected: boolean;
+  sectionCount: number;
+}
+
+export interface BibleRipplePatch {
+  id: string;
+  targetHeading: string;
+  operation: BiblePatchOp | string;
+  before: string;
+  after: string;
+  rationale: string;
+  valid: boolean;
+  rejectReason?: string;
+  previewBefore: string;
+  previewAfter: string;
+}
+
+export interface BibleRippleProposal {
+  targetFilePath: string;
+  mtimeMs: number;
+  excludedHeading: string;
+  originalContent: string;
+  patches: BibleRipplePatch[];
+  validPatches: BibleRipplePatch[];
+  rejectedPatches: BibleRipplePatch[];
+  previewFullContent: string;
+}
+
+export interface BibleRippleDiscoveredEntity {
+  kind: BibleEntityKind;
+  name: string;
+  key: string;
+  context: string;
+}
+
+export interface BibleRippleApplyResult {
+  changed: boolean;
+  filePath: string;
+  backupPath: string | null;
+  applied: Array<{ id: string; targetHeading: string; operation: string; rationale?: string }>;
+  rejected: Array<{ id: string; targetHeading: string; operation: string; reason: string }>;
+  mtimeMs: number;
+  newEntities: BibleRippleDiscoveredEntity[];
+}
+
 export interface WorkspaceTree {
   storyBible: WorkspaceFileNode[];
   characters?: BibleEntityGroup;
@@ -336,8 +495,8 @@ export interface OpenTab {
     originalName: string;
     filePath: string;
   };
-  // Special center-pane interactive tab kind (visual Memory mindmap or Bible directory)
-  tabKind?: 'memory' | 'bible-directory';
+  // Special center-pane interactive tab kind (visual Memory mindmap, Bible directory, or Bible graph)
+  tabKind?: 'memory' | 'bible-directory' | 'bible-graph';
   bibleDirectoryKind?: BibleEntityKind;
 }
 
@@ -403,6 +562,10 @@ export interface ReviewRequestData {
   itemLabel: string;
   allowPause?: boolean;
   allowCreativityChange?: boolean;
+  allowStopRemaining?: boolean;
+  patchHunks?: BibleRipplePatch[];
+  fileIndex?: number;
+  totalFiles?: number;
   criticIssues: CriticIssue[];
   criticChecklist?: CriticChecklist | null;
   cooldownSeconds: number;
@@ -594,6 +757,7 @@ export interface WizardBeatState {
     severity: string;
     checklist?: Record<string, boolean> | null;
     issues: CriticIssue[];
+    missingEntities?: MissingBibleEntity[];
   } | null;
   planError?: string;
   writeStatus: WizardJobStatus;
@@ -691,6 +855,7 @@ export interface MemoryBeatNode {
   rawBlock: string;
   wordCount: number;
   characters: string[];
+  locations?: string[];
 }
 
 export interface MemoryChapterNode {
@@ -710,6 +875,13 @@ export interface MemoryCharacterNode {
   linkedChapterNums: number[];
 }
 
+export interface MemoryLocationNode {
+  id: string;
+  name: string;
+  linkedBeatIds: string[];
+  linkedChapterNums: number[];
+}
+
 export interface MemoryLayout {
   nodes: Record<string, { x: number; y: number }>;
 }
@@ -723,11 +895,13 @@ export interface MemoryGraphData {
   };
   chapters: MemoryChapterNode[];
   characters: MemoryCharacterNode[];
+  locations?: MemoryLocationNode[];
   layout: MemoryLayout;
   stats: {
     chapterCount: number;
     beatCount: number;
     characterCount: number;
+    locationCount?: number;
     totalWords: number;
   };
 }

@@ -722,6 +722,7 @@ export async function runAutonomousAgent({
         groqClient,
         vectorStore,
         embedder,
+        reranker,
         config,
         ui: activeUi
       });
@@ -738,6 +739,7 @@ export async function runAutonomousAgent({
         groqClient,
         vectorStore,
         embedder,
+        reranker,
         config,
         ui: activeUi
       });

@@ -132,6 +132,7 @@ test('2. Prompt word budgets & story-so-far clean formatting', async () => {
       cwd: tmpDir
     });
     assert.ok(out.includes('## Chapter 1: Dawn Tide\n- **Facts & Milestones:**'));
+    assert.ok(!out.includes('**OKF:**'));
     assert.ok(!out.includes('- **Chapter 1 (Dawn Tide):** - **Facts'));
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
@@ -315,6 +316,9 @@ test('5. Interactive TTY chapter + per-beat planning locks to balanced (0.5) wit
 
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'quillbot-v20-tty-creat-'));
   try {
+    await fs.mkdir(path.join(tmpDir, 'story-bible'), { recursive: true });
+    await fs.writeFile(path.join(tmpDir, 'story-bible', 'characters.md'), '## Debu\n- Boatman.\n', 'utf8');
+    await fs.writeFile(path.join(tmpDir, 'story-bible', 'locations.md'), '## Pier\n- River pier.\n\n## River\n- Wide river.\n', 'utf8');
     const calls = [];
     const fakeGroq = {
       chatCompletion: async ({ workflow, temperature, messages }) => {
@@ -372,7 +376,7 @@ test('5. Interactive TTY chapter + per-beat planning locks to balanced (0.5) wit
           setTimeout(() => process.stdin.emit('keypress', '\r', { sequence: '\r', name: 'return' }), 20);
         }
       }
-    }, 95);
+    }, 180);
 
     try {
       await runPlanChapterWorkflow({
@@ -454,6 +458,9 @@ Taut.
 - **Beat Instructions:** Sharp.
 `;
     await fs.writeFile(path.join(ch1Dir, 'plan.md'), planContent, 'utf8');
+    await fs.mkdir(path.join(tmpDir, 'story-bible'), { recursive: true });
+    await fs.writeFile(path.join(tmpDir, 'story-bible', 'characters.md'), '## Debu\n- Boatman.\n', 'utf8');
+    await fs.writeFile(path.join(tmpDir, 'story-bible', 'locations.md'), '## Pier\n- River pier.\n\n## River\n- Wide river.\n', 'utf8');
 
     const seenTemps = [];
     const fakeGroq = {
@@ -488,7 +495,7 @@ Taut.
       } else {
         process.stdin.emit('keypress', step, { sequence: step, name: step });
       }
-    }, 95);
+    }, 180);
 
     try {
       await runPlanChapterWorkflow({
@@ -520,7 +527,7 @@ Taut.
       } else {
         process.stdin.emit('keypress', step, { sequence: step, name: step });
       }
-    }, 95);
+    }, 180);
 
     try {
       await runPlanChapterWorkflow({

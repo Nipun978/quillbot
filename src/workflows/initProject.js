@@ -23,6 +23,10 @@ import {
   parseInitClarificationQuestions,
   serializeInitClarificationQuestions
 } from '../parsers/planParser.js';
+import {
+  buildEntityTagIndex,
+  normalizeAndAutoTagText
+} from '../parsers/tagParser.js';
 
 async function generateCondensedSummary(text, label, groqClient, temperature = 0.2) {
   if (!text || !groqClient) {
@@ -760,6 +764,28 @@ ${authorClarifications ? `\n<author_clarifications>\n${authorClarifications}\n</
       auditSpinner.warn(`Cross-file consistency audit skipped: ${err.message}`);
     }
   }
+
+  // STEP 4c: Deterministically cross-tag all 4 Story Bible files with exact canonical @tags (0 tokens)
+  try {
+    const coreRecords = [
+      { filePath: 'story-bible/plot-overview.md', abs: path.join(bibleDir, 'plot-overview.md'), content: overviewRes.content },
+      { filePath: 'story-bible/characters.md', abs: path.join(bibleDir, 'characters.md'), content: charactersRes.content },
+      { filePath: 'story-bible/locations.md', abs: path.join(bibleDir, 'locations.md'), content: locationsRes.content },
+      { filePath: 'story-bible/world-and-lore.md', abs: path.join(bibleDir, 'world-and-lore.md'), content: worldRes.content }
+    ];
+    const index = buildEntityTagIndex(coreRecords.map((r) => ({ filePath: r.filePath, content: r.content })));
+    for (const rec of coreRecords) {
+      const tagged = normalizeAndAutoTagText(rec.content, index, {
+        filePath: rec.filePath,
+        removeLegacyBoilerplate: true,
+        stripUnresolvedTags: true
+      });
+      if (tagged.changed) {
+        await createBackup(rec.abs, cwd);
+        await fs.writeFile(rec.abs, `${tagged.text.trim()}\n`, 'utf8');
+      }
+    }
+  } catch {}
 
   // STEP 5: Finalize and Index
   const storySoFarPath = path.join(cwd, '.condensed', 'story-so-far.md');

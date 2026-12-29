@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import { parseChapterBeats } from '../../parsers/planParser.js';
+import { expandTagReferencesForRag } from '../../parsers/tagParser.js';
 
 export function getLastNWords(text = '', count = 350) {
   if (!text) return '';
@@ -91,7 +92,9 @@ export async function retrieveBeatRagContext({
   reranker,
   isPaid = false,
   topKBible = 5,
-  topKTier2 = 3
+  topKTier2 = 3,
+  cwd = process.cwd(),
+  config = {}
 }) {
   const queryText = [baseQueryTerms, extraFeedbackTerms].filter(Boolean).join(' ').trim();
   if (!queryText || !embedder || !vectorStore || !reranker) {
@@ -101,9 +104,19 @@ export async function retrieveBeatRagContext({
   let tier1 = existingTier1;
   let tier2 = existingTier2;
   try {
-    const queryVector = await embedder.embedQuery(queryText);
-    const bibleCandidates = await vectorStore.hybridSearch({
+    const tagExpanded = await expandTagReferencesForRag({
       queryText,
+      cwd,
+      config: { ...config, apiTier: isPaid ? 'paid' : (config?.apiTier || 'free') },
+      maxDirectChunks: 4
+    });
+    const effectiveQuery = tagExpanded.expandedQuery || queryText;
+    const directTier1 = tagExpanded.directChunks.filter((c) => Number(c.authority_tier) === 1);
+    const directTier2 = tagExpanded.directChunks.filter((c) => Number(c.authority_tier) === 2);
+
+    const queryVector = await embedder.embedQuery(effectiveQuery);
+    const bibleCandidates = await vectorStore.hybridSearch({
+      queryText: effectiveQuery,
       queryVector,
       vectorTopK: 15,
       bm25TopK: 15,
@@ -112,17 +125,19 @@ export async function retrieveBeatRagContext({
       isPaid
     });
     const rerankedBible = await reranker.rerank({
-      queryText,
+      queryText: effectiveQuery,
       candidates: bibleCandidates,
       topK: topKBible
     });
     const freshTier1 = rerankedBible.filter((c) => Number(c.authority_tier) === 1);
-    tier1 = extraFeedbackTerms
-      ? mergeUniqueChunks(existingTier1, freshTier1, topKBible)
-      : freshTier1;
+    tier1 = mergeUniqueChunks(
+      extraFeedbackTerms ? existingTier1 : [],
+      [...directTier1, ...freshTier1],
+      Math.max(topKBible, directTier1.length + 2)
+    );
 
     const supplementalCandidates = await vectorStore.hybridSearch({
-      queryText,
+      queryText: effectiveQuery,
       queryVector,
       vectorTopK: 10,
       bm25TopK: 10,
@@ -132,14 +147,18 @@ export async function retrieveBeatRagContext({
     });
     if (supplementalCandidates && supplementalCandidates.length > 0) {
       const rerankedSupp = await reranker.rerank({
-        queryText,
+        queryText: effectiveQuery,
         candidates: supplementalCandidates,
         topK: topKTier2
       });
       const freshTier2 = rerankedSupp.filter((c) => Number(c.authority_tier) === 2);
-      tier2 = extraFeedbackTerms
-        ? mergeUniqueChunks(existingTier2, freshTier2, topKTier2)
-        : freshTier2;
+      tier2 = mergeUniqueChunks(
+        extraFeedbackTerms ? existingTier2 : [],
+        [...directTier2, ...freshTier2],
+        Math.max(topKTier2, directTier2.length + 1)
+      );
+    } else if (directTier2.length > 0) {
+      tier2 = mergeUniqueChunks(existingTier2, directTier2, Math.max(topKTier2, directTier2.length));
     }
   } catch {
     // Best-effort retrieval; fall back to existing chunks

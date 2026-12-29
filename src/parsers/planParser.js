@@ -1,3 +1,5 @@
+import { extractInlineTags, extractLegacyWikiLinks, stripInlineTagSyntax } from './tagParser.js';
+
 export function padChapter(num) {
   return String(num).padStart(2, '0');
 }
@@ -163,13 +165,33 @@ export function parseBeatsFromPlan(planContent) {
       });
     }
 
+    const rawCharacters = charsMatch ? charsMatch[1].trim() : '';
+    const charTags = extractInlineTags(rawCharacters, { includeStandaloneLines: false })
+      .map((t) => (t.kind === 'entity' ? t.target : (t.heading || '')))
+      .filter(Boolean);
+    const locTags = extractInlineTags(setting, { includeStandaloneLines: false })
+      .map((t) => (t.kind === 'entity' ? t.target : (t.heading || '')))
+      .filter(Boolean);
+    const linkedCharacters = Array.from(new Set([
+      ...charTags,
+      ...extractLegacyWikiLinks(rawCharacters).map((l) => l.target)
+    ]));
+    const linkedLocations = Array.from(new Set([
+      ...locTags,
+      ...extractLegacyWikiLinks(setting).map((l) => l.target)
+    ]));
+
     beats.push({
       num: indices[i].beatNum,
       title: indices[i].title,
       planningCreativity: 'balanced',
-      characters: charsMatch ? charsMatch[1].trim() : '',
-      location: setting,
-      setting,
+      characters: stripInlineTagSyntax(rawCharacters),
+      rawCharacters,
+      linkedCharacters,
+      location: stripInlineTagSyntax(setting),
+      setting: stripInlineTagSyntax(setting),
+      rawSetting: setting,
+      linkedLocations,
       action: outline,
       beatOutline: outline,
       outlineSteps: outlineSteps.length > 0 ? outlineSteps : null,

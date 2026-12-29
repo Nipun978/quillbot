@@ -16,6 +16,10 @@ import { createBackup } from '../../config/backupManager.js';
 import { syncAllFiles } from '../../rag/fileSync.js';
 import { resolveUiAdapter, isEscapeBack } from '../../ui/uiAdapter.js';
 import { enforceWorkflowCooldown } from '../../llm/quotaManager.js';
+import { extractPrimaryHeadingName, normalizeBibleEntityKind, parseBibleEntries } from '../../parsers/bibleParser.js';
+import { parseLegacyOkfMetaLine, expandTagReferencesForRag, autoTagTextWithWorkspaceBible } from '../../parsers/tagParser.js';
+import { deleteBibleEntity } from '../../server/workspaceService.js';
+import { runInteractiveBibleRippleWorkflow, runInteractiveBibleDeleteRippleWorkflow } from './ripple.js';
 import {
   resolveSafeBibleFile,
   listBibleFilesRecursive,
@@ -173,9 +177,21 @@ async function runRagConsultation({
   let rerankedChunks = [];
   try {
     const isPaid = config?.apiTier === 'paid' || config?.apiTier === 'developer';
-    const queryVector = await embedder.embedQuery(improvisedQuery);
+    const tagExpanded = await expandTagReferencesForRag({
+      queryText: `${cleanQuery} ${improvisedQuery}`,
+      cwd,
+      config,
+      maxDirectChunks: 4,
+      allowedSourceTypes: isBibleScope
+        ? (isPaid ? ['story-bible', 'story-bible-reference'] : ['story-bible'])
+        : null
+    });
+    const effectiveRagQuery = tagExpanded.resolvedTags.length > 0
+      ? (tagExpanded.expandedQuery || improvisedQuery)
+      : improvisedQuery;
+    const queryVector = await embedder.embedQuery(effectiveRagQuery);
     const searchOpts = {
-      queryText: improvisedQuery,
+      queryText: effectiveRagQuery,
       queryVector,
       vectorTopK: config?.rag?.vectorTopK || 15,
       bm25TopK: config?.rag?.bm25TopK || 15,
@@ -192,11 +208,23 @@ async function runRagConsultation({
     const defaultTopK = isBibleScope ? 5 : 8;
     const effectiveMinScore = config?.rag?.minScore ?? 0.03;
     rerankedChunks = await reranker.rerank({
-      queryText: improvisedQuery,
+      queryText: effectiveRagQuery,
       candidates,
       topK: config?.rag?.rerankTopK || defaultTopK,
       minScore: effectiveMinScore
     });
+
+    if (tagExpanded.directChunks.length > 0) {
+      const seenKeys = new Set();
+      const merged = [];
+      for (const c of [...tagExpanded.directChunks, ...rerankedChunks]) {
+        const k = `${c.source_path || ''}::${c.section_title || ''}`;
+        if (seenKeys.has(k)) continue;
+        seenKeys.add(k);
+        merged.push(c);
+      }
+      rerankedChunks = merged;
+    }
 
     if (isBibleScope) {
       rerankedChunks = rerankedChunks.filter((c) => {
@@ -419,6 +447,7 @@ export async function runBibleQuery({
           { name: `🔍 ${chalk.bold.cyan('Query Story Bible')} — Search & ask questions from Story Bible files`, value: 'query' },
           { name: `➕ ${chalk.bold('Create File')} — Add a new Story Bible file (e.g. magic-system.md)`, value: 'create' },
           { name: `✏️  ${chalk.bold('Edit File')} — Safely update/expand an existing Story Bible file`, value: 'edit' },
+          { name: `🗑️  ${chalk.bold('Delete Entry')} — Delete a character or location with opt-in cleanup ripple`, value: 'delete' },
           { name: `📋 ${chalk.bold('List Files')} — View all Story Bible documents and word counts`, value: 'list' },
           { name: `💾 ${chalk.bold('Save Lore')} — Extract and save decisions from recent conversation`, value: 'save' },
           { name: chalk.dim('← Back to prompt'), value: 'cancel' }
@@ -432,7 +461,12 @@ export async function runBibleQuery({
         return;
       }
       if (action === 'edit') {
-        const res = await handleBibleEdit({ cwd, groqClient, vectorStore, embedder, config, ui: activeUi });
+        const res = await handleBibleEdit({ cwd, groqClient, vectorStore, embedder, reranker, config, ui: activeUi });
+        if (res === '__back__') continue;
+        return;
+      }
+      if (action === 'delete') {
+        const res = await handleBibleDelete({ cwd, groqClient, vectorStore, embedder, reranker, config, ui: activeUi });
         if (res === '__back__') continue;
         return;
       }
@@ -512,6 +546,21 @@ export async function runBibleQuery({
     });
   }
 
+  // Check for "/bible delete [characters|locations] [name]"
+  if (/^delete(?:\s|$)/i.test(effectiveQuery)) {
+    const arg = effectiveQuery.replace(/^delete\s*/i, '').trim();
+    return handleBibleDelete({
+      arg,
+      cwd,
+      groqClient,
+      vectorStore,
+      embedder,
+      reranker,
+      config,
+      ui: activeUi
+    });
+  }
+
   // Check for "/bible list"
   if (effectiveLower === 'list') {
     return handleBibleList({ cwd, ui: activeUi });
@@ -585,17 +634,87 @@ export function mergeBibleEntryIntoFile(existingContent = '', entryBlock = '') {
 /**
  * Creates a brand new Story Bible file without touching existing files
  */
+function detectEntityKindFromBibleFilename(filename = '') {
+  const lower = String(filename || '').toLowerCase().replace(/\\/g, '/');
+  if (lower === 'characters.md' || lower.endsWith('/characters.md')) return 'characters';
+  if (lower === 'locations.md' || lower.endsWith('/locations.md')) return 'locations';
+  return null;
+}
+
+async function maybeOfferRippleAfterBibleEntrySave({
+  filename,
+  entryContent,
+  entryOnly,
+  skipRipplePrompt,
+  rippleDepth = 0,
+  visitedEntityKeys = null,
+  cwd,
+  config,
+  groqClient,
+  vectorStore,
+  embedder,
+  reranker,
+  activeUi
+}) {
+  if (skipRipplePrompt || !activeUi?.isInteractive || !groqClient) return;
+  const entityKind = detectEntityKindFromBibleFilename(filename);
+  if (!entityKind) return;
+  if (!entryOnly && !entryContent?.trim()) return;
+
+  const entryName = extractPrimaryHeadingName(entryContent, '');
+  if (!entryName) return;
+
+  await runInteractiveBibleRippleWorkflow({
+    cwd,
+    config,
+    groqClient,
+    vectorStore,
+    embedder,
+    reranker,
+    activeUi,
+    triggerKind: entityKind,
+    triggerName: entryName,
+    triggerContent: entryContent,
+    depth: rippleDepth,
+    visitedKeys: visitedEntityKeys,
+    onQuickAddEntity: async ({ kind, name, context, depth, visitedKeys }) => {
+      const targetFile = kind === 'characters' ? 'characters.md' : 'locations.md';
+      return handleBibleEdit({
+        arg: targetFile,
+        initialInstructions: `Add a new ${kind === 'characters' ? 'character' : 'location'} entry named "${name}". Context from approved patch: ${context || ''}`.trim(),
+        editModeOverride: 'ai',
+        confirmInputFirst: true,
+        entryOnly: true,
+        skipRipplePrompt: true,
+        rippleDepth: depth,
+        visitedEntityKeys: visitedKeys,
+        cwd,
+        groqClient,
+        vectorStore,
+        embedder,
+        reranker,
+        config,
+        ui: activeUi
+      });
+    }
+  });
+}
+
 export async function handleBibleCreate({
   arg = '',
   initialDescription = '',
   confirmInputFirst = false,
   entryOnly = false,
+  skipRipplePrompt = false,
+  rippleDepth = 0,
+  visitedEntityKeys = null,
   onPhase = null,
   editorContext = null,
   cwd = process.cwd(),
   groqClient,
   vectorStore,
   embedder,
+  reranker = null,
   config,
   ui = null
 }) {
@@ -647,12 +766,16 @@ export async function handleBibleCreate({
             editModeOverride: 'ai',
             confirmInputFirst,
             entryOnly,
+            skipRipplePrompt,
+            rippleDepth,
+            visitedEntityKeys,
             onPhase,
             editorContext,
             cwd,
             groqClient,
             vectorStore,
             embedder,
+            reranker,
             config,
             ui: activeUi
           });
@@ -756,8 +879,13 @@ export async function handleBibleCreate({
       }
 
       if (review.action === 'accept') {
+        const savedEntryContent = await autoTagTextWithWorkspaceBible(review.content.trim(), cwd, config, {
+          filePath: `story-bible/${filename}`,
+          removeLegacyBoilerplate: true,
+          stripUnresolvedTags: true
+        });
         await fs.mkdir(path.dirname(filePath), { recursive: true });
-        await fs.writeFile(filePath, review.content.trim() + '\n', 'utf8');
+        await fs.writeFile(filePath, savedEntryContent + '\n', 'utf8');
         activeUi.notify('success', `\nSuccessfully created story-bible/${filename}!`);
         activeUi.emitMeta('files_changed', { paths: [`story-bible/${filename}`] });
 
@@ -768,7 +896,27 @@ export async function handleBibleCreate({
         } catch (err) {
           syncSpinner.fail(`Index update failed: ${err.message}`);
         }
-        return { saved: true, path: `story-bible/${filename}` };
+        await maybeOfferRippleAfterBibleEntrySave({
+          filename,
+          entryContent: savedEntryContent,
+          entryOnly,
+          skipRipplePrompt,
+          rippleDepth,
+          visitedEntityKeys,
+          cwd,
+          config,
+          groqClient,
+          vectorStore,
+          embedder,
+          reranker,
+          activeUi
+        });
+        return {
+          saved: true,
+          path: `story-bible/${filename}`,
+          name: extractPrimaryHeadingName(savedEntryContent, ''),
+          content: savedEntryContent
+        };
       }
       return { saved: false };
     }
@@ -784,12 +932,16 @@ export async function handleBibleEdit({
   editModeOverride = '',
   confirmInputFirst = false,
   entryOnly = false,
+  skipRipplePrompt = false,
+  rippleDepth = 0,
+  visitedEntityKeys = null,
   onPhase = null,
   editorContext = null,
   cwd = process.cwd(),
   groqClient,
   vectorStore,
   embedder,
+  reranker = null,
   config,
   ui = null
 }) {
@@ -850,12 +1002,16 @@ export async function handleBibleEdit({
             initialDescription: instructions,
             confirmInputFirst,
             entryOnly,
+            skipRipplePrompt,
+            rippleDepth,
+            visitedEntityKeys,
             onPhase,
             editorContext,
             cwd,
             groqClient,
             vectorStore,
             embedder,
+            reranker,
             config,
             ui: activeUi
           });
@@ -1061,9 +1217,14 @@ export async function handleBibleEdit({
           if (backupPath) {
             activeUi.emitMeta('backup', { relativePath: path.relative(cwd, backupPath) });
           }
+          const savedEntryContent = await autoTagTextWithWorkspaceBible(review.content.trim(), cwd, config, {
+            filePath: `story-bible/${filename}`,
+            removeLegacyBoilerplate: true,
+            stripUnresolvedTags: true
+          });
           const finalContent = entryOnly
-            ? mergeBibleEntryIntoFile(existingContent, review.content)
-            : review.content.trim() + '\n';
+            ? mergeBibleEntryIntoFile(existingContent, savedEntryContent)
+            : savedEntryContent + '\n';
           await fs.writeFile(filePath, finalContent, 'utf8');
           activeUi.notify('success', `\nSuccessfully updated story-bible/${filename} without ruining previous lore!`);
           activeUi.emitMeta('files_changed', { paths: [`story-bible/${filename}`] });
@@ -1075,12 +1236,164 @@ export async function handleBibleEdit({
           } catch (err) {
             syncSpinner.fail(`Sync error: ${err.message}`);
           }
-          return { saved: true, path: `story-bible/${filename}` };
+          if (entryOnly) {
+            await maybeOfferRippleAfterBibleEntrySave({
+              filename,
+              entryContent: savedEntryContent,
+              entryOnly,
+              skipRipplePrompt,
+              rippleDepth,
+              visitedEntityKeys,
+              cwd,
+              config,
+              groqClient,
+              vectorStore,
+              embedder,
+              reranker,
+              activeUi
+            });
+          }
+          return {
+            saved: true,
+            path: `story-bible/${filename}`,
+            name: extractPrimaryHeadingName(savedEntryContent, ''),
+            content: savedEntryContent
+          };
         }
         return { saved: false, cancelled: true };
       }
     }
   }
+}
+
+/**
+ * Deletes a character or location entry (with backup + RAG sync) and runs
+ * opt-in delete ripple cleanup + read-only chapter/manuscript warnings.
+ */
+export async function handleBibleDelete({
+  arg = '',
+  cwd = process.cwd(),
+  groqClient,
+  vectorStore,
+  embedder,
+  reranker = null,
+  config,
+  ui = null
+}) {
+  const activeUi = resolveUiAdapter(ui);
+  const raw = String(arg || '').trim();
+  let kind = '';
+  let name = '';
+
+  const m = raw.match(/^(characters?|locations?)\s+(.+)$/i);
+  if (m) {
+    kind = normalizeBibleEntityKind(m[1]).kind;
+    name = m[2].trim();
+  } else if (raw) {
+    name = raw;
+  }
+
+  if (!kind) {
+    if (!activeUi.isInteractive) return { deleted: false };
+    const pickedKind = await activeUi.select({
+      message: 'Delete from which Story Bible section?',
+      choices: [
+        { name: 'Characters (story-bible/characters.md)', value: 'characters' },
+        { name: 'Locations (story-bible/locations.md)', value: 'locations' },
+        { name: chalk.dim('← Cancel'), value: 'cancel' }
+      ]
+    });
+    if (isEscapeBack(pickedKind) || pickedKind === 'cancel') return '__back__';
+    kind = pickedKind;
+  }
+
+  const info = normalizeBibleEntityKind(kind);
+  const filePath = path.join(cwd, info.relPath);
+  let fileContent = '';
+  try {
+    fileContent = await fs.readFile(filePath, 'utf8');
+  } catch {
+    activeUi.notify('warn', `${info.relPath} does not exist yet.`);
+    return { deleted: false };
+  }
+
+  const entries = parseBibleEntries(fileContent);
+  if (entries.length === 0) {
+    activeUi.notify('warn', `No entries found in ${info.relPath}.`);
+    return { deleted: false };
+  }
+
+  let targetEntry = name
+    ? entries.find((e) => e.name.toLowerCase() === name.toLowerCase())
+    : null;
+
+  if (!targetEntry) {
+    if (!activeUi.isInteractive) return { deleted: false };
+    const picked = await activeUi.select({
+      message: `Select ${info.kind === 'characters' ? 'character' : 'location'} to delete:`,
+      choices: [
+        ...entries.map((e) => ({ name: `${e.name} (${e.wordCount}w)`, value: e.name })),
+        { name: chalk.dim('← Cancel'), value: '__cancel__' }
+      ]
+    });
+    if (isEscapeBack(picked) || picked === '__cancel__') return '__back__';
+    targetEntry = entries.find((e) => e.name === picked);
+  }
+
+  if (!targetEntry) {
+    activeUi.notify('warn', `Entry "${name}" not found in ${info.relPath}.`);
+    return { deleted: false };
+  }
+
+  if (activeUi.isInteractive) {
+    const confirm = await activeUi.select({
+      message: `Delete "${targetEntry.name}" from ${info.relPath}? (A safety backup will be saved first.)`,
+      choices: [
+        { name: `Yes — delete "${targetEntry.name}"`, value: 'yes' },
+        { name: 'Cancel', value: 'no' }
+      ],
+      defaultValue: 'no'
+    });
+    if (isEscapeBack(confirm) || confirm !== 'yes') return { deleted: false, cancelled: true };
+  }
+
+  const meta = parseLegacyOkfMetaLine(targetEntry.rawBlock);
+  const delRes = await deleteBibleEntity(cwd, info.kind, targetEntry.name);
+  activeUi.notify('success', `\nDeleted "${delRes.deletedName}" from ${delRes.filePath} (backup saved).`);
+  activeUi.emitMeta('files_changed', { paths: [delRes.filePath] });
+
+  if (vectorStore && embedder) {
+    const syncSpinner = activeUi.spinner('Updating LanceDB index…').start();
+    try {
+      await syncAllFiles({ cwd, vectorStore, embedder, config });
+      syncSpinner.succeed('LanceDB updated.');
+    } catch (err) {
+      syncSpinner.fail(`Sync error: ${err.message}`);
+    }
+  }
+
+  await runInteractiveBibleDeleteRippleWorkflow({
+    cwd,
+    config,
+    groqClient,
+    vectorStore,
+    embedder,
+    reranker,
+    activeUi,
+    triggerKind: info.kind,
+    triggerName: delRes.deletedName,
+    triggerContent: targetEntry.rawBlock,
+    deletedId: meta.id || '',
+    deletedAliases: meta.aliases || []
+  });
+
+  return {
+    deleted: true,
+    ...delRes,
+    deletedId: meta.id || '',
+    deletedAliases: meta.aliases || [],
+    deletedContent: targetEntry.rawBlock
+  };
 }
 
 /**

@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels';
 import {
   normalizeThemeMode,
   type AgentPlanState,
   type BibleEntityKind,
+  type BibleRippleMode,
   type BootstrapState,
   type ButterflyIssue,
   type ButterflyResult,
@@ -39,6 +40,7 @@ import { ExportModal } from './components/modals/ExportModal';
 import { QuickOpenModal } from './components/modals/QuickOpenModal';
 import { TasteToast } from './components/modals/TasteToast';
 import { BibleEntryCreateModal } from './components/modals/BibleEntryCreateModal';
+import { BibleRippleModal } from './components/modals/BibleRippleModal';
 import { ChapterWizardModal } from './components/modals/ChapterWizardModal';
 import { DependencySetupView } from './components/desktop/DependencySetupView';
 import { LibraryHubView } from './components/desktop/LibraryHubView';
@@ -139,6 +141,30 @@ export default function App() {
   const [pendingInitSynopsis, setPendingInitSynopsis] = useState<string>('');
   const [wizardState, setWizardState] = useState<ChapterWizardState | null>(null);
   const [createBibleEntityKind, setCreateBibleEntityKind] = useState<BibleEntityKind | null>(null);
+  const [createBibleEntityPrefill, setCreateBibleEntityPrefill] = useState<{
+    name?: string;
+    role?: string;
+    description?: string;
+    source?: 'explorer' | 'wizard' | 'ripple';
+    depth?: number;
+    visitedKeys?: string[];
+  } | null>(null);
+  const [rippleSession, setRippleSession] = useState<{
+    mode: BibleRippleMode;
+    trigger: {
+      kind: BibleEntityKind;
+      name: string;
+      filePath: string;
+      content: string;
+      deletedId?: string;
+      deletedAliases?: string[];
+      deletedLineRange?: { startLine: number; endLine: number } | null;
+    };
+    depth: number;
+    visitedKeys: string[];
+    fromWizard?: boolean;
+  } | null>(null);
+  const [pendingJumpLine, setPendingJumpLine] = useState<{ path: string; line: number } | null>(null);
 
   const tabsRef = useRef<OpenTab[]>(tabs);
   tabsRef.current = tabs;
@@ -203,7 +229,7 @@ export default function App() {
   const syncOpenTabsWithDisk = useCallback(
     async (changedPaths: string[] = []) => {
       const openRegularTabs = tabsRef.current.filter(
-        (t) => !t.specialKind && !t.bibleEntity && t.tabKind !== 'memory' && t.tabKind !== 'bible-directory'
+        (t) => !t.specialKind && !t.bibleEntity && t.tabKind !== 'memory' && t.tabKind !== 'bible-directory' && t.tabKind !== 'bible-graph'
       );
       const targets =
         changedPaths.length > 0
@@ -802,6 +828,35 @@ export default function App() {
     [client, appendTimeline]
   );
 
+  const knownTagKeys = useMemo(() => {
+    const keys = new Set<string>();
+    const addName = (name?: string) => {
+      if (!name) return;
+      const lower = name.toLowerCase().trim();
+      if (!lower) return;
+      keys.add(lower);
+      const base = lower.replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s+/g, ' ').trim();
+      if (base) keys.add(base);
+    };
+    for (const c of tree?.characters?.entries || []) addName(c.name);
+    for (const l of tree?.locations?.entries || []) addName(l.name);
+    const walk = (nodes?: Array<{ type: string; path: string; children?: any[] }>) => {
+      for (const n of nodes || []) {
+        if (n.type === 'file') {
+          const p = n.path.replace(/\\/g, '/').toLowerCase();
+          keys.add(p);
+          const slash = p.lastIndexOf('/');
+          if (slash >= 0) keys.add(p.slice(slash + 1));
+        } else if (n.children) {
+          walk(n.children);
+        }
+      }
+    };
+    walk(tree?.storyBible);
+    walk(tree?.condensed);
+    return keys;
+  }, [tree]);
+
   const openMemoryTab = useCallback(() => {
     const tabId = 'memory:graph';
     const existing = tabsRef.current.find((t) => t.id === tabId);
@@ -820,6 +875,27 @@ export default function App() {
       tabKind: 'memory'
     };
     setTabs((prev) => [...prev, memoryTab]);
+    setActiveTabId(tabId);
+  }, []);
+
+  const openBibleGraphTab = useCallback(() => {
+    const tabId = 'bible:graph';
+    const existing = tabsRef.current.find((t) => t.id === tabId);
+    if (existing) {
+      setActiveTabId(existing.id);
+      return;
+    }
+    const graphTab: OpenTab = {
+      id: tabId,
+      path: 'story-bible#graph',
+      name: 'Story Bible Graph',
+      content: '',
+      savedContent: '',
+      wordCount: 0,
+      viewMode: 'preview',
+      tabKind: 'bible-graph'
+    };
+    setTabs((prev) => [...prev, graphTab]);
     setActiveTabId(tabId);
   }, []);
 
@@ -888,9 +964,42 @@ export default function App() {
     [client, appendTimeline]
   );
 
+  const handleOpenTag = useCallback(
+    async (rawTag: string, currentFilePath = '') => {
+      try {
+        const res = await client.resolveTag(rawTag, currentFilePath);
+        if (!res.exists) {
+          appendTimeline({
+            kind: 'log',
+            level: 'warn',
+            content: `Tag \`${rawTag}\` did not match an existing Story Bible entry or file.`
+          });
+          return;
+        }
+        if (res.kind === 'bible_entry' && (res.targetKind === 'characters' || res.targetKind === 'locations') && res.name) {
+          await openBibleEntity(res.targetKind, res.name);
+          return;
+        }
+        if (res.filePath) {
+          await openFile(res.filePath);
+          if (res.line && res.line > 1) {
+            setPendingJumpLine({ path: res.filePath, line: res.line });
+          }
+        }
+      } catch (err: any) {
+        appendTimeline({
+          kind: 'log',
+          level: 'error',
+          content: `Could not open tag \`${rawTag}\`: ${err?.message || 'Resolve error'}`
+        });
+      }
+    },
+    [client, openBibleEntity, openFile, appendTimeline]
+  );
+
   const handleDeleteBibleEntity = useCallback(
     async (kind: BibleEntityKind, name: string) => {
-      await client.deleteBibleEntity(kind, name);
+      const deleted = await client.deleteBibleEntity(kind, name);
       setTabs((prev) => {
         const next = prev.filter(
           (t) => !(t.bibleEntity && t.bibleEntity.kind === kind && t.bibleEntity.originalName.toLowerCase() === name.toLowerCase())
@@ -901,6 +1010,20 @@ export default function App() {
         return next;
       });
       await refreshTreeAndStatus();
+      setRippleSession({
+        mode: 'delete',
+        trigger: {
+          kind: deleted.kind,
+          name: deleted.deletedName,
+          filePath: deleted.filePath,
+          content: deleted.deletedContent || '',
+          deletedId: deleted.deletedId || '',
+          deletedAliases: deleted.deletedAliases || [],
+          deletedLineRange: deleted.deletedLineRange || null
+        },
+        depth: 0,
+        visitedKeys: []
+      });
     },
     [client, refreshTreeAndStatus]
   );
@@ -961,6 +1084,8 @@ export default function App() {
     setShowQuickOpen(false);
     setWizardState(null);
     setCreateBibleEntityKind(null);
+    setCreateBibleEntityPrefill(null);
+    setRippleSession(null);
     onboardingCheckedRef.current = false;
   }, []);
 
@@ -1618,6 +1743,7 @@ export default function App() {
                   isPaid={isPaid}
                   onOpenFile={openFile}
                   onOpenMemory={openMemoryTab}
+                  onOpenBibleGraph={openBibleGraphTab}
                   onOpenBibleEntity={openBibleEntity}
                   onOpenBibleDirectory={openBibleDirectory}
                   onCreateBibleEntity={(kind) => setCreateBibleEntityKind(kind)}
@@ -1687,12 +1813,50 @@ export default function App() {
               onTriggerCommand={triggerCommand}
               onOpenFullFile={(relPath) => openFile(relPath)}
               onOpenBibleEntity={openBibleEntity}
+              onOpenTag={handleOpenTag}
+              knownTagKeys={knownTagKeys}
+              onSuggestTags={client.fetchTagSuggestions}
+              pendingJumpLine={pendingJumpLine}
+              onClearJumpLine={() => setPendingJumpLine(null)}
               bibleDirectoryApi={{
                 characters: tree?.characters?.entries || [],
                 locations: tree?.locations?.entries || [],
                 readFile: client.readFile,
-                createEntity: (kind) => setCreateBibleEntityKind(kind),
-                deleteEntity: handleDeleteBibleEntity
+                createEntity: (kind) => {
+                  setCreateBibleEntityPrefill({ source: 'explorer' });
+                  setCreateBibleEntityKind(kind);
+                },
+                deleteEntity: handleDeleteBibleEntity,
+                fetchIgnored: client.fetchIgnoredEntities,
+                restoreIgnored: client.removeIgnoredEntity
+              }}
+              bibleGraphApi={{
+                fetchGraph: client.fetchBibleGraph,
+                saveLayout: client.saveBibleGraphLayout,
+                manageLink: async (payload) => {
+                  const res = await client.manageBibleGraphLink(payload);
+                  if (res.applied?.changed) {
+                    await refreshTreeAndStatus();
+                    if (res.applied.filePath) {
+                      await syncOpenTabsWithDisk([res.applied.filePath]);
+                    }
+                  }
+                  return res;
+                },
+                deleteEntity: handleDeleteBibleEntity,
+                startOkfTagging: () => {
+                  setRippleSession({
+                    mode: 'at_tag',
+                    trigger: {
+                      kind: 'characters',
+                      name: 'Convert to @tags',
+                      filePath: 'story-bible/',
+                      content: ''
+                    },
+                    depth: 0,
+                    visitedKeys: []
+                  });
+                }
               }}
               memoryApi={{
                 fetchMemory: client.fetchMemoryGraph,
@@ -2029,13 +2193,91 @@ export default function App() {
       {createBibleEntityKind && (
         <BibleEntryCreateModal
           kind={createBibleEntityKind}
-          onClose={() => setCreateBibleEntityKind(null)}
+          initialValues={createBibleEntityPrefill || undefined}
+          onClose={() => {
+            setCreateBibleEntityKind(null);
+            setCreateBibleEntityPrefill(null);
+          }}
           onGenerate={(payload) => client.generateBibleEntity(payload)}
           onSave={async (payload) => {
             const saved = await client.saveBibleEntity(payload);
+            const meta = createBibleEntityPrefill;
             await refreshTreeAndStatus();
-            await openBibleEntity(saved.kind, saved.name);
+            if (meta?.source === 'wizard') {
+              try {
+                const res = await client.resolveWizardMissingEntity({
+                  kind: saved.kind,
+                  name: saved.name,
+                  resolution: 'added'
+                });
+                if (res.state) setWizardState(res.state);
+              } catch {}
+            } else if (meta?.source !== 'ripple') {
+              await openBibleEntity(saved.kind, saved.name);
+            }
+            const nextDepth = meta?.depth ?? 0;
+            const entityKey = `${saved.kind}:${saved.name.toLowerCase().replace(/\s+/g, ' ').trim()}`;
+            const nextVisited = Array.from(new Set([...(meta?.visitedKeys || []), entityKey]));
+            setRippleSession({
+              mode: 'add',
+              trigger: {
+                kind: saved.kind,
+                name: saved.name,
+                filePath: saved.filePath,
+                content: saved.content || payload.content
+              },
+              depth: nextDepth,
+              visitedKeys: nextVisited,
+              fromWizard: meta?.source === 'wizard'
+            });
+            setCreateBibleEntityPrefill(null);
             return saved;
+          }}
+        />
+      )}
+
+      {rippleSession && (
+        <BibleRippleModal
+          key={`${rippleSession.mode}:${rippleSession.trigger.kind}:${rippleSession.trigger.name}:${rippleSession.depth}`}
+          mode={rippleSession.mode}
+          trigger={rippleSession.trigger}
+          depth={rippleSession.depth}
+          maxDepth={3}
+          visitedKeys={rippleSession.visitedKeys}
+          theme={theme}
+          onScan={(payload) => client.scanBibleRipple(payload)}
+          onPropose={(payload, onProgress, signal) => client.proposeBibleRippleStream(payload, onProgress, signal)}
+          onApply={async (payload) => {
+            const res = await client.applyBibleRipple(payload);
+            if (res.changed) {
+              await refreshTreeAndStatus();
+              await syncOpenTabsWithDisk([res.filePath]);
+            }
+            return res;
+          }}
+          onDismissEntity={async (kind, name) => {
+            await client.addIgnoredEntity(kind, name);
+            if (rippleSession.fromWizard) {
+              try {
+                const ws = await client.fetchWizardState();
+                if (ws.state) setWizardState(ws.state);
+              } catch {}
+            }
+          }}
+          onQuickAddDiscovered={(ent, nextDepth, nextVisitedKeys) => {
+            setRippleSession(null);
+            setCreateBibleEntityPrefill({
+              name: ent.name,
+              description: ent.context,
+              source: 'ripple',
+              depth: nextDepth,
+              visitedKeys: nextVisitedKeys
+            });
+            setCreateBibleEntityKind(ent.kind);
+          }}
+          onClose={() => {
+            setRippleSession(null);
+            void refreshTreeAndStatus();
           }}
         />
       )}
@@ -2070,6 +2312,21 @@ export default function App() {
           onRetryBeatPlan={async (payload) => {
             const res = await client.retryWizardBeatPlan(payload);
             setWizardState(res.state);
+          }}
+          onQuickAddEntity={(ent) => {
+            setCreateBibleEntityPrefill({
+              name: ent.name,
+              role: ent.suggestedRole || '',
+              description: ent.context || '',
+              source: 'wizard',
+              depth: 0,
+              visitedKeys: []
+            });
+            setCreateBibleEntityKind(ent.kind);
+          }}
+          onResolveMissingEntity={async (payload) => {
+            const res = await client.resolveWizardMissingEntity(payload);
+            if (res.state) setWizardState(res.state);
           }}
           onSavePlanOnly={async () => {
             const res = await client.saveWizardPlanOnly();

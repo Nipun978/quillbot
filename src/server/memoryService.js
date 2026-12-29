@@ -12,6 +12,7 @@ import {
 import { createBackup } from '../config/backupManager.js';
 import { parseBibleEntries } from '../parsers/bibleParser.js';
 import { parseChapterPlanHeader } from '../parsers/planParser.js';
+import { extractInlineTags, normalizeLookupKey } from '../parsers/tagParser.js';
 
 export const MEMORY_LAYOUT_REL_PATH = '.quillbot/memory-layout.json';
 export const STORY_SO_FAR_REL_PATH = '.condensed/story-so-far.md';
@@ -35,14 +36,19 @@ function extractField(body = '', labels = []) {
   return m ? m[1].trim() : '';
 }
 
+function stripOkfLine(text = '') {
+  return String(text || '').replace(/^\s*(?:[-*]\s*)?\*\*OKF:\*\*[^\n]*\n?/gim, '').trim();
+}
+
 function parseBeatFields(text = '') {
-  const facts = extractField(text, ['Facts & Milestones', 'Facts']);
-  const dialogue = extractField(text, ['Key Dialogue & Interactions', 'Key Dialogue']);
-  const sensory = extractField(text, ['Sensory & Atmospheric Anchors', 'Sensory Anchors', 'Sensory']);
-  const endState = extractField(text, ['End State', 'Character States']);
+  const clean = stripOkfLine(text);
+  const facts = extractField(clean, ['Facts & Milestones', 'Facts']);
+  const dialogue = extractField(clean, ['Key Dialogue & Interactions', 'Key Dialogue']);
+  const sensory = extractField(clean, ['Sensory & Atmospheric Anchors', 'Sensory Anchors', 'Sensory']);
+  const endState = extractField(clean, ['End State', 'Character States']);
   const hasStructured = Boolean(facts || dialogue || sensory || endState);
   return {
-    facts: hasStructured ? facts : String(text || '').trim(),
+    facts: hasStructured ? facts : clean,
     dialogue,
     sensory,
     endState
@@ -99,7 +105,7 @@ function parseStorySoFarSections(raw = '') {
     const end = i < matches.length - 1 ? matches[i + 1].index : content.length;
     const rawBlock = content.slice(start, end).trim();
     const title = matches[i].heading;
-    const body = rawBlock.replace(/^##+\s+[^\n]*\n?/, '').trim();
+    const body = stripOkfLine(rawBlock.replace(/^##+\s+[^\n]*\n?/, '').trim());
     const chMatch = title.match(/\bChapter\s+(\d+)\b/i);
     const chapterNum = chMatch ? parseInt(chMatch[1], 10) : null;
     const facts = extractField(body, ['Facts & Milestones', 'Summary', 'Events']);
@@ -122,12 +128,36 @@ const CHARACTER_STOP_TOKENS = new Set([
   'antagonist', 'narrator', 'man', 'woman', 'boy', 'girl', 'brother', 'sister', 'mother', 'father'
 ]);
 
-function detectMentionedCharacters(text = '', characters = []) {
+function detectMentionedEntities(text = '', entities = []) {
   const src = String(text || '');
-  if (!src || characters.length === 0) return [];
+  if (!src || entities.length === 0) return [];
+
+  // Primary deterministic path: inline @Entity / @[Multi Word] / @file/Heading tags
+  const inlineTags = extractInlineTags(src, { includeStandaloneLines: false });
+  const hitNames = new Set();
+  const byExact = new Map();
+  const byBase = new Map();
+  for (const ent of entities) {
+    byExact.set(String(ent.name || '').toLowerCase().trim(), ent);
+    const base = normalizeLookupKey(ent.name);
+    if (base && !byBase.has(base)) byBase.set(base, ent);
+  }
+
+  for (const t of inlineTags) {
+    const rawTarget = t.kind === 'entity' ? t.target : (t.heading || '');
+    if (!rawTarget) continue;
+    const match = byExact.get(rawTarget.toLowerCase().trim()) || byBase.get(normalizeLookupKey(rawTarget));
+    if (match) hitNames.add(match.name);
+  }
+
+  if (hitNames.size > 0) {
+    return Array.from(hitNames);
+  }
+
+  // Graceful fallback for unmigrated legacy beats containing zero @tags
   const hits = [];
-  for (const ch of characters) {
-    const cleanName = String(ch.name || '').replace(/\s*\([^)]*\)\s*/g, ' ').trim();
+  for (const ent of entities) {
+    const cleanName = String(ent.name || '').replace(/\s*\([^)]*\)\s*/g, ' ').trim();
     if (!cleanName) continue;
     const tokens = cleanName.split(/\s+/).filter(Boolean);
     const candidates = [cleanName];
@@ -140,7 +170,7 @@ function detectMentionedCharacters(text = '', characters = []) {
       const re = new RegExp(`\\b${escapeRegExp(cand)}\\b`, 'i');
       return re.test(src);
     });
-    if (matched) hits.push(ch.name);
+    if (matched) hits.push(ent.name);
   }
   return hits;
 }
@@ -207,6 +237,23 @@ export async function getMemoryGraphData(cwd) {
     characters.push({ ...c, linkedBeatIds: [], linkedChapterNums: [] });
   }
 
+  let locationEntries = [];
+  try {
+    const locsRaw = await fs.readFile(path.join(cwd, 'story-bible', 'locations.md'), 'utf8');
+    locationEntries = parseBibleEntries(locsRaw).map((e) => ({
+      name: e.name,
+      id: `loc-${e.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`
+    }));
+  } catch {}
+
+  const seenLocIds = new Set();
+  const locations = [];
+  for (const loc of locationEntries) {
+    if (!loc.name || seenLocIds.has(loc.id)) continue;
+    seenLocIds.add(loc.id);
+    locations.push({ ...loc, linkedBeatIds: [], linkedChapterNums: [] });
+  }
+
   const chaptersDir = path.join(condensedRoot, 'chapters');
   let chapterDirs = [];
   try {
@@ -246,13 +293,23 @@ export async function getMemoryGraphData(cwd) {
     const beats = parsedBeats.map((b) => {
       const fields = parseBeatFields(b.text);
       const id = `ch-${chapterNum}-beat-${b.num}`;
-      const mentioned = detectMentionedCharacters(`${b.title}\n${b.text}`, characters);
-      for (const name of mentioned) {
+      const mentionedChars = detectMentionedEntities(`${b.title}\n${b.text}`, characters);
+      for (const name of mentionedChars) {
         const c = characters.find((x) => x.name === name);
         if (c) {
           c.linkedBeatIds.push(id);
           if (!c.linkedChapterNums.includes(chapterNum)) {
             c.linkedChapterNums.push(chapterNum);
+          }
+        }
+      }
+      const mentionedLocs = detectMentionedEntities(`${b.title}\n${b.text}`, locations);
+      for (const name of mentionedLocs) {
+        const loc = locations.find((x) => x.name === name);
+        if (loc) {
+          loc.linkedBeatIds.push(id);
+          if (!loc.linkedChapterNums.includes(chapterNum)) {
+            loc.linkedChapterNums.push(chapterNum);
           }
         }
       }
@@ -265,7 +322,8 @@ export async function getMemoryGraphData(cwd) {
         ...fields,
         rawBlock: b.rawBlock,
         wordCount: countWords(b.text),
-        characters: mentioned
+        characters: mentionedChars,
+        locations: mentionedLocs
       };
     });
 
@@ -295,11 +353,13 @@ export async function getMemoryGraphData(cwd) {
     },
     chapters,
     characters: characters.filter((c) => c.linkedBeatIds.length > 0 || c.linkedChapterNums.length > 0),
+    locations: locations.filter((l) => l.linkedBeatIds.length > 0 || l.linkedChapterNums.length > 0),
     layout,
     stats: {
       chapterCount: chapters.length,
       beatCount: totalBeatCount,
       characterCount: characters.filter((c) => c.linkedBeatIds.length > 0).length,
+      locationCount: locations.filter((l) => l.linkedBeatIds.length > 0).length,
       totalWords
     }
   };
