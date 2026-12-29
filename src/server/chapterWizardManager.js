@@ -587,7 +587,9 @@ export class ChapterWizardManager {
         embedder: this.embedder,
         vectorStore: this.vectorStore,
         reranker: this.reranker,
-        isPaid
+        isPaid,
+        cwd: this.cwd,
+        config
       });
       const tasteCtx = await retrieveAuthorTasteContext({
         queryText: guidance || `Chapter ${chNum}`,
@@ -646,10 +648,15 @@ Draft the Chapter Title, Chapter Summary (1-2 paragraphs), and Chapter Instructi
       });
       this.groqClient?.quotaManager?.recordGenerationEnd?.();
 
-      const headerMd = upsertChapterOriginalNotes(
+      const rawHeaderMd = upsertChapterOriginalNotes(
         ensureHeadingTitle(raw, chNum, title),
         notes
       );
+      const headerMd = await autoTagTextWithWorkspaceBible(rawHeaderMd, this.cwd, config, {
+        filePath: `project/chapter-${padChapter(chNum)}/plan.md`,
+        removeLegacyBoilerplate: true,
+        stripUnresolvedTags: true
+      });
       const parsed = parseChapterPlanHeader(headerMd);
       this.state.chapterTitle = title || parsed.title || this.state.chapterTitle;
       this.state.foundation.draft = headerMd;
@@ -742,7 +749,9 @@ Draft the Chapter Title, Chapter Summary (1-2 paragraphs), and Chapter Instructi
         reranker: this.reranker,
         topKBible: 5,
         topKSupp: 0,
-        isPaid
+        isPaid,
+        cwd: this.cwd,
+        config
       });
       const tasteCtx = await retrieveAuthorTasteContext({
         queryText: beatGuidance || `Chapter ${chNum} Beat ${beatNum}`,
@@ -1221,7 +1230,9 @@ Generate the deterministic, complete scene blueprint for Beat ${beatNum} definin
         reranker: this.reranker,
         isPaid,
         topKBible: 5,
-        topKTier2: 3
+        topKTier2: 3,
+        cwd: this.cwd,
+        config
       });
 
       // Build preceding continuity: use canon-verified .condensed/ for accepted beats,

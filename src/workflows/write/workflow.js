@@ -650,7 +650,9 @@ export async function runWriteChapterWorkflow({
       reranker,
       isPaid,
       topKBible: 5,
-      topKTier2: 3
+      topKTier2: 3,
+      cwd,
+      config
     });
 
     // 2. Continuity Window: Sliced strictly before target beat
@@ -826,7 +828,9 @@ ${beatEditNotes || 'Enhance the sensory immersion, dialogue rhythm, emotional de
           reranker,
           isPaid,
           topKBible: 5,
-          topKTier2: 3
+          topKTier2: 3,
+          cwd,
+          config
         });
         tier1 = refreshed.tier1;
         tier2 = refreshed.tier2;
@@ -1479,7 +1483,9 @@ export async function runFullChapterEditWorkflow({
     reranker,
     isPaid,
     topKBible: 5,
-    topKTier2: 3
+    topKTier2: 3,
+    cwd,
+    config
   });
   const instructions = await loadInstructions(cwd);
   const hierarchyXml = buildHierarchyContext({

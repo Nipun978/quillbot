@@ -1120,11 +1120,13 @@ For any detail NOT explicitly stated by the author or established canon, write "
   }));
 
   app.post('/api/bible/ripple/propose', asyncRoute(async (req, res) => {
-    if (activeWorkflow) {
+    const reqMode = String(req.body?.mode || 'add').toLowerCase();
+    const isZeroTokenAtTag = reqMode === 'at_tag' || reqMode === 'okf_tag';
+    if (!isZeroTokenAtTag && activeWorkflow) {
       res.status(409).json({ error: `Another workflow (${activeWorkflow.command}) is running. Wait or cancel it first.` });
       return;
     }
-    if (!groqClient || typeof groqClient.jsonCompletion !== 'function') {
+    if (!isZeroTokenAtTag && (!groqClient || typeof groqClient.jsonCompletion !== 'function')) {
       res.status(503).json({ error: 'LLM client is not configured.' });
       return;
     }

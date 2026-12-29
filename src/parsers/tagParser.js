@@ -550,9 +550,10 @@ export function buildEntityTagIndex(files = []) {
       if (t.heading) {
         const hLower = t.heading.toLowerCase();
         const hBase = normalizeLookupKey(t.heading);
+        const partialHits = fileRec.headings.filter((h) => h.heading.toLowerCase().includes(hLower));
         const hRec = fileRec.headings.find((h) => h.heading.toLowerCase() === hLower)
           || fileRec.headings.find((h) => normalizeLookupKey(h.heading) === hBase)
-          || fileRec.headings.find((h) => h.heading.toLowerCase().includes(hLower));
+          || (partialHits.length === 1 ? partialHits[0] : null);
         if (hRec) {
           const line = t.line || hRec.startLine;
           return {
@@ -664,10 +665,19 @@ export function extractInlineRelationsFromBlock(sourceNode, resolveEntity) {
 
       // Pattern B: Owning section heading -> single/listed @targets in clause
       if (!emittedTriple) {
-        for (const rt of resolvedTags) {
+        for (let ri = 0; ri < resolvedTags.length; ri++) {
+          const rt = resolvedTags[ri];
           if (rt.node.id === sourceNode.id) continue;
-          const before = clause.slice(0, rt.start).trim();
-          const beforeClean = before
+          const prevEnd = ri > 0 ? resolvedTags[ri - 1].end : 0;
+          const segmentBefore = clause.slice(prevEnd, rt.start).trim()
+            .replace(/^(?:,|&|and|or)\s+/i, '')
+            .trim();
+          const rawBefore = ri === 0
+            ? segmentBefore
+            : (segmentBefore && !/^(?:,|&|and|or|with)$/i.test(segmentBefore)
+                ? segmentBefore
+                : stripInlineTagSyntax(clause.slice(0, resolvedTags[0].start).trim()));
+          const beforeClean = rawBefore
             .replace(/^(?:forms|has|shares|develops|learns|keeps|works|lives|travels|serves|protects)\s+(?:a|an|the)?\s*/i, '')
             .trim();
           const relCandidate = beforeClean && !/^[,&/]+$/.test(beforeClean)
@@ -1351,31 +1361,36 @@ function normalizeAndAutoTagSingleLine(line, index, phrases, {
       // Entity tag: first test if @Tag + immediately following text matches a longer known phrase!
       // Example: "@Young Man" -> "@[Young Man (Protagonist)]"
       //          "@Elderly Passenger (Old Man)" -> "@[Elderly Passenger (Old Man)]"
-      const afterSlice = src.slice(tag.end, Math.min(src.length, tag.end + 80));
-      const candidateSpan = `${tag.target}${afterSlice}`;
-      const candidateLower = candidateSpan.toLowerCase();
+      if (!tag.line) {
+        const innerStart = tag.start + (tag.raw.startsWith('@[') ? 2 : 1);
+        const rawSpanFromInner = src.slice(innerStart, Math.min(src.length, innerStart + 96));
+        const strippedSpan = tag.raw.startsWith('@[')
+          ? `${tag.target}${src.slice(tag.end, Math.min(src.length, tag.end + 80))}`
+          : rawSpanFromInner;
+        const candidateLower = strippedSpan.toLowerCase();
 
-      let expandedMatch = null;
-      for (const p of phrases) {
-        if (!p.lower.startsWith(tag.target.toLowerCase())) continue;
-        if (p.length <= tag.target.length) continue;
-        if (!candidateLower.startsWith(p.lower)) continue;
-        // Verify clean word boundary right after matched phrase
-        const nextChar = candidateSpan[p.length] || '';
-        if (nextChar && /[\p{L}\p{N}_-]/u.test(nextChar)) continue;
-        expandedMatch = {
-          end: tag.start + tag.raw.length + (p.length - tag.target.length),
-          phraseEntry: p
-        };
-        break;
-      }
+        let expandedMatch = null;
+        for (const p of phrases) {
+          if (!p.lower.startsWith(tag.target.toLowerCase())) continue;
+          if (p.length <= tag.target.length) continue;
+          if (!candidateLower.startsWith(p.lower)) continue;
+          // Verify clean word boundary right after matched phrase
+          const nextChar = strippedSpan[p.length] || '';
+          if (nextChar && /[\p{L}\p{N}_-]/u.test(nextChar)) continue;
+          expandedMatch = {
+            end: tag.end + (p.length - tag.target.length),
+            phraseEntry: p
+          };
+          break;
+        }
 
-      if (expandedMatch) {
-        const isSelf = selfNodeId && expandedMatch.phraseEntry.node.id === selfNodeId;
-        const repText = isSelf ? expandedMatch.phraseEntry.phrase : expandedMatch.phraseEntry.canonicalTag;
-        replacements.push({ start: tag.start, end: expandedMatch.end, text: repText });
-        fixedHalfTags += 1;
-        continue;
+        if (expandedMatch && expandedMatch.end <= src.length) {
+          const isSelf = selfNodeId && expandedMatch.phraseEntry.node.id === selfNodeId;
+          const repText = isSelf ? expandedMatch.phraseEntry.phrase : expandedMatch.phraseEntry.canonicalTag;
+          replacements.push({ start: tag.start, end: expandedMatch.end, text: repText });
+          fixedHalfTags += 1;
+          continue;
+        }
       }
 
       // Not a half-tag; resolve directly against exact/base/alias index

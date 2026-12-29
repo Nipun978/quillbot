@@ -471,10 +471,10 @@ export const CodeMirrorEditor = forwardRef<CodeMirrorEditorHandle, CodeMirrorEdi
           }
         }
 
-        // Pattern 2: @<entity or file query>
-        const atMatch = context.matchBefore(/(?<![A-Za-z0-9._%+-])@[A-Za-z0-9_.\-/\\ ]*$/);
-        if (atMatch && (!atMatch.text.includes(' ') || atMatch.text.length <= 24)) {
-          const q = atMatch.text.slice(1).trim();
+        // Pattern 2: @<entity or file query> (avoid popping up while typing normal prose sentences after an unresolved @word)
+        const atMatch = context.matchBefore(/(?<![A-Za-z0-9._%+-])@(?:\[[^\]\n]*|[\p{L}\p{N}_.\-/\\]+(?:\s+[\p{L}\p{N}_-]*)?)?$/u);
+        if (atMatch) {
+          const q = atMatch.text.slice(1).replace(/^\[/, '').trim();
           try {
             const res = await suggestFn({ q, mode: 'at', file: filePathRef.current });
             if (!res.items.length) return null;

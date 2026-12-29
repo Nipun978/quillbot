@@ -39,6 +39,7 @@ import type {
   MemoryStorySection,
   ThemeMode
 } from '../../types/ide';
+import { TagText } from '../common/TagText';
 
 interface MemoryTabProps {
   theme: ThemeMode;
@@ -117,7 +118,7 @@ function StorySectionNode({ data, selected }: NodeProps) {
         <span className="truncate">{d.section.title}</span>
       </div>
       <div className="text-[10px] mt-1 line-clamp-3 leading-snug" style={{ color: 'var(--text-secondary)' }}>
-        {d.section.facts || 'Click to edit story summary…'}
+        {d.section.facts ? <TagText text={d.section.facts} currentFilePath=".condensed/story-so-far.md" /> : 'Click to edit story summary…'}
       </div>
     </div>
   );
@@ -176,7 +177,7 @@ function BeatCardNode({ data, selected }: NodeProps) {
       </div>
       <div className="text-[11px] font-medium mt-0.5 truncate">{d.beat.title}</div>
       <div className="text-[10px] mt-1 line-clamp-2 leading-snug" style={{ color: 'var(--text-secondary)' }}>
-        {d.beat.facts || 'No facts recorded yet.'}
+        {d.beat.facts ? <TagText text={d.beat.facts} /> : 'No facts recorded yet.'}
       </div>
       {((d.beat.characters.length > 0) || ((d.beat.locations?.length || 0) > 0)) && (
         <div className="flex flex-wrap gap-1 mt-1.5">

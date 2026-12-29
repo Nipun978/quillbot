@@ -171,7 +171,8 @@ export function runDeterministicPlanChecks({
     const hasQuote = /"[^"\n]+"|“[^”\n]+”/.test(trimmed);
     if (!hasQuote) continue;
     if (silentRegex.test(trimmed)) continue;
-    if (!taggedDialogueRegex.test(trimmed)) {
+    const unwrappedLine = stripInlineTagSyntax(trimmed);
+    if (!taggedDialogueRegex.test(unwrappedLine)) {
       checklist.dialogueTagged = false;
       issues.push({
         type: 'dialogue_tag_format',

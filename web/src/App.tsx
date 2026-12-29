@@ -41,6 +41,7 @@ import { QuickOpenModal } from './components/modals/QuickOpenModal';
 import { TasteToast } from './components/modals/TasteToast';
 import { BibleEntryCreateModal } from './components/modals/BibleEntryCreateModal';
 import { BibleRippleModal } from './components/modals/BibleRippleModal';
+import { TagNavigationProvider } from './contexts/TagNavigationContext';
 import { ChapterWizardModal } from './components/modals/ChapterWizardModal';
 import { DependencySetupView } from './components/desktop/DependencySetupView';
 import { LibraryHubView } from './components/desktop/LibraryHubView';
@@ -977,10 +978,16 @@ export default function App() {
           return;
         }
         if (res.kind === 'bible_entry' && (res.targetKind === 'characters' || res.targetKind === 'locations') && res.name) {
+          if (wizardState?.active && !wizardState.minimized) {
+            client.navigateWizard({ minimized: true }).then((w) => setWizardState(w.state)).catch(() => {});
+          }
           await openBibleEntity(res.targetKind, res.name);
           return;
         }
         if (res.filePath) {
+          if (wizardState?.active && !wizardState.minimized) {
+            client.navigateWizard({ minimized: true }).then((w) => setWizardState(w.state)).catch(() => {});
+          }
           await openFile(res.filePath);
           if (res.line && res.line > 1) {
             setPendingJumpLine({ path: res.filePath, line: res.line });
@@ -994,7 +1001,12 @@ export default function App() {
         });
       }
     },
-    [client, openBibleEntity, openFile, appendTimeline]
+    [client, openBibleEntity, openFile, appendTimeline, wizardState?.active, wizardState?.minimized]
+  );
+
+  const tagNavValue = useMemo(
+    () => ({ onOpenTag: handleOpenTag, knownTagKeys }),
+    [handleOpenTag, knownTagKeys]
   );
 
   const handleDeleteBibleEntity = useCallback(
@@ -1701,6 +1713,7 @@ export default function App() {
   );
 
   return (
+    <TagNavigationProvider value={tagNavValue}>
     <div
       className="h-screen w-screen flex flex-col overflow-hidden"
       style={{ background: 'var(--bg-app)', color: 'var(--text-primary)' }}
@@ -2389,5 +2402,6 @@ export default function App() {
         />
       )}
     </div>
+    </TagNavigationProvider>
   );
 }

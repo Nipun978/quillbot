@@ -31,6 +31,8 @@ Most AI writing tools either hallucinate plot twists mid-chapter, forget establi
 - **4-Tier Hierarchy of Truth:** Established manuscript chapters & `.condensed/` progress override earlier baseline lore, while **Author's Original Notes** override learned taste and AI instructions.
 - **Dual-Scope Author Taste Learning:** Every substantial prose edit (`chapter.md`), review `[E]dit`, or `[R]etry` feedback updates `.quillbot/author-taste.md` under isolated `Writing Taste` and `Planning Taste` profiles — complete with your last 3 categorized `Before -> After` craft lessons.
 - **Pre-Review Continuity Critic:** Every drafted beat is audited before you see it against a 4-point checklist (`Plan Followed`, `Author Vision`, `Instructions`, `Grammar & Spelling`) with targeted `[F]ix` selection.
+- **Inline `@` & `#` Tag Linking + Knowledge Graphs:** Tag Story Bible entries, files, headings, and line numbers directly inside prose and plans (`@Varun`, `@[Young Man (Protagonist)]`, `@story-bible/characters.md#12`, `#12`) with live `@`/`#` autocomplete, clickable pills everywhere (Editor, Preview, Chapter Wizard, Chat, Review Cards, Story Bible Graph, Memory Graph), dashed amber unresolved-tag warnings, deterministic RAG query expansion, and strict `chapter.md` anti-leak enforcement.
+- **Opt-In Targeted Ripple Updates (Add / Delete / Migrate):** Adding or deleting a character/location offers anchor-verified, one-file-at-a-time red/green diff review across related Story Bible files (recursive hops up to depth 3, read-only chapter/plan warnings on delete, zero whole-file regeneration), plus a 0-token **Convert to `@tags`** migration in the Story Bible Graph.
 - **Free & Paid Groq Tier Friendly:** Works seamlessly on Groq's Free Tier (with automatic rate-limit probing, live daily usage percentage bar, and countdown backoff) or Paid/Developer tiers (zero cooldowns, `high` reasoning effort, and `story-bible/references/` ingestion).
 
 ---
@@ -256,6 +258,9 @@ Compile publication-ready manuscripts into `exports/` with all `<!-- BEAT N -->`
 - **4 Editor View Modes + Diff:** `Source` (syntax-highlighted Markdown), `Inline` (Obsidian-style live preview + formatting toolbar + Focus Mode), `Preview` (clean rendered prose), `Split` (side-by-side Markdown + Preview), and `Diff` (side-by-side merge view for review edits & external disk conflicts).
 - **Beat Jump Pills (`BeatBar`):** One-click navigation to any beat inside `plan.md` or `chapter.md` with per-beat word counts.
 - **Left Explorer Bottom Dock:** `STORY BIBLE` displays a compact **2×2 grid** (`Characters`, `Locations`, `Plot Overview`, `World & Lore`, plus any custom files/folders you add) above collapsible **`MEMORY`** (formerly `CONDENSED HORIZON`) and **`PROSE DIRECTIVES`** sections. The dock hugs its visible contents tightly at the bottom and grows as sections expand (drag the handle to resize; double-click to auto-fit).
+- **Inline `@` & `#` Tags, Clickable Pills & Autocomplete:** In non-chapter files (`story-bible/`, `plan.md`, `summary.md`, `.condensed/`), type `@` to autocomplete characters, locations, lore, or files, or `#` (e.g. `@story-bible/characters.md#12`) to jump straight to headings, `BEAT N` markers, or exact lines. Tags render as clickable pills across **Inline** Live Preview, **Preview**, **Chapter Wizard** (Foundation, Beat plans, Critic notes — auto-minimizing on click), **Chat**, **Review Cards**, **Story Bible Graph**, and **Memory Graph** (`Ctrl/Cmd + Click` in Source mode). Unresolved tags show a dashed amber warning border. Manuscript prose in `chapter.md` stays completely clean (checked deterministically by the Continuity Critic).
+- **Story Bible Graph & Memory Graph:** Click the **Network** icon next to **STORY BIBLE** to open the interactive knowledge graph powered by inline `@tags` and natural relationship sentences (e.g. `@Varun is mother of @Mira`), with layout persistence, red/green diff Add/Remove link previews, Delete Entry ripple cleanup, and a **0-token `Convert to @tags`** migration that deterministically removes legacy OKF/`[[...]]` lines, fixes partial tags, and strips unresolved `@words`. The **Memory** graph links condensed beats deterministically to **both** `@Character` and cyan `@Location` nodes.
+- **Opt-In Ripple Updates & Missing Entity Quick-Add:** Adding or deleting a character/location offers opt-in, anchor-verified, one-file-at-a-time red/green diff updates across related Story Bible files (respecting Free/Paid scope, cooldowns, backups, and `mtimeMs` guards, with recursive depth-3 hops and read-only `chapter.md`/`plan.md` warnings on delete). Missing characters/locations detected during planning or inside the Chapter Wizard show **Quick Add** and **Dismiss** actions persisted in `.quillbot/ignored-entities.json`.
 - **Global Search & Quick Open (`Ctrl+P`):** The centered TopBar search bar searches **files, `Characters`/`Locations` entries, exact text lines**, and **zero-token local Hybrid RAG** (Ollama + LanceDB Vector/BM25 RRF + ONNX CrossEncoder reranker), with `All / Files / Content / RAG` filter chips, an `Include Exports & Archives` toggle, optional **Smart Rewrite** (20B LLM query improver), and direct line/beat/entity jump on click.
 - **Context-Aware Chat Composer:** Toggle `Active: <file>`, auto-attach editor text selections (`Sel L10-L22`), `@mention` chapter/plan files (`project/chapter-XX/(chapter|plan).(md|txt)`), or type `/` for instant command autocomplete.
 - **Session Management:** Create `/new` sessions (auto-archived to RAG-indexed Markdown), `/archive`, or `/load` past brainstorming sessions from the header dropdown.
@@ -290,7 +295,7 @@ quillbot --version | --help       # Print version or CLI usage
 | Command | Syntax | Purpose |
 | :--- | :--- | :--- |
 | `/init` | `/init [synopsis]` | Seed `story-bible/` canon files from a synopsis |
-| `/bible` | `/bible [query \| save \| create \| edit \| list]` | Query or manage Story Bible lore |
+| `/bible` | `/bible [query \| save \| create \| edit \| delete \| list]` | Query or manage Story Bible lore (with opt-in add/delete ripple) |
 | `/plan` | `/plan [chapter] [beat \| add] [guidance]` | Plan full chapter, revise one beat, or add a beat |
 | `/write` | `/write [chapter] [beat] [notes]` | Draft or edit prose beat-by-beat (`Full Beat`, `Step-by-Step`, or `Skeleton First`) with Continuity Critic |
 | `/butterfly` | `/butterfly [chapter] [beat] [plan]` | Run Butterfly Engine outward-ripple continuity audit across `.condensed/` beats |
@@ -317,6 +322,9 @@ my-novel/
 │   ├── instructions.md         # Global POV, tense, and AI-enhanced style guide
 │   ├── author-taste.md         # [Tier 4] Learned Writing & Planning Taste + exact edit diffs
 │   ├── state.json              # File SHA-256 hashes, active chapter/beat, daily usage
+│   ├── ignored-entities.json   # Dismissed missing character/location Quick-Add hints
+│   ├── bible-graph-layout.json # Saved Story Bible Graph node positions
+│   ├── memory-layout.json      # Saved Memory Graph node positions
 │   ├── backups/                # Automatic timestamped backups
 │   └── index/                  # Local LanceDB vector & BM25 tables
 ├── story-bible/                # [Tier 1] characters.md, locations.md, world-and-lore.md, plot-overview.md, references/
@@ -341,13 +349,14 @@ my-novel/
 
 ### NPM Scripts
 ```bash
-npm start       # Launch CLI REPL
-npm run ui      # Launch built Web IDE server
-npm run ui:dev  # Concurrent backend + Vite HMR dev server (port 5173)
-npm run ui:install# Install Web IDE frontend dependencies (`web/node_modules`)
-npm run ui:build# Type-check & build `web/dist/`
-npm run setup   # One-step install (backend + Web IDE) and frontend build
-npm test        # Run all 38 Node test files (249 tests, 30s per-test timeout)
+npm start           # Launch CLI REPL
+npm run ui          # Launch built Web IDE server
+npm run ui:dev      # Concurrent backend + Vite HMR dev server (port 5173)
+npm run ui:install  # Install Web IDE frontend dependencies (`web/node_modules`)
+npm run ui:build    # Type-check & build `web/dist/`
+npm run desktop:build # Build Web IDE + package Windows NSIS & portable installers (`dist/`)
+npm run setup       # One-step install (backend + Web IDE) and frontend build
+npm test            # Run all 43 Node test files (278 tests, 30s per-test timeout)
 ```
 
 ### Common Troubleshooting

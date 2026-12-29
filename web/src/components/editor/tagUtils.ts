@@ -93,8 +93,8 @@ export function matchInlineTagsInLine(text: string): InlineTagMatch[] {
     out.push({ raw: m[0], start, end, ...parsePayload(m[1]) });
   }
 
-  // 3. Single-word entity tags: @Varun or @Varun#12 (ignoring email domains)
-  const wordRe = /(?<![A-Za-z0-9._%+-])@([A-Za-z0-9\u00C0-\u024F_-]+)(?:#(\d{1,5}))?(?![A-Za-z0-9_-]*\.[A-Za-z]{2,})/g;
+  // 3. Single-word entity tags: @Varun or @Varun#12 (ignoring email domains, full Unicode letters)
+  const wordRe = /(?<![A-Za-z0-9._%+-])@([\p{L}\p{N}_-]+)(?:#(\d{1,5}))?(?![A-Za-z0-9_-]*\.[A-Za-z]{2,})/gu;
   while ((m = wordRe.exec(text)) !== null) {
     if (/^\d+$/.test(m[1])) continue;
     const start = m.index;

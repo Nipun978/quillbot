@@ -384,7 +384,9 @@ export async function auditChapterBeatOnDemand({
     embedder,
     vectorStore,
     reranker,
-    isPaid
+    isPaid,
+    cwd,
+    config
   });
 
   const { storySoFar, previousChapterSummary } = await loadStoryContextForChapter({ currentChapterNum: chapterNum, cwd });

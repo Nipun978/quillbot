@@ -333,4 +333,72 @@ describe('v36: Inline @/# tags, Memory Graph (Characters + Locations), RAG expan
     assert.ok(epPatch);
     assert.ok(epPatch.after.includes('@[Young Man (Protagonist)]'));
   });
+
+  it('9. Audit fixes: offline at_tag propose (no groqClient), @tag dialogue parsing, clean Pattern B relation labels, and ambiguous heading safety', async () => {
+    // 9a. Pattern B clean edge label when listing two @tags with "and"
+    const graph = buildStoryBibleGraph([
+      {
+        filePath: 'story-bible/characters.md',
+        content: '# Characters\n\n## Young Man\n- **Relationships:** Meets @[Elderly Passenger] and @[Deceased Wife].\n\n## Elderly Passenger\n- **Role:** Friend.\n\n## Deceased Wife\n- **Role:** Memory.\n'
+      }
+    ]);
+    const wifeEdge = graph.edges.find((e) => e.source === 'char-young-man' && e.target === 'char-deceased-wife');
+    assert.ok(wifeEdge);
+    assert.ok(!wifeEdge.relation.includes('@['), `Edge label leaked raw tag: ${wifeEdge.relation}`);
+
+    // 9b. Ambiguous heading substring must not silently jump to the wrong heading
+    const idx = buildEntityTagIndex([
+      {
+        filePath: 'story-bible/characters.md',
+        content: '# Characters\n\n## Young Man\n- **Role:** A.\n\n## Old Man\n- **Role:** B.\n'
+      }
+    ]);
+    const amb = idx.resolveTag('@story-bible/characters.md/Man');
+    assert.equal(amb.kind, 'file'); // falls back to file, NOT silently picking Old Man/Young Man
+
+    // 9c. planParser & plan/critic parse inline @tag dialogue turns cleanly
+    const { parseBeatsFromPlan } = await import('../src/parsers/planParser.js');
+    const { runDeterministicPlanChecks } = await import('../src/workflows/plan/critic.js');
+    const beatMd = `### Beat 1: Greeting\n- **Characters:** @Varun, @Mira\n- **Setting:** @[Harbor Gate]\n- **Beat Outline:**\n1. @Varun to @Mira (softly): "Stay close."\n`;
+    const parsed = parseBeatsFromPlan(beatMd)[0];
+    assert.equal(parsed.dialogueTags.length, 1);
+    assert.equal(parsed.dialogueTags[0].speaker, 'Varun');
+    assert.equal(parsed.dialogueTags[0].listener, 'Mira');
+    const detCheck = runDeterministicPlanChecks({
+      beatPlanMarkdown: beatMd,
+      knownCharacterNames: new Set(['varun', 'mira'])
+    });
+    assert.equal(detCheck.checklist.dialogueTagged, true);
+
+    // 9d. /api/bible/ripple/propose in at_tag mode works even when groqClient is null (0 tokens)
+    const cwd = await makeDir();
+    await fs.mkdir(path.join(cwd, 'story-bible'), { recursive: true });
+    await fs.writeFile(
+      path.join(cwd, 'story-bible', 'characters.md'),
+      '# Characters\n\n## Varun\n- **Relationships:** Trusts Mira.\n\n## Mira\n- **Role:** Student.\n',
+      'utf8'
+    );
+    const cfg = getDefaultConfig();
+    cfg.apiTier = 'free';
+    await saveConfig(cfg, cwd);
+    const { server, close } = await createIdeServer({
+      cwd,
+      port: 0,
+      groqClient: null,
+      vectorStore: null,
+      embedder: null,
+      reranker: null
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const propRes = await makeHttpRequest(server, 'POST', '/api/bible/ripple/propose', {
+        mode: 'at_tag',
+        targetFilePath: 'story-bible/characters.md'
+      });
+      assert.equal(propRes.status, 200);
+      assert.ok(propRes.json.validPatches.some((p) => p.after.includes('@Mira')));
+    } finally {
+      await close();
+    }
+  });
 });

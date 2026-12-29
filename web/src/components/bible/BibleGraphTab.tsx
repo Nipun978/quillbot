@@ -32,6 +32,7 @@ import {
   X
 } from 'lucide-react';
 import { DiffLinePreview } from '../editor/DiffLinePreview';
+import { TagText } from '../common/TagText';
 import type {
   BibleEntityKind,
   BibleRipplePatch,
@@ -121,7 +122,7 @@ function BibleEntityNode({ data, selected }: NodeProps) {
       </div>
       {node.summary && (
         <div className="text-[10px] mt-1 line-clamp-2 leading-snug" style={{ color: 'var(--text-secondary)' }}>
-          {node.summary}
+          <TagText text={node.summary} currentFilePath={node.filePath} />
         </div>
       )}
       <div className="flex items-center justify-between text-[9px] mt-1.5" style={{ color: 'var(--text-muted)' }}>

@@ -2,8 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
   BIBLE_RIPPLE_PATCH_SYSTEM_PROMPT,
-  BIBLE_DELETE_RIPPLE_PATCH_SYSTEM_PROMPT,
-  BIBLE_AT_TAG_MIGRATE_SYSTEM_PROMPT
+  BIBLE_DELETE_RIPPLE_PATCH_SYSTEM_PROMPT
 } from '../../llm/prompts.js';
 import { createBackup } from '../../config/backupManager.js';
 import { syncAllFiles, isIntendedFreeTierFile } from '../../rag/fileSync.js';
@@ -19,7 +18,6 @@ import {
 import {
   extractInlineTags,
   extractLegacyWikiLinks,
-  hasLegacyOkfBoilerplate,
   normalizeLookupKey,
   buildEntityTagIndex,
   buildDeterministicAtTagMigrationPatches,
@@ -546,28 +544,6 @@ function buildDeterministicDeleteLinkPatches(content = '', needles = [], { delet
   return patches;
 }
 
-function buildDeterministicRemoveLegacyBoilerplatePatches(content = '') {
-  const patches = [];
-  const sections = parseBibleSections(content);
-  for (const sec of sections) {
-    if (sec.level < 2) continue;
-    const lines = sec.rawBlock.split(/\r?\n/);
-    for (const line of lines) {
-      const t = line.trim();
-      if (/^(?:[-*]\s*)?\*\*OKF:\*\*/i.test(t) || /^(?:[-*]\s*)?\*\*Links:\*\*/i.test(t) || /^\s*[-*]\s*\[\[[^\]\n]+\]\]\s*$/.test(line)) {
-        patches.push({
-          targetHeading: sec.heading,
-          operation: 'remove_line',
-          before: line,
-          after: '',
-          rationale: 'Removes legacy OKF / wiki-link boilerplate line.'
-        });
-      }
-    }
-  }
-  return patches;
-}
-
 /**
  * Stage 2 (1 sequential 20B call for ONE target file):
  * Supports mode: 'add' | 'delete' | 'at_tag'.
@@ -937,7 +913,8 @@ export async function runInteractiveBibleDeleteRippleWorkflow({
   triggerName = '',
   triggerContent = '',
   deletedId = '',
-  deletedAliases = []
+  deletedAliases = [],
+  deletedLineRange = null
 } = {}) {
   if (!activeUi?.isInteractive || typeof activeUi.select !== 'function' || !triggerName?.trim()) {
     return { skipped: true, appliedFiles: [], skippedFiles: [], chapterWarnings: [] };
@@ -953,6 +930,7 @@ export async function runInteractiveBibleDeleteRippleWorkflow({
     entityContent: triggerContent,
     deletedId,
     deletedAliases,
+    deletedLineRange,
     vectorStore,
     embedder,
     reranker
@@ -1001,6 +979,7 @@ export async function runInteractiveBibleDeleteRippleWorkflow({
         triggerContent,
         deletedId,
         deletedAliases,
+        deletedLineRange,
         targetFilePath: candidate.filePath,
         matchedSections: candidate.matchedSections,
         activeUi,

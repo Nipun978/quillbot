@@ -613,7 +613,9 @@ export async function runEditSingleBeatPlanWorkflow({
       embedder,
       vectorStore,
       reranker,
-      isPaid
+      isPaid,
+      cwd,
+      config
     });
     const tasteCtx = await retrieveAuthorTasteContext({
       queryText: searchQuery,
@@ -1501,7 +1503,9 @@ export async function runPlanChapterWorkflow({
     embedder,
     vectorStore,
     reranker,
-    isPaid
+    isPaid,
+    cwd,
+    config
   });
   const chapterTasteCtx = await retrieveAuthorTasteContext({
     queryText: searchQuery,
@@ -1742,7 +1746,9 @@ Draft the Chapter Title, Chapter Summary (1-2 paragraphs), and Chapter Instructi
           reranker,
           topKBible: 5,
           topKSupp: 0,
-          isPaid
+          isPaid,
+          cwd,
+          config
         });
         if (beatRag.tier1.length > 0) {
           const seenIds = new Set(beatRag.tier1.map((c) => c.id));

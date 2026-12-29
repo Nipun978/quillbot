@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -39,7 +39,8 @@ import type {
   TagSuggestion,
   ThemeMode
 } from '../../types/ide';
-import { isManuscriptChapterPath, isTagKnown, matchInlineTagsInLine } from './tagUtils';
+import { isManuscriptChapterPath } from './tagUtils';
+import { buildTagMarkdownComponents } from '../common/TagText';
 import { BeatBar } from './BeatBar';
 import { CodeMirrorEditor, type CodeMirrorEditorHandle } from './CodeMirrorEditor';
 import { DiffMergeView } from './DiffMergeView';
@@ -52,99 +53,6 @@ import { BibleGraphTab } from '../bible/BibleGraphTab';
 export function isMarkdownFilePath(filePath = ''): boolean {
   const withoutHash = String(filePath || '').trim().split('#')[0];
   return /\.(md|markdown)$/i.test(withoutHash);
-}
-
-function isSafeMarkdownHref(href?: string): boolean {
-  if (!href) return false;
-  const raw = href.trim();
-  if (!raw) return false;
-  if (raw.startsWith('#') || raw.startsWith('/') || raw.startsWith('./') || raw.startsWith('../')) {
-    return true;
-  }
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'mailto:';
-  } catch {
-    return !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw);
-  }
-}
-
-function renderTextWithTagPills(
-  text: string,
-  onOpenTag?: (rawTag: string) => void,
-  knownTagKeys?: ReadonlySet<string>
-): ReactNode {
-  if (!onOpenTag || !text) return text;
-  const tags = matchInlineTagsInLine(text);
-  if (tags.length === 0) return text;
-  const nodes: ReactNode[] = [];
-  let cursor = 0;
-  tags.forEach((tag, idx) => {
-    if (tag.start > cursor) {
-      nodes.push(text.slice(cursor, tag.start));
-    }
-    const known = isTagKnown(tag, knownTagKeys);
-    const modifier = !known
-      ? ' cm-live-tag-pill--missing'
-      : (tag.kind !== 'entity' ? ` cm-live-tag-pill--${tag.kind}` : '');
-    nodes.push(
-      <button
-        key={`${tag.raw}-${tag.start}-${idx}`}
-        type="button"
-        onClick={() => onOpenTag(tag.raw)}
-        title={known ? `Open ${tag.raw}` : `Unresolved tag (${tag.raw}) — not found in Story Bible`}
-        className={`cm-live-tag-pill${modifier}`}
-      >
-        {tag.kind === 'entity' ? `@${tag.displayLabel}` : tag.displayLabel}
-      </button>
-    );
-    cursor = tag.end;
-  });
-  if (cursor < text.length) {
-    nodes.push(text.slice(cursor));
-  }
-  return nodes;
-}
-
-function decorateChildrenWithTagPills(
-  children: ReactNode,
-  onOpenTag?: (rawTag: string) => void,
-  knownTagKeys?: ReadonlySet<string>
-): ReactNode {
-  if (!onOpenTag) return children;
-  if (typeof children === 'string') return renderTextWithTagPills(children, onOpenTag, knownTagKeys);
-  if (Array.isArray(children)) {
-    return children.map((child, i) =>
-      typeof child === 'string'
-        ? <Fragment key={i}>{renderTextWithTagPills(child, onOpenTag, knownTagKeys)}</Fragment>
-        : child
-    );
-  }
-  return children;
-}
-
-function buildMarkdownComponents(
-  onOpenTag?: (rawTag: string) => void,
-  knownTagKeys?: ReadonlySet<string>
-) {
-  return {
-    a: ({ href, children, ...rest }: any) => {
-      if (!isSafeMarkdownHref(href)) {
-        return <span>{children}</span>;
-      }
-      return (
-        <a href={href} target="_blank" rel="noopener noreferrer" {...rest}>
-          {children}
-        </a>
-      );
-    },
-    p: ({ children, ...rest }: any) => <p {...rest}>{decorateChildrenWithTagPills(children, onOpenTag, knownTagKeys)}</p>,
-    li: ({ children, ...rest }: any) => <li {...rest}>{decorateChildrenWithTagPills(children, onOpenTag, knownTagKeys)}</li>,
-    td: ({ children, ...rest }: any) => <td {...rest}>{decorateChildrenWithTagPills(children, onOpenTag, knownTagKeys)}</td>,
-    h2: ({ children, ...rest }: any) => <h2 {...rest}>{decorateChildrenWithTagPills(children, onOpenTag, knownTagKeys)}</h2>,
-    h3: ({ children, ...rest }: any) => <h3 {...rest}>{decorateChildrenWithTagPills(children, onOpenTag, knownTagKeys)}</h3>,
-    blockquote: ({ children, ...rest }: any) => <blockquote {...rest}>{decorateChildrenWithTagPills(children, onOpenTag, knownTagKeys)}</blockquote>
-  };
 }
 
 interface EditorPaneProps {
@@ -296,11 +204,12 @@ export function EditorPane({
   const activeTabPath = activeTab?.path || '';
   const previewMarkdownComponents = useMemo(
     () =>
-      buildMarkdownComponents(
+      buildTagMarkdownComponents(
         onOpenTag && activeTabPath && !isManuscriptChapterPath(activeTabPath)
           ? (rawTag: string) => onOpenTag(rawTag, activeTabPath)
           : undefined,
-        knownTagKeys
+        knownTagKeys,
+        { enabled: Boolean(onOpenTag && activeTabPath && !isManuscriptChapterPath(activeTabPath)) }
       ),
     [onOpenTag, activeTabPath, knownTagKeys]
   );

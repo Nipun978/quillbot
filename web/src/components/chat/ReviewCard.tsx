@@ -15,6 +15,8 @@ import {
 } from 'lucide-react';
 import type { ReviewRequestData } from '../../types/ide';
 import { DiffLinePreview } from '../editor/DiffLinePreview';
+import { isManuscriptChapterPath } from '../editor/tagUtils';
+import { useTagMarkdownComponents } from '../common/TagText';
 
 interface ReviewCardProps {
   review: ReviewRequestData;
@@ -57,6 +59,10 @@ export function ReviewCard({
   }, [countdown > 0]);
 
   const activeContent = editedDraftOverride ?? review.draftContent;
+  const tagMarkdownComponents = useTagMarkdownComponents(
+    review.targetPath,
+    !isManuscriptChapterPath(review.targetPath || '')
+  );
   const issues = review.criticIssues || [];
   const checklist = review.criticChecklist;
   const cooldownBlocked = !review.isPaid && countdown > 0;
@@ -201,7 +207,7 @@ export function ReviewCard({
         className="rounded border p-2.5 max-h-48 overflow-y-auto quill-markdown text-xs"
         style={{ background: 'var(--bg-panel)', borderColor: 'var(--border)' }}
       >
-        <ReactMarkdown remarkPlugins={[remarkGfm]}>{activeContent}</ReactMarkdown>
+        <ReactMarkdown remarkPlugins={[remarkGfm]} components={tagMarkdownComponents}>{activeContent}</ReactMarkdown>
       </div>
 
       {/* Free-Tier Cooldown Banner */}

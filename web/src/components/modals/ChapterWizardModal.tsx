@@ -23,6 +23,7 @@ import {
   X
 } from 'lucide-react';
 import type { BibleEntityKind, ChapterWizardState, MissingBibleEntity, WizardBeatState } from '../../types/ide';
+import { TagText, useTagMarkdownComponents } from '../common/TagText';
 
 interface ChapterWizardModalProps {
   state: ChapterWizardState;
@@ -103,6 +104,8 @@ export function ChapterWizardModal({
   const [clarifyAnswers, setClarifyAnswers] = useState<Record<string, string>>({});
   const [editingPlanBeats, setEditingPlanBeats] = useState<Record<number, boolean>>({});
   const [editingFoundation, setEditingFoundation] = useState(false);
+  const planFilePath = `project/chapter-${String(state.chapterNum).padStart(2, '0')}/plan.md`;
+  const tagMarkdownComponents = useTagMarkdownComponents(planFilePath, true);
   const [planFeedbackMap, setPlanFeedbackMap] = useState<Record<number, string>>({});
 
   const [writeDraftBuffers, setWriteDraftBuffers] = useState<Record<number, string>>({});
@@ -551,7 +554,7 @@ export function ChapterWizardModal({
                   />
                 ) : (
                   <div className="prose-preview text-xs max-w-none">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                    <ReactMarkdown remarkPlugins={[remarkGfm]} components={tagMarkdownComponents}>
                       {state.foundation.draft || `# Chapter ${state.chapterNum}: ${state.chapterTitle || 'Untitled'}`}
                     </ReactMarkdown>
                   </div>
@@ -646,7 +649,9 @@ export function ChapterWizardModal({
                           />
                         ) : (
                           <div className="prose-preview text-xs max-w-none">
-                            <ReactMarkdown remarkPlugins={[remarkGfm]}>{b.planDraft}</ReactMarkdown>
+                            <ReactMarkdown remarkPlugins={[remarkGfm]} components={tagMarkdownComponents}>
+                              {b.planDraft}
+                            </ReactMarkdown>
                           </div>
                         )}
 
@@ -656,7 +661,7 @@ export function ChapterWizardModal({
                             style={{ background: 'var(--warn-bg)', borderColor: 'var(--warn-border)', color: 'var(--warn-text)' }}
                           >
                             {critic!.issues.map((iss, idx) => (
-                              <div key={idx}>• {iss.description}</div>
+                              <div key={idx}>• <TagText text={iss.description} currentFilePath={planFilePath} /></div>
                             ))}
                             <button
                               type="button"

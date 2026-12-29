@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { useTagMarkdownComponents } from '../common/TagText';
 import {
   Activity,
   Archive,
@@ -209,6 +210,7 @@ export function ChatSidebar({
   onLoadSession,
   onOpenExport
 }: ChatSidebarProps) {
+  const tagMarkdownComponents = useTagMarkdownComponents(undefined, true);
   const [inputText, setInputText] = useState('');
   const [includeActiveFile, setIncludeActiveFile] = useState(false);
   const [includeSelection, setIncludeSelection] = useState(true);
@@ -566,7 +568,7 @@ export function ChatSidebar({
                     : { background: 'var(--bg-elevated)', borderColor: 'var(--border)', color: 'var(--text-secondary)' };
             return (
               <div key={item.id} className="rounded-md border px-2.5 py-1.5 text-[11px] quill-markdown" style={logStyle}>
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>{item.content}</ReactMarkdown>
+                <ReactMarkdown remarkPlugins={[remarkGfm]} components={tagMarkdownComponents}>{item.content}</ReactMarkdown>
               </div>
             );
           }
@@ -591,7 +593,7 @@ export function ChatSidebar({
               )}
 
               <div className="quill-markdown">
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>{item.content || ' '}</ReactMarkdown>
+                <ReactMarkdown remarkPlugins={[remarkGfm]} components={tagMarkdownComponents}>{item.content || ' '}</ReactMarkdown>
               </div>
 
               {item.citations && item.citations.length > 0 && (

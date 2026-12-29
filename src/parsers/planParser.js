@@ -127,7 +127,7 @@ export function parseBeatsFromPlan(planContent) {
     const bracketMidRegex = /\[([\p{L}][\p{L}\p{N}_'.-]*(?:[ \t]+[\p{L}\p{N}_'.-]+){0,4})[ \t]+to[ \t]+([\p{L}][\p{L}\p{N}_'.-]*(?:[ \t]+[\p{L}\p{N}_'.-]+){0,4})(?:[ \t]*\(([^)\n]+)\))?\]:[ \t]*(?:"([^"\n]+)"|“([^”\n]+)”|'([^'\n]+)')/giu;
     const dialogueTags = [];
     for (const rawLine of outline.split(/\r?\n/)) {
-      const cleanedLine = rawLine.trim().replace(/^(?:\d+\.\s+|[-*]\s+)/, '');
+      const cleanedLine = stripInlineTagSyntax(rawLine.trim().replace(/^(?:\d+\.\s+|[-*]\s+)/, ''));
       if (!cleanedLine) continue;
       const lineMatch = cleanedLine.match(dialogueRegex);
       if (lineMatch) {

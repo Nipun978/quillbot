@@ -300,14 +300,25 @@ function decorateInlineMarkdown(
   }
 
   // Inline Obsidian-style @entity, @file/Heading#line, and #line clickable pills
+  // Track only code and markdown-link ranges (NOT bold/italic marks) so **@Varun** renders a bold clickable pill!
   const tagCfg = view.state.facet(tagClickFacet);
   if (tagCfg.enabled) {
+    const tagSkipRanges: Array<[number, number]> = [];
+    const codeRe = /`[^`\n]+`/g;
+    let cm: RegExpExecArray | null;
+    while ((cm = codeRe.exec(text)) !== null) {
+      tagSkipRanges.push([lineFrom + cm.index, lineFrom + cm.index + cm[0].length]);
+    }
+    const mdLinkRe = /\[[^\]]+\]\([^)\s]+\)/g;
+    let mlm: RegExpExecArray | null;
+    while ((mlm = mdLinkRe.exec(text)) !== null) {
+      tagSkipRanges.push([lineFrom + mlm.index, lineFrom + mlm.index + mlm[0].length]);
+    }
     const inlineTags = matchInlineTagsInLine(text);
     for (const tag of inlineTags) {
       const start = lineFrom + tag.start;
       const end = lineFrom + tag.end;
-      if (overlapsOccupied(start, end)) continue;
-      occupied.push([start, end]);
+      if (tagSkipRanges.some(([a, b]) => start < b && end > a)) continue;
       if (!selectionOverlaps(view, start, end)) {
         const known = isTagKnown(tag, tagCfg.knownTagKeys);
         out.push(

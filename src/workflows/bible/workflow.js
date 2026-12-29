@@ -1384,7 +1384,8 @@ export async function handleBibleDelete({
     triggerName: delRes.deletedName,
     triggerContent: targetEntry.rawBlock,
     deletedId: meta.id || '',
-    deletedAliases: meta.aliases || []
+    deletedAliases: meta.aliases || [],
+    deletedLineRange: delRes.deletedLineRange || null
   });
 
   return {
