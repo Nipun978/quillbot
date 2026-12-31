@@ -1,5 +1,3 @@
-import fs from 'node:fs/promises';
-import path from 'node:path';
 import { confirm } from '@inquirer/prompts';
 import chalk from 'chalk';
 import {
@@ -46,8 +44,8 @@ export async function main() {
   await vectorStore.init();
   const reranker = new CrossEncoderReranker(config);
 
-  // 4. Initialize Groq Client
-  const groqClient = new GroqClient(config);
+  // 4. Initialize Multi-Provider LLM Client
+  const groqClient = new GroqClient(config, cwd);
 
   // 5. Initialize Conversation Manager
   const conversationMgr = new ConversationManager({ cwd, groqClient, config });

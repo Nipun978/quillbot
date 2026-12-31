@@ -98,6 +98,9 @@ export async function checkDependencies({
   embeddingModel = 'embeddinggemma',
   rerankerModel = 'Xenova/ms-marco-MiniLM-L-6-v2',
   groqApiKey = '',
+  hasAnyProviderKey = false,
+  probeModel = '',
+  groqBaseUrl = '',
   probeGroq = false,
   findBinaryFn = findOllamaBinary,
   probeOllamaFn = probeOllama,
@@ -145,12 +148,17 @@ export async function checkDependencies({
   // 4. Local ONNX reranker cache
   const rerankerCached = await rerankerCachedFn(rerankerModel);
 
-  // 5. Groq API Key
+  // 5. LLM Provider Key(s) / Groq API Key
   const hasGroqKey = Boolean(String(groqApiKey || '').trim());
+  const llmConfigured = hasGroqKey || Boolean(hasAnyProviderKey);
   let groqProbe = null;
   if (hasGroqKey && probeGroq) {
     try {
-      groqProbe = await probeGroqFn({ apiKey: groqApiKey.trim() });
+      groqProbe = await probeGroqFn({
+        apiKey: groqApiKey.trim(),
+        ...(probeModel ? { model: probeModel } : {}),
+        ...(groqBaseUrl ? { baseUrl: groqBaseUrl } : {})
+      });
     } catch (err) {
       groqProbe = { valid: false, error: err?.message || 'Probe failed' };
     }
@@ -158,7 +166,7 @@ export async function checkDependencies({
 
   const ollamaInstalled = isLocal ? Boolean(binaryPath || serviceRunning) : true;
   const ragReady = Boolean(lancedbOk && serviceRunning && embeddingModelReady);
-  const allReady = Boolean(lancedbOk && serviceRunning && embeddingModelReady && rerankerCached && hasGroqKey);
+  const allReady = Boolean(lancedbOk && serviceRunning && embeddingModelReady && rerankerCached && llmConfigured);
 
   return {
     checkedAt: new Date().toISOString(),
@@ -242,13 +250,32 @@ function downloadFileWithProgress(url, destPath, onProgress = null, redirectDept
     return Promise.reject(new Error(`Refusing non-HTTPS installer download URL: ${url}`));
   }
 
+  const ALLOWED_DOWNLOAD_HOSTS = new Set([
+    'ollama.com',
+    'www.ollama.com',
+    'github.com',
+    'objects.githubusercontent.com',
+    'release-assets.githubusercontent.com'
+  ]);
+  if (!ALLOWED_DOWNLOAD_HOSTS.has(parsedUrl.hostname.toLowerCase())) {
+    return Promise.reject(new Error(`Refusing installer download from untrusted host: ${parsedUrl.hostname}`));
+  }
+
   return new Promise((resolve, reject) => {
     let settled = false;
+    let activeFileStream = null;
     const fail = (err) => {
       if (settled) return;
       settled = true;
-      try { fsSync.unlinkSync(destPath); } catch {}
-      reject(err);
+      const cleanup = () => {
+        try { fsSync.unlinkSync(destPath); } catch {}
+        reject(err);
+      };
+      if (activeFileStream) {
+        activeFileStream.close(cleanup);
+      } else {
+        cleanup();
+      }
     };
 
     const req = https.get(parsedUrl, (res) => {
@@ -276,6 +303,7 @@ function downloadFileWithProgress(url, destPath, onProgress = null, redirectDept
       const total = Number(res.headers['content-length'] || 0);
       let downloaded = 0;
       const fileStream = fsSync.createWriteStream(destPath);
+      activeFileStream = fileStream;
 
       res.on('error', fail);
       res.on('data', (chunk) => {
@@ -368,7 +396,7 @@ export async function installAndStartOllama({
         );
       } catch (wingetErr) {
         throw new Error(
-          `Could not auto-install Ollama (${downloadOrInstallErr?.message || wingetErr?.message}). Please install manually from https://ollama.com.`
+          `Could not auto-install Ollama (installer: ${downloadOrInstallErr?.message || 'unknown'}; winget: ${wingetErr?.message || 'unknown'}). Please install manually from https://ollama.com.`
         );
       }
     } finally {
@@ -441,6 +469,29 @@ export async function pullOllamaModelStreaming({
   const decoder = new TextDecoder();
   let buffer = '';
 
+  const parseAndHandleLine = (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let evt;
+    try {
+      evt = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    if (evt.error) {
+      throw new Error(evt.error);
+    }
+    const total = Number(evt.total || 0);
+    const completed = Number(evt.completed || 0);
+    const percent = total > 0 ? Math.min(99, Math.round((completed / total) * 100)) : undefined;
+    onProgress?.({
+      step: 'ollama-model',
+      status: 'running',
+      percent,
+      message: evt.status ? `${evt.status}${percent !== undefined ? ` (${percent}%)` : ''}` : `Pulling '${model}'...`
+    });
+  };
+
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -448,28 +499,11 @@ export async function pullOllamaModelStreaming({
     const lines = buffer.split('\n');
     buffer = lines.pop() || '';
     for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        const evt = JSON.parse(trimmed);
-        if (evt.error) {
-          throw new Error(evt.error);
-        }
-        const total = Number(evt.total || 0);
-        const completed = Number(evt.completed || 0);
-        const percent = total > 0 ? Math.min(99, Math.round((completed / total) * 100)) : undefined;
-        onProgress?.({
-          step: 'ollama-model',
-          status: 'running',
-          percent,
-          message: evt.status ? `${evt.status}${percent !== undefined ? ` (${percent}%)` : ''}` : `Pulling '${model}'...`
-        });
-      } catch (parseErr) {
-        if (parseErr.message && !parseErr.message.includes('JSON')) {
-          throw parseErr;
-        }
-      }
+      parseAndHandleLine(line);
     }
+  }
+  if (buffer.trim()) {
+    parseAndHandleLine(buffer);
   }
 
   onProgress?.({

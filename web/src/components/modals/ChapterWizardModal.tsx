@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -104,6 +104,10 @@ export function ChapterWizardModal({
   const [clarifyAnswers, setClarifyAnswers] = useState<Record<string, string>>({});
   const [editingPlanBeats, setEditingPlanBeats] = useState<Record<number, boolean>>({});
   const [editingFoundation, setEditingFoundation] = useState(false);
+  const [foundationDraftBuffer, setFoundationDraftBuffer] = useState(state.foundation.draft || '');
+  const [beatPlanDraftBuffers, setBeatPlanDraftBuffers] = useState<Record<number, string>>({});
+  const foundationSaveTimerRef = useRef<number | null>(null);
+  const beatPlanSaveTimersRef = useRef<Record<number, number>>({});
   const planFilePath = `project/chapter-${String(state.chapterNum).padStart(2, '0')}/plan.md`;
   const tagMarkdownComponents = useTagMarkdownComponents(planFilePath, true);
   const [planFeedbackMap, setPlanFeedbackMap] = useState<Record<number, string>>({});
@@ -146,6 +150,53 @@ export function ChapterWizardModal({
   const activeWriteBeat: WizardBeatState | null = useMemo(() => {
     return state.beats.find((b) => b.num === state.activeWriteBeatNum) || state.beats[0] || null;
   }, [state.beats, state.activeWriteBeatNum]);
+
+  useEffect(() => {
+    if (!editingFoundation) {
+      setFoundationDraftBuffer(state.foundation.draft || '');
+    }
+  }, [state.foundation.draft, editingFoundation]);
+
+  useEffect(() => {
+    setBeatPlanDraftBuffers((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const b of state.beats) {
+        if (!editingPlanBeats[b.num] && next[b.num] !== (b.planDraft || '')) {
+          next[b.num] = b.planDraft || '';
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [state.beats, editingPlanBeats]);
+
+  useEffect(() => {
+    return () => {
+      if (foundationSaveTimerRef.current) window.clearTimeout(foundationSaveTimerRef.current);
+      for (const t of Object.values(beatPlanSaveTimersRef.current) as number[]) {
+        window.clearTimeout(t);
+      }
+    };
+  }, []);
+
+  const queueFoundationDraftSave = (content: string) => {
+    setFoundationDraftBuffer(content);
+    if (foundationSaveTimerRef.current) window.clearTimeout(foundationSaveTimerRef.current);
+    foundationSaveTimerRef.current = window.setTimeout(() => {
+      onUpdateFoundationDraft({ content });
+      foundationSaveTimerRef.current = null;
+    }, 450);
+  };
+
+  const queueBeatPlanDraftSave = (beatNum: number, content: string) => {
+    setBeatPlanDraftBuffers((prev) => ({ ...prev, [beatNum]: content }));
+    if (beatPlanSaveTimersRef.current[beatNum]) window.clearTimeout(beatPlanSaveTimersRef.current[beatNum]);
+    beatPlanSaveTimersRef.current[beatNum] = window.setTimeout(() => {
+      onUpdateBeatPlanDraft({ beatNum, content });
+      delete beatPlanSaveTimersRef.current[beatNum];
+    }, 450);
+  };
 
   // Seed/refresh per-beat local buffers whenever backend drafts arrive or reset (e.g. after Retry/Regenerate)
   useEffect(() => {
@@ -547,8 +598,15 @@ export function ChapterWizardModal({
                 ) : editingFoundation ? (
                   <textarea
                     rows={6}
-                    value={state.foundation.draft}
-                    onChange={(e) => onUpdateFoundationDraft({ content: e.target.value })}
+                    value={foundationDraftBuffer}
+                    onChange={(e) => queueFoundationDraftSave(e.target.value)}
+                    onBlur={() => {
+                      if (foundationSaveTimerRef.current) {
+                        window.clearTimeout(foundationSaveTimerRef.current);
+                        foundationSaveTimerRef.current = null;
+                        onUpdateFoundationDraft({ content: foundationDraftBuffer });
+                      }
+                    }}
                     className="w-full px-2.5 py-2 rounded-lg border font-mono text-xs outline-none resize-y"
                     style={{ background: 'var(--bg-input)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
                   />
@@ -642,8 +700,15 @@ export function ChapterWizardModal({
                         {isEditing ? (
                           <textarea
                             rows={8}
-                            value={b.planDraft}
-                            onChange={(e) => onUpdateBeatPlanDraft({ beatNum: b.num, content: e.target.value })}
+                            value={beatPlanDraftBuffers[b.num] ?? b.planDraft}
+                            onChange={(e) => queueBeatPlanDraftSave(b.num, e.target.value)}
+                            onBlur={() => {
+                              if (beatPlanSaveTimersRef.current[b.num]) {
+                                window.clearTimeout(beatPlanSaveTimersRef.current[b.num]);
+                                delete beatPlanSaveTimersRef.current[b.num];
+                                onUpdateBeatPlanDraft({ beatNum: b.num, content: beatPlanDraftBuffers[b.num] ?? b.planDraft });
+                              }
+                            }}
                             className="w-full px-2.5 py-2 rounded-lg border font-mono text-xs outline-none resize-y"
                             style={{ background: 'var(--bg-input)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
                           />

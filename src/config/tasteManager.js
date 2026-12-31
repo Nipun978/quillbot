@@ -6,6 +6,7 @@ import {
 } from '../llm/prompts.js';
 import { truncateAtSentenceBoundary } from './configManager.js';
 import { syncAllFiles } from '../rag/fileSync.js';
+import { isPaidTier } from '../llm/tierPolicy.js';
 
 export const AUTHOR_TASTE_REL_PATH = '.quillbot/author-taste.md';
 export const TASTE_UNDO_REL_PATH = '.quillbot/.taste-undo.json';
@@ -510,7 +511,10 @@ Analyze what the author was trying to achieve, extract generalizable craft lesso
   }
 
   const parsed = parseTasteJson(rawResponse);
-  if (!parsed || parsed.shouldRecord === false || (!parsed.intent && !parsed.tasteLesson)) {
+  if (!parsed) {
+    return { learned: false, reason: 'parse_error' };
+  }
+  if (parsed.shouldRecord === false || (!parsed.intent && !parsed.tasteLesson)) {
     return { learned: false, reason: 'not_meaningful' };
   }
 
@@ -610,8 +614,8 @@ export async function updateTasteEntry({
   cwd = process.cwd(),
   lessonId,
   scope = 'writing',
-  intent = '',
-  tasteLesson = '',
+  intent = undefined,
+  tasteLesson = undefined,
   exactChanges = null,
   vectorStore = null,
   embedder = null,
@@ -800,7 +804,7 @@ export async function retrieveAuthorTasteContext({
   const recentChanges = extractRecentExactChanges(rawDoc, targetScope, MAX_RECENT_EXACT_CHANGES, MAX_RECENT_EXACT_CHANGES_WORDS);
 
   let tasteChunks = [];
-  const isPaid = Boolean(config?.apiTier === 'paid' || config?.apiTier === 'developer');
+  const isPaid = isPaidTier(config);
 
   if (queryText && queryText.trim() && embedder && vectorStore && reranker) {
     try {

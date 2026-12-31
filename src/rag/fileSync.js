@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import chokidar from 'chokidar';
+import { isPaidTier } from '../llm/tierPolicy.js';
 import { chunkDocument } from './chunker.js';
 import { loadState, saveState, withStateLock } from '../config/stateManager.js';
 
@@ -186,8 +187,8 @@ export async function getTrackedFiles(cwd = process.cwd(), config = {}) {
   // Free Tier Filtering:
   // If apiTier is explicitly 'free' (or when isPaid is false and apiTier is present),
   // omit any file pasted other than the actual files intended for use in free tier.
-  const isPaid = config?.apiTier === 'paid' || config?.apiTier === 'developer';
-  const isExplicitFreeTier = config?.apiTier === 'free' || (Boolean(config?.apiTier) && !isPaid);
+  const isPaid = isPaidTier(config);
+  const isExplicitFreeTier = config?.tierSimulation === 'free' || (config?.tierSimulation === undefined && (config?.apiTier === 'free' || (Boolean(config?.apiTier) && !isPaid)));
 
   if (isExplicitFreeTier) {
     return tracked.filter((relPath) => isIntendedFreeTierFile(relPath));
@@ -211,11 +212,11 @@ async function runSyncAllFilesInternal({
     }
     const initialState = await loadState(cwd);
     const currentHashes = force ? {} : { ...(initialState.fileHashes || {}) };
-    const isPaid = resolvedConfig?.apiTier === 'paid' || resolvedConfig?.apiTier === 'developer';
-    const isExplicitFreeTier = resolvedConfig?.apiTier === 'free' || (Boolean(resolvedConfig?.apiTier) && !isPaid);
+    const isPaid = isPaidTier(resolvedConfig);
+    const isExplicitFreeTier = resolvedConfig?.tierSimulation === 'free' || (resolvedConfig?.tierSimulation === undefined && (resolvedConfig?.apiTier === 'free' || (Boolean(resolvedConfig?.apiTier) && !isPaid)));
 
     // Get all unscoped files on disk to detect omitted files for free tier reporting
-    const allDiskFiles = await getTrackedFiles(cwd, { apiTier: 'paid' });
+    const allDiskFiles = await getTrackedFiles(cwd, { tierSimulation: 'paid', apiTier: 'paid' });
     const diskFiles = await getTrackedFiles(cwd, resolvedConfig);
     const diskFileSet = new Set(diskFiles);
 
@@ -304,6 +305,18 @@ async function runSyncAllFilesInternal({
       }
     }
 
+    // BUG FIX: If rebuildFtsIndex repaired a corrupted index, force a clean re-sync instead of clearing needsResync
+    if (vectorStore?.needsResync && _repairAttempts < 1) {
+      return await runSyncAllFilesInternal({
+        cwd,
+        vectorStore,
+        embedder,
+        config: resolvedConfig,
+        force: true,
+        _repairAttempts: _repairAttempts + 1
+      });
+    }
+
     if (vectorStore && 'needsResync' in vectorStore) {
       vectorStore.needsResync = false;
     }
@@ -379,11 +392,14 @@ export function startFileWatcher({
 
   const watcher = chokidar.watch(watchTargets, {
     ignored: (filePath) => {
-      const normalized = filePath.replace(/\\/g, '/');
+      const rel = path.relative(cwd, filePath).replace(/\\/g, '/').toLowerCase();
+      if (!rel || rel.startsWith('..')) return false;
+      // Explicitly allow watching .quillbot/author-taste.md while ignoring index/backups/config
+      if (rel === '.quillbot/author-taste.md') return false;
       return (
-        normalized.includes('/.quillbot') ||
-        normalized.includes('/.git') ||
-        normalized.includes('/node_modules')
+        rel.startsWith('.quillbot/') ||
+        rel === '.git' || rel.startsWith('.git/') ||
+        rel === 'node_modules' || rel.startsWith('node_modules/')
       );
     },
     ignoreInitial: true,

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { ThemeSelect } from '../common/ThemeSelect';
 import {
   AlertCircle,
   BookOpen,
@@ -67,11 +68,11 @@ export function OnboardingModal({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && bootstrap.initialized) onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+  }, [onClose, bootstrap.initialized]);
 
   useEffect(() => {
     // Do not pre-fill plaintext API keys from the server; user enters a new key only to replace.
@@ -126,9 +127,10 @@ export function OnboardingModal({
           embeddingDimensions: cfg.ollama?.embeddingDimensions || 768
         },
         generation: {
+          ...(cfg.generation || {}),
           defaultReasoningEffort: isPaid ? reasoningEffort : reasoningEffort === 'high' ? 'medium' : reasoningEffort,
-          defaultPlanningCreativity: 'balanced',
-          planningCreativity: 'balanced',
+          defaultPlanningCreativity: cfg.generation?.defaultPlanningCreativity || 'balanced',
+          planningCreativity: cfg.generation?.planningCreativity || 'balanced',
           defaultProseVoice: proseVoice,
           enableContinuityCritic: cfg.generation?.enableContinuityCritic ?? true
         }
@@ -319,32 +321,28 @@ export function OnboardingModal({
           {/* Generation & Reasoning */}
           <div className="space-y-1">
             <label className="font-semibold">Default Prose Voice (/write)</label>
-            <select
+            <ThemeSelect
               value={proseVoice}
-              onChange={(e) => setProseVoice(e.target.value as 'literal' | 'natural' | 'literary')}
-              className="w-full rounded-md border px-3 py-2 outline-none focus:border-[var(--accent)]"
-              style={{ background: 'var(--bg-input)', borderColor: 'var(--border)' }}
-            >
-              <option value="natural">Natural (0.55, Recommended — grounded rhythm &amp; banter)</option>
-              <option value="literal">Literal (0.30 — bare outline fidelity)</option>
-              <option value="literary">Literary (0.70 — measured imagery &amp; deeper subtext)</option>
-            </select>
+              onChange={(v) => setProseVoice(v as 'literal' | 'natural' | 'literary')}
+              options={[
+                { value: 'natural', label: 'Natural (0.55, Recommended — grounded rhythm & banter)' },
+                { value: 'literal', label: 'Literal (0.30 — bare outline fidelity)' },
+                { value: 'literary', label: 'Literary (0.70 — measured imagery & deeper subtext)' }
+              ]}
+            />
           </div>
 
           <div className="space-y-1">
             <label className="font-semibold">Reasoning Effort</label>
-            <select
+            <ThemeSelect
               value={reasoningEffort}
-              onChange={(e) => setReasoningEffort(e.target.value as 'low' | 'medium' | 'high')}
-              className="w-full rounded-md border px-3 py-2 outline-none focus:border-[var(--accent)]"
-              style={{ background: 'var(--bg-input)', borderColor: 'var(--border)' }}
-            >
-              <option value="low">Low (faster, concise thoughts)</option>
-              <option value="medium">Medium (balanced continuity)</option>
-              <option value="high" disabled={!isPaid}>
-                High {isPaid ? '(deep paid-tier reasoning)' : '(Paid tier only)'}
-              </option>
-            </select>
+              onChange={(v) => setReasoningEffort(v as 'low' | 'medium' | 'high')}
+              options={[
+                { value: 'low', label: 'Low (faster, concise thoughts)' },
+                { value: 'medium', label: 'Medium (balanced continuity)' },
+                { value: 'high', label: isPaid ? 'High (deep paid-tier reasoning)' : 'High (Paid tier only)', disabled: !isPaid }
+              ]}
+            />
           </div>
 
           {/* Ollama */}

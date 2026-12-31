@@ -248,7 +248,7 @@ export function ChatSidebar({
     const el = scrollRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [timeline.length, pendingPrompt?.requestId, pendingReview?.requestId, spinnerText, cooldown?.remaining]);
+  }, [timeline.length, pendingPrompt?.requestId, pendingReview?.requestId, spinnerText]);
 
   const attachableFiles = useMemo(() => {
     if (!tree) return [];

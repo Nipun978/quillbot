@@ -5,6 +5,9 @@ import { input, password, select } from '@inquirer/prompts';
 import chalk from 'chalk';
 import { hasState, saveState, getDefaultState } from './stateManager.js';
 import { probeApiKey } from '../llm/quotaManager.js';
+import { getEffectiveTierPolicy, TIER_SIMULATION_MODES } from '../llm/tierPolicy.js';
+import { PROVIDER_IDS, PROVIDER_PRESETS, isValidProviderId, getProviderPreset, parseModelRef } from '../llm/providers.js';
+import { getAllProviderKeyStatuses, maskSecret, resolveProviderApiKey, setGlobalProviderKey } from './keyVault.js';
 
 dotenv.config();
 
@@ -61,7 +64,12 @@ export function getCreativityTemperatures() {
 }
 
 export function getExecutionProfile(workflow = '', config = {}, overridePlanningCreativity = null, overrideProseVoice = null) {
-  const isPaid = config.apiTier === 'paid' || config.apiTier === 'developer';
+  const policy = config?.tierSimulation !== undefined && config?.tierSimulation !== ''
+    ? getEffectiveTierPolicy(config)
+    : {
+        allowHighReasoning: config.apiTier === 'paid' || config.apiTier === 'developer'
+      };
+  const isPaid = Boolean(policy.allowHighReasoning);
   let defaultEffort = String(config.generation?.defaultReasoningEffort || config.defaultReasoningEffort || 'medium').toLowerCase();
   if (!REASONING_LEVELS.includes(defaultEffort)) {
     defaultEffort = 'medium';
@@ -184,6 +192,33 @@ export async function hasConfig(cwd = process.cwd()) {
   }
 }
 
+function getDefaultProvidersConfig() {
+  const out = {};
+  for (const id of PROVIDER_IDS) {
+    out[id] = {
+      baseUrl: PROVIDER_PRESETS[id].isLocal ? PROVIDER_PRESETS[id].baseUrl : ''
+    };
+  }
+  return out;
+}
+
+function parseStrictCooldown(raw, fallback = 45) {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(0, Math.floor(num));
+}
+
+function normalizeTierSimulation(raw, fallback = 'off') {
+  const val = String(raw || '').trim().toLowerCase();
+  return TIER_SIMULATION_MODES.includes(val) ? val : fallback;
+}
+
+function normalizeApiTier(raw, fallback = 'free') {
+  const val = String(raw || '').trim().toLowerCase();
+  return ['free', 'paid', 'developer'].includes(val) ? val : fallback;
+}
+
 export function getDefaultConfig() {
   const defaultEditor = process.platform === 'win32'
     ? 'notepad'
@@ -195,12 +230,30 @@ export function getDefaultConfig() {
     enhancedWritingStyle: '',
     synopsis: '',
     groqApiKey: process.env.GROQ_API_KEY || '',
+    providerKeys: {},
+    clearedProviders: [],
+    tierSimulation: 'off',
     apiTier: 'free',
     cooldownSeconds: 45,
     rateLimits: {},
     models: {
       small: 'openai/gpt-oss-20b',
       large: 'openai/gpt-oss-120b'
+    },
+    modelSlots: {
+      large: { provider: 'groq', model: 'openai/gpt-oss-120b' },
+      small: { provider: 'groq', model: 'openai/gpt-oss-20b' }
+    },
+    fallbackModel: {
+      enabled: false,
+      provider: '',
+      model: ''
+    },
+    providers: getDefaultProvidersConfig(),
+    customPricing: {},
+    budget: {
+      warningThresholdUsd: null,
+      warningScope: 'daily'
     },
     ollama: {
       baseUrl: 'http://127.0.0.1:11434',
@@ -244,18 +297,43 @@ export async function loadConfig(cwd = process.cwd()) {
   try {
     const raw = await fs.readFile(filePath, 'utf8');
     const parsed = JSON.parse(raw);
-    const apiTier = parsed.apiTier || defaults.apiTier;
-    const isPaid = apiTier === 'paid' || apiTier === 'developer';
+    const apiTier = normalizeApiTier(parsed.apiTier, defaults.apiTier);
+    const tierSimulation = normalizeTierSimulation(parsed.tierSimulation, 'off');
+    const policy = getEffectiveTierPolicy({ tierSimulation });
+    const isPaid = policy.allowHighReasoning;
     let resolvedReasoning = parsed.generation?.defaultReasoningEffort || parsed.generation?.reasoningEffort || parsed.defaultReasoningEffort || defaults.generation.defaultReasoningEffort;
     if (!REASONING_LEVELS.includes(resolvedReasoning)) {
       resolvedReasoning = 'medium';
     }
     if (!isPaid && resolvedReasoning === 'high') {
-      console.warn(`[Config] Reasoning effort 'high' is restricted to paid plan users. Auto-clamping to 'medium'.`);
+      console.warn(`[Config] Reasoning effort 'high' is restricted while simulating Free tier. Auto-clamping to 'medium'.`);
       resolvedReasoning = 'medium';
     }
 
     const resolvedPlanningCreativity = 'balanced';
+    const mergedModels = { ...defaults.models, ...(parsed.models || {}) };
+    const largeSlot = parsed.modelSlots?.large?.provider && parsed.modelSlots?.large?.model
+      ? {
+          provider: isValidProviderId(parsed.modelSlots.large.provider) ? parsed.modelSlots.large.provider.toLowerCase() : 'groq',
+          model: String(parsed.modelSlots.large.model).trim()
+        }
+      : parseModelRef(mergedModels.large, 'groq');
+    const smallSlot = parsed.modelSlots?.small?.provider && parsed.modelSlots?.small?.model
+      ? {
+          provider: isValidProviderId(parsed.modelSlots.small.provider) ? parsed.modelSlots.small.provider.toLowerCase() : 'groq',
+          model: String(parsed.modelSlots.small.model).trim()
+        }
+      : parseModelRef(mergedModels.small, 'groq');
+
+    const mergedProviders = getDefaultProvidersConfig();
+    for (const id of PROVIDER_IDS) {
+      if (parsed.providers?.[id] && typeof parsed.providers[id] === 'object') {
+        mergedProviders[id] = { ...mergedProviders[id], ...parsed.providers[id] };
+      }
+    }
+    if (parsed.groqBaseUrl && !mergedProviders.groq.baseUrl) {
+      mergedProviders.groq.baseUrl = String(parsed.groqBaseUrl);
+    }
 
     const config = {
       ...defaults,
@@ -264,10 +342,37 @@ export async function loadConfig(cwd = process.cwd()) {
       writingStyle: parsed.writingStyle || defaults.writingStyle,
       enhancedWritingStyle: parsed.enhancedWritingStyle || '',
       defaultPlanningCreativity: resolvedPlanningCreativity,
+      tierSimulation,
       apiTier,
-      cooldownSeconds: parsed.cooldownSeconds !== undefined ? parsed.cooldownSeconds : defaults.cooldownSeconds,
+      cooldownSeconds: parseStrictCooldown(parsed.cooldownSeconds, defaults.cooldownSeconds),
       rateLimits: parsed.rateLimits || defaults.rateLimits,
-      models: { ...defaults.models, ...(parsed.models || {}) },
+      providerKeys: parsed.providerKeys && typeof parsed.providerKeys === 'object' ? { ...parsed.providerKeys } : {},
+      clearedProviders: Array.isArray(parsed.clearedProviders) ? [...parsed.clearedProviders] : [],
+      models: {
+        small: smallSlot.model || mergedModels.small,
+        large: largeSlot.model || mergedModels.large
+      },
+      modelSlots: {
+        large: largeSlot,
+        small: smallSlot
+      },
+      fallbackModel: {
+        enabled: Boolean(parsed.fallbackModel?.enabled),
+        provider: parsed.fallbackModel?.provider && isValidProviderId(parsed.fallbackModel.provider)
+          ? String(parsed.fallbackModel.provider).toLowerCase()
+          : '',
+        model: String(parsed.fallbackModel?.model || '').trim()
+      },
+      providers: mergedProviders,
+      customPricing: parsed.customPricing && typeof parsed.customPricing === 'object' ? { ...parsed.customPricing } : {},
+      budget: {
+        warningThresholdUsd: Number.isFinite(Number(parsed.budget?.warningThresholdUsd)) && Number(parsed.budget?.warningThresholdUsd) > 0
+          ? Number(parsed.budget.warningThresholdUsd)
+          : null,
+        warningScope: ['session', 'daily', 'project'].includes(parsed.budget?.warningScope)
+          ? parsed.budget.warningScope
+          : 'daily'
+      },
       ollama: { ...defaults.ollama, ...(parsed.ollama || {}) },
       rag: { ...defaults.rag, ...(parsed.rag || {}) },
       generation: {
@@ -294,7 +399,8 @@ export async function loadConfig(cwd = process.cwd()) {
         defaultProseVoice: resolveProseVoice(parsed.generation?.defaultProseVoice || parsed.defaultProseVoice || defaults.generation.defaultProseVoice)
       }
     };
-    if (!config.groqApiKey && process.env.GROQ_API_KEY) {
+    const clearedSet = new Set((config.clearedProviders || []).map((s) => String(s).toLowerCase()));
+    if (!config.groqApiKey && !clearedSet.has('groq') && process.env.GROQ_API_KEY) {
       config.groqApiKey = process.env.GROQ_API_KEY;
     }
     return config;
@@ -414,19 +520,37 @@ export async function enhanceWritingStyleWithAi({
   writingStyle = '',
   groqApiKey = '',
   model = 'openai/gpt-oss-20b',
-  baseUrl = undefined
+  baseUrl = undefined,
+  llmClient = null,
+  config = null
 } = {}) {
   const trimmed = (writingStyle || '').trim();
-  if (!trimmed || !groqApiKey) {
+  if (!trimmed) {
     return trimmed;
   }
 
   try {
-    const { Groq } = await import('groq-sdk');
-    const client = new Groq({
-      apiKey: groqApiKey,
-      ...(baseUrl ? { baseURL: baseUrl } : {})
-    });
+    let client = llmClient;
+    if (!client) {
+      if (!groqApiKey && !config) return trimmed;
+      const { LlmClient } = await import('../llm/llmClient.js');
+      const tempConfig = config
+        ? { ...config }
+        : {
+            ...getDefaultConfig(),
+            groqApiKey,
+            ...(baseUrl ? { groqBaseUrl: baseUrl } : {}),
+            modelSlots: {
+              large: { provider: 'groq', model: model || 'openai/gpt-oss-20b' },
+              small: { provider: 'groq', model: model || 'openai/gpt-oss-20b' }
+            },
+            models: {
+              small: model || 'openai/gpt-oss-20b',
+              large: model || 'openai/gpt-oss-20b'
+            }
+          };
+      client = new LlmClient(tempConfig);
+    }
 
     const systemPrompt = `You are an elite literary prose editor and novelist consultant.
 The author is writing a novel titled "${projectTitle}".
@@ -439,10 +563,8 @@ CRITICAL RULES:
 4. STRICT LENGTH LIMIT: Keep the entire response strictly UNDER 100 WORDS.
 5. FORMAT: Output ONLY the concise instructions text. Do not include titles, markdown headings, bullet headers, pleasantries, or preamble.`;
 
-    const resolvedModel = model || 'openai/gpt-oss-20b';
-    const isReasoning = /gpt-oss|deepseek-r1|qwq|reasoning/i.test(resolvedModel);
-
-    const response = await client.chat.completions.create({
+    const resolvedModel = client.resolveModel ? 'small' : (model || 'openai/gpt-oss-20b');
+    const raw = await client.chatCompletion({
       model: resolvedModel,
       messages: [
         { role: 'system', content: systemPrompt },
@@ -452,20 +574,15 @@ CRITICAL RULES:
         }
       ],
       temperature: 0.4,
-      max_tokens: 1024,
-      ...(isReasoning ? { reasoning_effort: 'low' } : {})
+      maxTokens: 1024,
+      reasoningEffort: 'low',
+      workflow: 'ENHANCE_STYLE'
     });
 
-    let raw = response.choices[0]?.message?.content?.trim() || '';
-    if (raw.includes('</think>')) {
-      raw = raw.slice(raw.indexOf('</think>') + 8).trim();
-    }
-    let enhanced = raw || trimmed;
-    // Enforce under 100 words guardrail cleanly at sentence boundary
-    enhanced = truncateAtSentenceBoundary(enhanced, 100);
+    const cleaned = String(raw || '').trim() || trimmed;
+    const enhanced = truncateAtSentenceBoundary(cleaned, 100);
     return enhanced || trimmed;
-  } catch (err) {
-    // If enhancement fails (e.g. offline or network issue), fallback gracefully to original
+  } catch {
     return trimmed;
   }
 }
@@ -685,56 +802,136 @@ export async function runOnboardingWizard(cwd = process.cwd()) {
 }
 
 /**
- * Returns a copy of config with the raw Groq API key masked for safe UI consumption.
+ * Returns a copy of config with all raw API keys masked for safe UI consumption.
  */
-export function maskConfigForUi(config = {}) {
-  const rawKey = String(config?.groqApiKey || '');
-  let groqApiKeyMasked = '';
-  if (rawKey.length > 8) {
-    groqApiKeyMasked = `${rawKey.slice(0, 4)}••••${rawKey.slice(-4)}`;
-  } else if (rawKey.length > 0) {
-    groqApiKeyMasked = '••••';
-  }
-  const { groqApiKey: _omitted, ...safeConfig } = config || {};
+export function maskConfigForUi(config = {}, { hostKeys = null } = {}) {
+  const groqResolved = resolveProviderApiKey('groq', config, { hostKeys });
+  const rawKey = groqResolved.apiKey || String(config?.groqApiKey || '');
+  const groqApiKeyMasked = maskSecret(rawKey);
+  const providerStatuses = getAllProviderKeyStatuses(config, { hostKeys });
+  const hasAnyProviderKey = Object.values(providerStatuses).some((s) => s.hasApiKey || s.isLocal);
+
+  const { groqApiKey: _omitted, providerKeys: _omitMap, _vaultKeys: _omitVault, ...safeConfig } = config || {};
   return {
     ...safeConfig,
+    tierSimulation: normalizeTierSimulation(config?.tierSimulation, 'off'),
     hasGroqApiKey: Boolean(rawKey.trim()),
-    groqApiKeyMasked
+    groqApiKeyMasked,
+    hasAnyProviderKey,
+    providerStatuses
   };
 }
 
 /**
  * Validates, probes (if key changed), and persists configuration updates from the Web IDE.
  */
-export async function validateAndSaveConfigUpdate(cwd = process.cwd(), updates = {}) {
+export async function validateAndSaveConfigUpdate(cwd = process.cwd(), updates = {}, { hostKeys = null } = {}) {
   const existing = (await hasConfig(cwd)) ? await loadConfig(cwd) : getDefaultConfig();
   const defaults = getDefaultConfig();
 
-  const candidateKey = typeof updates.groqApiKey === 'string' && updates.groqApiKey.trim()
-    ? updates.groqApiKey.trim()
-    : existing.groqApiKey;
+  // Merge provider key updates cleanly
+  const nextProviderKeys = { ...(existing.providerKeys || {}) };
+  const clearedSet = new Set((existing.clearedProviders || []).map((s) => String(s).toLowerCase()));
 
-  if (!candidateKey) {
-    throw new Error('Groq API Key is required.');
+  if (updates.providerKeys && typeof updates.providerKeys === 'object') {
+    for (const [rawId, rawVal] of Object.entries(updates.providerKeys)) {
+      const id = String(rawId || '').trim().toLowerCase();
+      if (!isValidProviderId(id)) continue;
+      if (rawVal === null || rawVal === '') {
+        delete nextProviderKeys[id];
+        clearedSet.add(id);
+        await setGlobalProviderKey(id, '').catch(() => {});
+      } else if (typeof rawVal === 'string' && rawVal.trim()) {
+        nextProviderKeys[id] = rawVal.trim();
+        clearedSet.delete(id);
+        if (updates.saveKeysGlobally !== false) {
+          await setGlobalProviderKey(id, rawVal.trim()).catch(() => {});
+        }
+      }
+    }
   }
 
-  const prevTier = existing.apiTier || 'free';
+  // Explicitly clear providers if requested
+  if (Array.isArray(updates.clearProviders)) {
+    for (const rawId of updates.clearProviders) {
+      const id = String(rawId || '').trim().toLowerCase();
+      if (!isValidProviderId(id)) continue;
+      delete nextProviderKeys[id];
+      clearedSet.add(id);
+      if (id === 'groq') updates.groqApiKey = '';
+      await setGlobalProviderKey(id, '').catch(() => {});
+    }
+  }
+
+  // Legacy groqApiKey field handling
+  let candidateKey = existing.groqApiKey || '';
+  if (updates.groqApiKey === '') {
+    candidateKey = '';
+    delete nextProviderKeys.groq;
+    clearedSet.add('groq');
+  } else if (typeof updates.groqApiKey === 'string' && updates.groqApiKey.trim()) {
+    candidateKey = updates.groqApiKey.trim();
+    nextProviderKeys.groq = candidateKey;
+    clearedSet.delete('groq');
+  } else if (nextProviderKeys.groq) {
+    candidateKey = nextProviderKeys.groq;
+  }
+
+  // Merge provider base URLs
+  const nextProviders = getDefaultProvidersConfig();
+  for (const id of PROVIDER_IDS) {
+    nextProviders[id] = {
+      ...nextProviders[id],
+      ...(existing.providers?.[id] || {}),
+      ...(updates.providers?.[id] || {})
+    };
+  }
+
+  // Merge model slots (independent large/small provider+model)
+  const smallModelInput = (updates.modelSlots?.small?.model || updates.models?.small || existing.modelSlots?.small?.model || existing.models?.small || defaults.models.small).trim();
+  const largeModelInput = (updates.modelSlots?.large?.model || updates.models?.large || existing.modelSlots?.large?.model || existing.models?.large || defaults.models.large).trim();
+  const smallProviderInput = isValidProviderId(updates.modelSlots?.small?.provider)
+    ? String(updates.modelSlots.small.provider).toLowerCase()
+    : (existing.modelSlots?.small?.provider || 'groq');
+  const largeProviderInput = isValidProviderId(updates.modelSlots?.large?.provider)
+    ? String(updates.modelSlots.large.provider).toLowerCase()
+    : (existing.modelSlots?.large?.provider || 'groq');
+
+  const nextModelSlots = {
+    large: { provider: largeProviderInput, model: largeModelInput },
+    small: { provider: smallProviderInput, model: smallModelInput }
+  };
+
+  // Require at least one valid key OR a local provider if saving legacy Groq-only flow
+  const largePreset = getProviderPreset(largeProviderInput);
+  const smallPreset = getProviderPreset(smallProviderInput);
+  const largeKey = resolveProviderApiKey(largeProviderInput, { ...existing, providerKeys: nextProviderKeys, groqApiKey: candidateKey, clearedProviders: [...clearedSet] }, { hostKeys }).apiKey;
+  const smallKey = resolveProviderApiKey(smallProviderInput, { ...existing, providerKeys: nextProviderKeys, groqApiKey: candidateKey, clearedProviders: [...clearedSet] }, { hostKeys }).apiKey;
+
+  if (!updates.allowNoKeys && !candidateKey && !largePreset.isLocal && !smallPreset.isLocal && !largeKey && !smallKey) {
+    throw new Error('At least one API key (or a local Ollama/LM Studio provider) is required.');
+  }
+
+  const prevTier = normalizeApiTier(existing.apiTier, 'free');
   let probeResult = null;
-  let apiTier = updates.apiTier || existing.apiTier || 'free';
+  let apiTier = updates.apiTier !== undefined
+    ? normalizeApiTier(updates.apiTier, prevTier)
+    : prevTier;
   let rateLimits = existing.rateLimits || defaults.rateLimits;
   let cooldownSeconds = updates.cooldownSeconds !== undefined
-    ? Number(updates.cooldownSeconds)
-    : existing.cooldownSeconds;
+    ? parseStrictCooldown(updates.cooldownSeconds, existing.cooldownSeconds)
+    : parseStrictCooldown(existing.cooldownSeconds, defaults.cooldownSeconds);
 
-  const smallModel = (updates.models?.small || existing.models?.small || defaults.models.small).trim();
-  const largeModel = (updates.models?.large || existing.models?.large || defaults.models.large).trim();
+  const tierSimulation = updates.tierSimulation !== undefined
+    ? normalizeTierSimulation(updates.tierSimulation, existing.tierSimulation || 'off')
+    : normalizeTierSimulation(existing.tierSimulation, 'off');
 
   const keyChanged = typeof updates.groqApiKey === 'string' && updates.groqApiKey.trim() && updates.groqApiKey.trim() !== existing.groqApiKey;
-  if (!updates.skipProbe && (keyChanged || updates.reprobe)) {
+  if (!updates.skipProbe && candidateKey && (keyChanged || updates.reprobe)) {
     probeResult = await probeApiKey({
       apiKey: candidateKey,
-      model: smallModel,
-      baseUrl: updates.groqBaseUrl || existing.groqBaseUrl || existing.baseUrl
+      model: nextModelSlots.small.provider === 'groq' ? nextModelSlots.small.model : defaults.models.small,
+      baseUrl: updates.groqBaseUrl || nextProviders.groq?.baseUrl || existing.groqBaseUrl || existing.baseUrl
     });
     if (!probeResult.valid) {
       throw new Error(probeResult.error || `Groq API Key rejected (HTTP ${probeResult.status || 401}).`);
@@ -747,7 +944,8 @@ export async function validateAndSaveConfigUpdate(cwd = process.cwd(), updates =
     cooldownSeconds = (apiTier === 'paid' || apiTier === 'developer') ? 0 : 45;
   }
 
-  const isPaid = apiTier === 'paid' || apiTier === 'developer';
+  const policy = getEffectiveTierPolicy({ tierSimulation });
+  const isPaid = policy.allowHighReasoning;
   const projectTitle = (updates.projectTitle !== undefined ? String(updates.projectTitle) : existing.projectTitle).trim() || 'Untitled Novel';
   const writingStyle = (updates.writingStyle !== undefined ? String(updates.writingStyle) : existing.writingStyle).trim() || defaults.writingStyle;
 
@@ -760,8 +958,16 @@ export async function validateAndSaveConfigUpdate(cwd = process.cwd(), updates =
       projectTitle,
       writingStyle,
       groqApiKey: candidateKey,
-      model: smallModel,
-      baseUrl: updates.groqBaseUrl || existing.groqBaseUrl || existing.baseUrl
+      model: nextModelSlots.small.model,
+      baseUrl: updates.groqBaseUrl || existing.groqBaseUrl || existing.baseUrl,
+      config: {
+        ...existing,
+        providerKeys: nextProviderKeys,
+        clearedProviders: [...clearedSet],
+        providers: nextProviders,
+        modelSlots: nextModelSlots,
+        groqApiKey: candidateKey
+      }
     });
   }
 
@@ -782,6 +988,35 @@ export async function validateAndSaveConfigUpdate(cwd = process.cwd(), updates =
     defaults.generation.defaultProseVoice
   );
 
+  const nextFallback = {
+    enabled: updates.fallbackModel?.enabled !== undefined
+      ? Boolean(updates.fallbackModel.enabled)
+      : Boolean(existing.fallbackModel?.enabled),
+    provider: updates.fallbackModel?.provider !== undefined
+      ? (isValidProviderId(updates.fallbackModel.provider) ? String(updates.fallbackModel.provider).toLowerCase() : '')
+      : (existing.fallbackModel?.provider || ''),
+    model: updates.fallbackModel?.model !== undefined
+      ? String(updates.fallbackModel.model || '').trim()
+      : (existing.fallbackModel?.model || '')
+  };
+
+  const nextCustomPricing = updates.customPricing && typeof updates.customPricing === 'object'
+    ? { ...updates.customPricing }
+    : { ...(existing.customPricing || {}) };
+
+  const rawThreshold = updates.budget?.warningThresholdUsd !== undefined
+    ? updates.budget.warningThresholdUsd
+    : existing.budget?.warningThresholdUsd;
+  const parsedThreshold = (rawThreshold === '' || rawThreshold === null || rawThreshold === undefined)
+    ? null
+    : Number(rawThreshold);
+  const nextBudget = {
+    warningThresholdUsd: Number.isFinite(parsedThreshold) && parsedThreshold > 0 ? parsedThreshold : null,
+    warningScope: ['session', 'daily', 'project'].includes(updates.budget?.warningScope || existing.budget?.warningScope)
+      ? (updates.budget?.warningScope || existing.budget?.warningScope)
+      : 'daily'
+  };
+
   const nextConfig = {
     ...defaults,
     ...existing,
@@ -791,15 +1026,23 @@ export async function validateAndSaveConfigUpdate(cwd = process.cwd(), updates =
     enhancedWritingStyle,
     synopsis: updates.synopsis !== undefined ? String(updates.synopsis || '').trim() : (existing.synopsis || ''),
     groqApiKey: candidateKey,
+    providerKeys: nextProviderKeys,
+    clearedProviders: [...clearedSet],
+    tierSimulation,
     apiTier,
-    cooldownSeconds: Number.isFinite(cooldownSeconds) ? Math.max(0, cooldownSeconds) : (isPaid ? 0 : 45),
+    cooldownSeconds,
     rateLimits,
     defaultPlanningCreativity: planningCreativity,
     editor: (updates.editor !== undefined ? String(updates.editor) : existing.editor || defaults.editor).trim(),
     models: {
-      small: smallModel,
-      large: largeModel
+      small: nextModelSlots.small.model,
+      large: nextModelSlots.large.model
     },
+    modelSlots: nextModelSlots,
+    fallbackModel: nextFallback,
+    providers: nextProviders,
+    customPricing: nextCustomPricing,
+    budget: nextBudget,
     ollama: {
       ...defaults.ollama,
       ...(existing.ollama || {}),
@@ -835,7 +1078,7 @@ export async function validateAndSaveConfigUpdate(cwd = process.cwd(), updates =
 
   return {
     config: nextConfig,
-    maskedConfig: maskConfigForUi(nextConfig),
+    maskedConfig: maskConfigForUi(nextConfig, { hostKeys }),
     probeResult
   };
 }

@@ -6,6 +6,7 @@ import {
 } from '../../llm/prompts.js';
 import { createBackup } from '../../config/backupManager.js';
 import { syncAllFiles, isIntendedFreeTierFile } from '../../rag/fileSync.js';
+import { isPaidTier as _isPaidTierPolicy } from '../../llm/tierPolicy.js';
 import { enforceWorkflowCooldown } from '../../llm/quotaManager.js';
 import { resolveSafeWorkspacePath, assertRealPathInsideRoot } from '../../server/workspaceService.js';
 import { normalizeBibleEntityKind, parseBibleEntries } from '../../parsers/bibleParser.js';
@@ -51,7 +52,7 @@ const SCAN_STOP_WORDS = new Set([
 ]);
 
 function isPaidTier(config = {}) {
-  return Boolean(config?.apiTier === 'paid' || config?.apiTier === 'developer');
+  return _isPaidTierPolicy(config);
 }
 
 function isReferenceFile(relPath = '') {
@@ -1025,7 +1026,7 @@ export async function runInteractiveBibleDeleteRippleWorkflow({
       continue;
     }
 
-    const selectedPatchIds = Array.isArray(review.selectedPatchIds) && review.selectedPatchIds.length > 0
+    const selectedPatchIds = Array.isArray(review.selectedPatchIds)
       ? review.selectedPatchIds
       : proposal.validPatches.map((p) => p.id);
     const manualContent = typeof review.content === 'string' && review.content !== proposal.previewFullContent
@@ -1255,7 +1256,7 @@ export async function runInteractiveBibleRippleWorkflow({
       continue;
     }
 
-    const selectedPatchIds = Array.isArray(review.selectedPatchIds) && review.selectedPatchIds.length > 0
+    const selectedPatchIds = Array.isArray(review.selectedPatchIds)
       ? review.selectedPatchIds
       : proposal.validPatches.map((p) => p.id);
     const manualContent = typeof review.content === 'string' && review.content !== proposal.previewFullContent

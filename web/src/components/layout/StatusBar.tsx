@@ -1,15 +1,30 @@
-import { useRef, useState } from 'react';
-import { Activity, Clock, Database, Loader2, Maximize2, RefreshCw, Wand2, Wifi, WifiOff } from 'lucide-react';
-import type { BootstrapState, ChapterWizardState } from '../../types/ide';
+import { useEffect, useRef, useState } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  Clock,
+  Coins,
+  Database,
+  Loader2,
+  Maximize2,
+  RefreshCw,
+  Wand2,
+  Wifi,
+  WifiOff
+} from 'lucide-react';
+import type { BootstrapState, ChapterWizardState, TierSimulationMode, UsageLedgerSummary } from '../../types/ide';
 
 interface StatusBarProps {
   status: BootstrapState | null;
+  usage?: UsageLedgerSummary | null;
   wsConnected: boolean;
   presentStatus?: string;
   wizardState?: ChapterWizardState | null;
   onRestoreWizard?: () => void;
   onSync: () => void;
   onRefreshStatus: () => void;
+  onChangeTierSimulation?: (mode: TierSimulationMode) => void;
+  onOpenSettings?: () => void;
 }
 
 function wizardPhaseLabel(phase: ChapterWizardState['phase']): string {
@@ -23,41 +38,74 @@ function wizardPhaseLabel(phase: ChapterWizardState['phase']): string {
   }
 }
 
+function fmtCost(val: number | null | undefined): string {
+  const n = Number(val) || 0;
+  if (n === 0) return '$0.00';
+  if (n < 0.001) return `$${n.toFixed(5)}`;
+  if (n < 0.01) return `$${n.toFixed(4)}`;
+  return `$${n.toFixed(3)}`;
+}
+
 export function StatusBar({
   status,
+  usage = null,
   wsConnected,
   presentStatus = '',
   wizardState = null,
   onRestoreWizard,
   onSync,
-  onRefreshStatus
+  onRefreshStatus,
+  onChangeTierSimulation,
+  onOpenSettings
 }: StatusBarProps) {
-  const [showQuota, setShowQuota] = useState(false);
-  const lastHoverRefreshRef = useRef(0);
+  const [showPopover, setShowPopover] = useState(false);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const [switchingTier, setSwitchingTier] = useState(false);
 
-  const isPaid = Boolean(
-    status?.quota?.isPaid ||
-      status?.config?.apiTier === 'paid' ||
-      status?.config?.apiTier === 'developer'
-  );
-  const isUncapped = Boolean(status?.quota?.isUncapped || isPaid);
+  const tierSim: TierSimulationMode = (status?.tierSimulation || status?.config?.tierSimulation || 'off') as TierSimulationMode;
+  const isSimFree = tierSim === 'free';
+  const isSimPaid = tierSim === 'paid';
+  const liveUsage = usage || status?.usage || null;
+  const todayCost = liveUsage?.today?.costUsd ?? 0;
+  const sessionCost = liveUsage?.session?.costUsd ?? 0;
+  const totalCost = liveUsage?.totals?.costUsd ?? 0;
+  const budgetWarning = liveUsage?.budgetWarning || null;
+
   const dailyPct = Number.isFinite(status?.quota?.dailyRemainingPct)
     ? Math.max(0, Math.min(100, Math.round(status!.quota!.dailyRemainingPct)))
     : 100;
-  const barColor =
-    isUncapped || dailyPct > 50
-      ? 'var(--success)'
-      : dailyPct > 20
-        ? 'var(--warn)'
-        : '#ef4444';
+  const barColor = dailyPct > 50 ? 'var(--success)' : dailyPct > 20 ? 'var(--warn)' : '#ef4444';
+  const cooldownSecs = status?.config?.cooldownSeconds ?? 45;
 
-  const handleOpenHover = () => {
-    const now = Date.now();
-    if (!showQuota && now - lastHoverRefreshRef.current > 5000) {
-      lastHoverRefreshRef.current = now;
-      onRefreshStatus();
+  const activeLarge = status?.modelSlots?.large?.model || status?.models?.large || '';
+  const activeLargeShort = activeLarge.includes('/') ? activeLarge.split('/').pop() : activeLarge;
+
+  useEffect(() => {
+    if (!showPopover) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowPopover(false);
+    };
+    const onClickOutside = (e: MouseEvent) => {
+      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
+        setShowPopover(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('mousedown', onClickOutside);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('mousedown', onClickOutside);
+    };
+  }, [showPopover]);
+
+  const handleSelectTier = async (mode: TierSimulationMode) => {
+    if (!onChangeTierSimulation || switchingTier || mode === tierSim) return;
+    setSwitchingTier(true);
+    try {
+      await onChangeTierSimulation(mode);
+    } finally {
+      setSwitchingTier(false);
     }
-    setShowQuota(true);
   };
 
   return (
@@ -69,7 +117,7 @@ export function StatusBar({
         color: 'var(--text-secondary)'
       }}
     >
-      {/* Bottom Left: Live Connection Indicator + Present Status (text only, no buttons) */}
+      {/* Bottom Left: Connection + Active Status */}
       <div className="flex items-center gap-2.5 min-w-0">
         <span className="flex items-center gap-1.5 shrink-0" title={wsConnected ? 'WebSocket connected' : 'Reconnecting...'}>
           {wsConnected ? (
@@ -118,21 +166,26 @@ export function StatusBar({
                     : wizardState.activeJob.label
                   : wizardPhaseLabel(wizardState.phase)}
               </span>
-              {wizardState.activeJob && (
-                <span className="inline-flex items-center gap-0.5" aria-hidden="true">
-                  <span className="w-1 h-1 rounded-full animate-bounce" style={{ background: 'var(--cyan)', animationDelay: '0ms' }} />
-                  <span className="w-1 h-1 rounded-full animate-bounce" style={{ background: 'var(--cyan)', animationDelay: '150ms' }} />
-                  <span className="w-1 h-1 rounded-full animate-bounce" style={{ background: 'var(--cyan)', animationDelay: '300ms' }} />
-                </span>
-              )}
               <Maximize2 className="w-2.5 h-2.5 opacity-65 group-hover:opacity-100 shrink-0" />
             </button>
           </>
         )}
       </div>
 
-      {/* Bottom Right: RAG Sync + Tier & Daily Usage Pill */}
-      <div className="flex items-center gap-3">
+      {/* Bottom Right: RAG Sync + Active Model + Cost & Tier Simulation Switch */}
+      <div className="flex items-center gap-2.5">
+        {activeLargeShort && (
+          <button
+            type="button"
+            onClick={() => onOpenSettings?.()}
+            className="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded transition-colors hover:bg-[var(--bg-hover)] max-w-[160px]"
+            title={`Active large model: ${activeLarge} — Click to configure providers & models`}
+            style={{ color: 'var(--text-muted)' }}
+          >
+            <span className="truncate">{activeLargeShort}</span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={onSync}
@@ -148,76 +201,130 @@ export function StatusBar({
           />
         </button>
 
-        <div
-          className="relative"
-          onMouseEnter={handleOpenHover}
-          onMouseLeave={() => setShowQuota(false)}
-        >
+        <div className="relative" ref={popoverRef}>
           <button
             type="button"
             onClick={() => {
-              if (!showQuota) onRefreshStatus();
-              setShowQuota((v) => !v);
+              if (!showPopover) onRefreshStatus();
+              setShowPopover((v) => !v);
             }}
-            className="flex items-center gap-1.5 px-1.5 py-0.5 rounded transition-colors hover:bg-[var(--bg-hover)]"
-            title="Hover to compare Free Tier vs Paid Tier"
+            className="flex items-center gap-1.5 px-2 py-0.5 rounded transition-colors hover:bg-[var(--bg-hover)] border"
+            style={{
+              borderColor: budgetWarning
+                ? 'var(--danger)'
+                : isSimFree
+                  ? 'var(--warn)'
+                  : 'transparent',
+              color: budgetWarning ? 'var(--danger)' : undefined
+            }}
+            title="Estimated cost & Tier Simulation switch (Off / Test Free / Test Paid)"
           >
-            <Activity className="w-3 h-3" style={{ color: isPaid ? 'var(--success)' : 'var(--accent-hover)' }} />
-            <span className="font-medium">
-              {isPaid ? 'Paid Tier' : 'Free Tier'}
+            {budgetWarning ? (
+              <AlertTriangle className="w-3 h-3" style={{ color: 'var(--danger)' }} />
+            ) : isSimFree ? (
+              <Activity className="w-3 h-3" style={{ color: 'var(--warn)' }} />
+            ) : (
+              <Coins className="w-3 h-3" style={{ color: isSimPaid ? 'var(--success)' : 'var(--accent-hover)' }} />
+            )}
+            <span className="font-medium tabular-nums">
+              {isSimFree
+                ? `Sim: Free · ${dailyPct}%`
+                : isSimPaid
+                  ? `Sim: Paid · ${fmtCost(todayCost)}`
+                  : `${fmtCost(todayCost)} today`}
             </span>
           </button>
 
-          {showQuota && (
+          {showPopover && (
             <div
-              className="absolute right-0 bottom-7 w-80 rounded-lg border shadow-2xl p-3 z-50 text-xs space-y-2.5"
+              className="absolute right-0 bottom-7 w-80 rounded-lg border shadow-2xl p-3 z-50 text-xs space-y-3"
               style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
             >
-              <div className="pb-2 border-b flex items-center justify-between gap-2" style={{ borderColor: 'var(--border)' }}>
-                <div>
-                  <div className="font-semibold text-[var(--text-primary)]">Free Tier vs Paid Tier</div>
-                  <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                    Active plan: <strong style={{ color: isPaid ? 'var(--success)' : 'var(--accent-hover)' }}>{isPaid ? 'Paid / Developer' : 'Free'}</strong>
+              {/* Usage Cost Summary */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-[var(--text-primary)]">Estimated Usage Cost</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowPopover(false);
+                      onOpenSettings?.();
+                    }}
+                    className="text-[10px] underline hover:opacity-80"
+                    style={{ color: 'var(--accent-hover)' }}
+                  >
+                    Providers &amp; Ledger
+                  </button>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5 text-center">
+                  <div className="rounded border p-1.5" style={{ borderColor: 'var(--border)', background: 'var(--bg-panel)' }}>
+                    <div className="text-[9px] uppercase" style={{ color: 'var(--text-muted)' }}>Session</div>
+                    <div className="font-semibold tabular-nums">{fmtCost(sessionCost)}</div>
+                  </div>
+                  <div className="rounded border p-1.5" style={{ borderColor: 'var(--border)', background: 'var(--bg-panel)' }}>
+                    <div className="text-[9px] uppercase" style={{ color: 'var(--text-muted)' }}>Today</div>
+                    <div className="font-semibold tabular-nums">{fmtCost(todayCost)}</div>
+                  </div>
+                  <div className="rounded border p-1.5" style={{ borderColor: 'var(--border)', background: 'var(--bg-panel)' }}>
+                    <div className="text-[9px] uppercase" style={{ color: 'var(--text-muted)' }}>Project</div>
+                    <div className="font-semibold tabular-nums">{fmtCost(totalCost)}</div>
                   </div>
                 </div>
-                {!isUncapped && (
-                  <span className="text-[10px] font-semibold tabular-nums px-1.5 py-0.5 rounded border" style={{ borderColor: 'var(--border)', color: barColor }}>
-                    {dailyPct}% left
-                  </span>
+                {budgetWarning && (
+                  <div className="text-[10px] rounded border px-2 py-1 flex items-center gap-1.5" style={{ borderColor: 'var(--danger)', color: 'var(--danger)', background: 'rgba(239,68,68,0.1)' }}>
+                    <AlertTriangle className="w-3 h-3 shrink-0" />
+                    <span>{budgetWarning.scope} spend ({fmtCost(budgetWarning.spentUsd)}) exceeded {fmtCost(budgetWarning.thresholdUsd)} alert.</span>
+                  </div>
+                )}
+                {(liveUsage?.today?.cachedInputTokens || 0) > 0 && (
+                  <div className="text-[10px]" style={{ color: 'var(--success)' }}>
+                    Cache hits today: {liveUsage!.today.cachedInputTokens.toLocaleString()} tokens
+                  </div>
                 )}
               </div>
 
-              <div className="space-y-1.5 text-[11px]">
-                <div className="grid grid-cols-[1.2fr_1fr_1fr] gap-2 pb-1 border-b font-semibold text-[10px] uppercase tracking-wider" style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}>
-                  <span>Feature</span>
-                  <span style={{ color: !isPaid ? 'var(--accent-hover)' : undefined }}>Free</span>
-                  <span style={{ color: isPaid ? 'var(--success)' : undefined }}>Paid</span>
+              {/* 3-State Tier Simulation Switch */}
+              <div className="pt-2 border-t space-y-1.5" style={{ borderColor: 'var(--border)' }}>
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-[var(--text-primary)]">Tier Simulation Switch</span>
+                  {switchingTier && <Loader2 className="w-3 h-3 animate-spin" style={{ color: 'var(--accent-hover)' }} />}
                 </div>
-                <div className="grid grid-cols-[1.2fr_1fr_1fr] gap-2">
-                  <span style={{ color: 'var(--text-secondary)' }}>Core Story Bible</span>
-                  <span>Included</span>
-                  <span>Included</span>
+                <div className="grid grid-cols-3 gap-1 rounded-md p-0.5 border" style={{ borderColor: 'var(--border)', background: 'var(--bg-panel)' }}>
+                  {([
+                    { id: 'off', label: 'Off (BYOK)' },
+                    { id: 'free', label: 'Test Free' },
+                    { id: 'paid', label: 'Test Paid' }
+                  ] as const).map((opt) => {
+                    const active = tierSim === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={switchingTier}
+                        onClick={() => handleSelectTier(opt.id)}
+                        className="py-1 px-1.5 rounded text-[10px] font-medium transition-colors"
+                        style={{
+                          background: active
+                            ? (opt.id === 'free' ? 'var(--warn)' : opt.id === 'paid' ? 'var(--success)' : 'var(--accent)')
+                            : 'transparent',
+                          color: active ? '#0b0e14' : 'var(--text-secondary)'
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
                 </div>
-                <div className="grid grid-cols-[1.2fr_1fr_1fr] gap-2">
-                  <span style={{ color: 'var(--text-secondary)' }}>References &amp; Folders</span>
-                  <span style={{ color: 'var(--text-muted)' }}>Omitted</span>
-                  <span style={{ color: 'var(--success)' }}>Indexed</span>
+                <div className="text-[10px] leading-snug" style={{ color: 'var(--text-muted)' }}>
+                  {tierSim === 'off' && 'Unrestricted BYOK: 0s cooldown, all references indexed, high reasoning enabled.'}
+                  {tierSim === 'free' && `Simulating Free Tier: ${cooldownSecs}s cooldown, references gated, daily quota meter active (${dailyPct}% left).`}
+                  {tierSim === 'paid' && 'Simulating Paid Tier: 0s skippable cooldown, references indexed, high reasoning enabled.'}
                 </div>
-                <div className="grid grid-cols-[1.2fr_1fr_1fr] gap-2">
-                  <span style={{ color: 'var(--text-secondary)' }}>Reasoning Effort</span>
-                  <span>Low / Med</span>
-                  <span>Low / Med / High</span>
-                </div>
-                <div className="grid grid-cols-[1.2fr_1fr_1fr] gap-2">
-                  <span style={{ color: 'var(--text-secondary)' }}>Gen. Cooldown</span>
-                  <span>45s buffer</span>
-                  <span style={{ color: 'var(--success)' }}>0s (Skippable)</span>
-                </div>
-                <div className="grid grid-cols-[1.2fr_1fr_1fr] gap-2">
-                  <span style={{ color: 'var(--text-secondary)' }}>Daily Quota</span>
-                  <span>Capped</span>
-                  <span style={{ color: 'var(--success)' }}>Pay-as-you-go</span>
-                </div>
+                {isSimFree && (
+                  <div className="w-full h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--bg-panel)' }}>
+                    <div className="h-full transition-all" style={{ width: `${dailyPct}%`, background: barColor }} />
+                  </div>
+                )}
               </div>
             </div>
           )}

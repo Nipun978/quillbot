@@ -579,7 +579,7 @@ export async function updateStorySoFar({
   const newEntry = `${cleanHeader}\n${cleanSummaryBody}`.trim();
 
   const chapterBlockRegex = new RegExp(
-    `(^|\\n)(?:##\\s*Chapter\\s+${chapterNum}(?:[:\\s\\(][^\\n]*)?|-\\s*\\*\\*Chapter\\s+${chapterNum}(?:\\s*\\([^)]+\\))?:?\\*\\*)[\\s\\S]*?(?=(\\n(?:##\\s*Chapter\\s+\\d+|-\\s*\\*\\*Chapter\\s+\\d+))|$)`,
+    `(^|\\n)(?:##\\s*Chapter\\s+${chapterNum}(?!\\d)(?:[:\\s\\(][^\\n]*)?|-\\s*\\*\\*Chapter\\s+${chapterNum}(?!\\d)(?:\\s*\\([^)]+\\))?:?\\*\\*)[\\s\\S]*?(?=(\\n(?:##\\s*Chapter\\s+\\d+|-\\s*\\*\\*Chapter\\s+\\d+))|$)`,
     'i'
   );
 
@@ -780,7 +780,8 @@ export async function loadWritingContinuityContext({
       let beatText = '';
       if (rawManuscript.includes(beatMarker)) {
         const afterPrev = rawManuscript.slice(rawManuscript.indexOf(beatMarker) + beatMarker.length);
-        beatText = afterPrev.includes(nextMarker) ? afterPrev.slice(0, afterPrev.indexOf(nextMarker)) : afterPrev;
+        const nextAnyMatch = afterPrev.match(/<!-- BEAT \d+ -->/);
+        beatText = nextAnyMatch ? afterPrev.slice(0, nextAnyMatch.index) : afterPrev;
       } else {
         beatText = rawManuscript;
       }

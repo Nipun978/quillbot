@@ -15,8 +15,11 @@ import {
   extractEntryAliasesAndId
 } from '../parsers/bibleParser.js';
 
+import { getEffectiveTierPolicy, isPaidTier } from '../llm/tierPolicy.js';
+
 const BLOCKED_PATH_PREFIXES = ['.git', 'node_modules', '.quillbot/index', '.quillbot/backups'];
-const PROTECTED_WRITE_FILES = new Set(['.quillbot/config.json', '.quillbot/state.json']);
+const PROTECTED_WRITE_FILES = new Set(['.quillbot/config.json', '.quillbot/state.json', '.quillbot/usage-ledger.json']);
+const PROTECTED_DIRS = new Set(['.quillbot']);
 const fileMetaCache = new Map();
 
 function isBlockedSecretFile(lowerNormalized = '') {
@@ -97,6 +100,9 @@ export function resolveSafeWorkspacePath(cwd, relPath, { forWrite = false } = {}
   if (lowerNormalized.startsWith('.quillbot/.corrupted_index')) {
     throw new Error('Access to internal index directory is denied.');
   }
+  if (forWrite && PROTECTED_DIRS.has(lowerNormalized)) {
+    throw new Error(`Direct modification of protected directory "${normalized}" is denied.`);
+  }
   if (PROTECTED_WRITE_FILES.has(lowerNormalized)) {
     throw new Error(
       forWrite
@@ -114,7 +120,23 @@ export function resolveSafeWorkspacePath(cwd, relPath, { forWrite = false } = {}
     const realRoot = fsSync.realpathSync.native ? fsSync.realpathSync.native(root) : fsSync.realpathSync(root);
     let candidate = fullPath;
     while (true) {
-      if (fsSync.existsSync(candidate)) {
+      let existsOrLstat = false;
+      try {
+        const lst = fsSync.lstatSync(candidate);
+        existsOrLstat = true;
+        if (lst.isSymbolicLink()) {
+          const linkTarget = path.resolve(path.dirname(candidate), fsSync.readlinkSync(candidate));
+          const realTarget = fsSync.existsSync(linkTarget)
+            ? (fsSync.realpathSync.native ? fsSync.realpathSync.native(linkTarget) : fsSync.realpathSync(linkTarget))
+            : linkTarget;
+          if (!isRealPathInside(realRoot, realTarget)) {
+            throw new Error('Resolved path escapes workspace root via symlink.');
+          }
+        }
+      } catch (statErr) {
+        if (statErr?.message?.includes('escapes workspace root')) throw statErr;
+      }
+      if (existsOrLstat && fsSync.existsSync(candidate)) {
         const realCandidate = fsSync.realpathSync.native
           ? fsSync.realpathSync.native(candidate)
           : fsSync.realpathSync(candidate);
@@ -175,7 +197,7 @@ function getRagStatusForFile(relPath, currentHash, config = {}, state = {}) {
   if (norm.startsWith('story-bible/')) authorityTier = 1;
   else if (norm.startsWith('project/') || norm.startsWith('.condensed/')) authorityTier = 2;
 
-  const isPaid = config?.apiTier === 'paid' || config?.apiTier === 'developer';
+  const isPaid = isPaidTier(config);
   const isExplicitFree = config?.apiTier === 'free' || (Boolean(config?.apiTier) && !isPaid);
   if (isExplicitFree && !isIntendedFreeTierFile(norm)) {
     return { ragStatus: 'omitted-free-tier', authorityTier };
@@ -610,6 +632,9 @@ export async function renameWorkspaceEntry(cwd, oldRelPath, newRelPath) {
   await assertRealPathInsideRoot(cwd, dst.fullPath);
 
   await fs.access(src.fullPath);
+  if (dst.fullPath.startsWith(`${src.fullPath}${path.sep}`)) {
+    throw new Error('Cannot move a directory into itself.');
+  }
   try {
     await fs.access(dst.fullPath);
     throw new Error(`Target "${dst.normalized}" already exists.`);
@@ -670,9 +695,11 @@ export async function deleteWorkspaceEntry(cwd, relPath, vectorStore = null) {
  * Uploads a reference document into story-bible/references/ (Paid tier only).
  */
 export async function uploadReferenceFile(cwd, filename, content, config = {}) {
-  const isPaid = config?.apiTier === 'paid' || config?.apiTier === 'developer';
-  if (!isPaid) {
-    throw new Error('Uploading external reference materials requires a Paid / Developer tier Groq API key.');
+  const policy = config?.tierSimulation !== undefined && config?.tierSimulation !== ''
+    ? getEffectiveTierPolicy(config)
+    : { allowReferences: config?.apiTier === 'paid' || config?.apiTier === 'developer' };
+  if (!policy.allowReferences) {
+    throw new Error('Uploading external reference materials is disabled while simulating Free Tier. Switch Tier Simulation to Off or Paid.');
   }
 
   const base = path.basename(String(filename || 'reference'), path.extname(String(filename || '')));
@@ -860,7 +887,7 @@ export async function searchWorkspaceContent(
     roots.push(path.join(cwd, 'conversations', 'archive'));
   }
 
-  const isPaid = config?.apiTier === 'paid' || config?.apiTier === 'developer';
+  const isPaid = isPaidTier(config);
   const candidateFiles = [];
 
   const walk = async (dir) => {

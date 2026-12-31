@@ -175,7 +175,7 @@ test('v28: POST /api/editor/assist streams NDJSON waiting/result events and PUT 
 
     const ide = createIdeServer({
       cwd,
-      config: { ...getDefaultConfig(), groqApiKey: 'gsk_test', apiTier: 'free', cooldownSeconds: 1 },
+      config: { ...getDefaultConfig(), groqApiKey: 'gsk_test', tierSimulation: 'free', apiTier: 'free', cooldownSeconds: 1 },
       groqClient: mockGroq,
       vectorStore: null,
       embedder: null,

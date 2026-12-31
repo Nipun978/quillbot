@@ -25,6 +25,7 @@ import {
 import { formatCriticFixFeedback } from '../../ui/reviewPrompt.js';
 import { syncAllFiles } from '../../rag/fileSync.js';
 import { resolveUiAdapter, isEscapeBack } from '../../ui/uiAdapter.js';
+import { isPaidTier } from '../../llm/tierPolicy.js';
 import { enforceWorkflowCooldown } from '../../llm/quotaManager.js';
 import { autoTagTextWithWorkspaceBible } from '../../parsers/tagParser.js';
 import {
@@ -169,15 +170,14 @@ async function finalizeAcceptedBeat({
   }
 
   activeUi.emitMeta('files_changed', { paths: [relChapterPath, relCondensedPath] });
-  if (conversationMgr?.recordWorkflowEvent) {
-    await conversationMgr.recordWorkflowEvent({
-      workflow: 'write_beat',
-      summary: `Committed Ch ${chapterNum} Beat ${beat.num}${beat.title ? `: ${beat.title}` : ''}`,
-      chapterNum,
-      beatNum: beat.num,
-      filePath: relChapterPath
-    });
-  }
+      if (conversationMgr?.recordWorkflowEvent) {
+        await conversationMgr.recordWorkflowEvent({
+          workflow: 'edit_chapter',
+          summary: `Edited full Chapter ${chapterNum} manuscript`,
+          chapterNum,
+          filePath: relChapterPath
+        });
+      }
 
   if (isTargetedBeat) {
     activeUi.notify('success', `\nBeat ${beat.num} rewritten and updated in ${relChapterPath}`);
@@ -353,7 +353,7 @@ export async function runWriteChapterWorkflow({
     return;
   }
 
-  const isTargetedBeat = targetBeatNum !== null && !isNaN(targetBeatNum);
+  let isTargetedBeat = targetBeatNum !== null && !isNaN(targetBeatNum);
   let beatsToProcess = [];
 
   if (isTargetedBeat) {
@@ -437,6 +437,7 @@ export async function runWriteChapterWorkflow({
           const matched = beats.find((b) => b.num === chosenBeatNum) || beats[0];
           beatsToProcess = [matched];
           targetBeatNum = matched.num;
+          isTargetedBeat = true;
           break;
         } else if (editChoice === 'all_beats') {
           beatsToProcess = beats;
@@ -451,6 +452,7 @@ export async function runWriteChapterWorkflow({
             vectorStore,
             embedder,
             reranker,
+            conversationMgr,
             config,
             cwd,
             userInstruction,
@@ -467,7 +469,7 @@ export async function runWriteChapterWorkflow({
 
   const instructions = await loadInstructions(cwd);
   const tailWordLimit = config.generation?.continuityTailWords || 350;
-  const isPaid = Boolean(config?.apiTier === 'paid' || config?.apiTier === 'developer');
+  const isPaid = isPaidTier(config);
   const largeModel = config.models?.large || 'openai/gpt-oss-120b';
 
   // Process beats
@@ -1295,9 +1297,11 @@ export async function generateChapterSummary({
       ssfSpinner.fail(`Failed to update Story So Far: ${err.message}`);
     }
 
-    const syncSpinner = activeUi.spinner('Syncing full chapter and canonical summary to LanceDB...').start();
-    await syncAllFiles({ cwd, vectorStore, embedder, config });
-    syncSpinner.succeed('Chapter and summary indexed into LanceDB.');
+    if (vectorStore && embedder) {
+      const syncSpinner = activeUi.spinner('Syncing full chapter and canonical summary to LanceDB...').start();
+      await syncAllFiles({ cwd, vectorStore, embedder, config });
+      syncSpinner.succeed('Chapter and summary indexed into LanceDB.');
+    }
     activeUi.emitMeta('files_changed', { paths: [relSummaryPath, '.condensed/story-so-far.md'] });
   } catch (err) {
     spinner.fail(`Failed to generate chapter summary: ${err.message}`);
@@ -1316,6 +1320,7 @@ export async function runFullChapterEditWorkflow({
   vectorStore,
   embedder,
   reranker,
+  conversationMgr = null,
   config,
   cwd,
   userInstruction = '',
@@ -1472,7 +1477,7 @@ export async function runFullChapterEditWorkflow({
     activeUi.notify('cyan', `Running Full Editorial Pass for **Chapter ${chapterNum}** (${editInstructions})`);
   }
 
-  const isPaid = Boolean(config?.apiTier === 'paid' || config?.apiTier === 'developer');
+  const isPaid = isPaidTier(config);
   const largeModel = config.models?.large || 'openai/gpt-oss-120b';
 
   // Scoped Story Bible (Tier 1) + related Tier 2 manuscript RAG for full-chapter revision (Writer/Critic symmetry)
@@ -1589,6 +1594,7 @@ Revise and polish Chapter ${chapterNum} according to the editorial direction. El
           tier2Chunks: tier2,
           planContent,
           globalInstructions: instructions,
+          config,
           groqClient,
           sessionId: `chapter_${chapterNum}_full_edit_critic`
         });
@@ -1692,15 +1698,14 @@ Revise and polish Chapter ${chapterNum} according to the editorial direction. El
       }
       activeUi.notify('success', `\nChapter ${chapterNum} updated in ${relChapterPath}`);
       activeUi.emitMeta('files_changed', { paths: [relChapterPath, relCondensedPath] });
-  if (conversationMgr?.recordWorkflowEvent) {
-    await conversationMgr.recordWorkflowEvent({
-      workflow: 'write_beat',
-      summary: `Committed Ch ${chapterNum} Beat ${beat.num}${beat.title ? `: ${beat.title}` : ''}`,
-      chapterNum,
-      beatNum: beat.num,
-      filePath: relChapterPath
-    });
-  }
+      if (conversationMgr?.recordWorkflowEvent) {
+        await conversationMgr.recordWorkflowEvent({
+          workflow: 'edit_chapter',
+          summary: `Edited full Chapter ${chapterNum} manuscript`,
+          chapterNum,
+          filePath: relChapterPath
+        });
+      }
       await generateChapterSummary({ chapterNum, chapterFile, summaryFile, groqClient, cwd, vectorStore, embedder, config, ui: activeUi });
     } else {
       activeUi.notify('warn', `\nChapter ${chapterNum} revision discarded. Original manuscript kept intact.`);

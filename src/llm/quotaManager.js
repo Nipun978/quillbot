@@ -1,4 +1,6 @@
 import { recordDailyTokens, getDailyTokens } from '../config/stateManager.js';
+import { getEffectiveTierPolicy, getTierSimulationMode } from './tierPolicy.js';
+import { normalizeBaseUrl } from './providers.js';
 
 export const GROQ_OFFICIAL_QUOTAS = {
   'openai/gpt-oss-120b': {
@@ -84,10 +86,11 @@ export async function probeApiKey({ apiKey, model = 'openai/gpt-oss-20b', baseUr
     if (clientFactory) {
       client = clientFactory({ apiKey: apiKey.trim() });
     } else {
-      const { Groq } = await import('groq-sdk');
-      client = new Groq({
+      const { default: OpenAI } = await import('openai');
+      client = new OpenAI({
         apiKey: apiKey.trim(),
-        ...(baseUrl ? { baseURL: baseUrl } : {})
+        baseURL: normalizeBaseUrl('groq', baseUrl),
+        maxRetries: 0
       });
     }
 
@@ -174,6 +177,7 @@ export class QuotaManager {
   constructor(config = {}, cwd = process.cwd()) {
     this.config = config;
     this.cwd = cwd;
+    this.tierSimulation = getTierSimulationMode(config);
     this.tier = config.apiTier || 'free';
     this.modelStats = new Map();
     this.lastGenerationTime = null;
@@ -182,10 +186,14 @@ export class QuotaManager {
 
   updateConfig(config) {
     this.config = config;
+    this.tierSimulation = getTierSimulationMode(config);
     this.tier = config.apiTier || 'free';
   }
 
   isPaidTier() {
+    if (this.config && Object.prototype.hasOwnProperty.call(this.config, 'tierSimulation') && this.config.tierSimulation !== undefined && this.config.tierSimulation !== '') {
+      return getEffectiveTierPolicy(this.config).isPaid;
+    }
     return this.tier === 'developer' || this.tier === 'paid';
   }
 
@@ -411,12 +419,26 @@ export class QuotaManager {
   }
 
   async getDashboardData(cwd = this.cwd) {
-    const smallModel = this.config?.models?.small || 'openai/gpt-oss-20b';
-    const largeModel = this.config?.models?.large || 'openai/gpt-oss-120b';
+    const smallModel = this.config?.modelSlots?.small?.model || this.config?.models?.small || 'openai/gpt-oss-20b';
+    const largeModel = this.config?.modelSlots?.large?.model || this.config?.models?.large || 'openai/gpt-oss-120b';
     const targetModels = new Set([smallModel, largeModel, ...this.modelStats.keys()]);
+
+    const tierPolicy = this.config?.tierSimulation
+      ? getEffectiveTierPolicy(this.config)
+      : {
+          mode: this.isPaidTier() ? 'paid' : 'free',
+          isSimulated: false,
+          isRestricted: !this.isPaidTier(),
+          isPaid: this.isPaidTier(),
+          enforceQuotaLimits: !this.isPaidTier()
+        };
 
     const result = {
       tier: this.tier,
+      tierSimulation: tierPolicy.mode,
+      effectiveMode: tierPolicy.mode,
+      isSimulated: tierPolicy.isSimulated,
+      isRestricted: tierPolicy.isRestricted,
       isPaid: this.isPaidTier(),
       models: []
     };
@@ -545,21 +567,24 @@ export async function enforceWorkflowCooldown({
   const qm = groqClient?.quotaManager;
   if (!qm) return 0;
 
-  const isPaid = Boolean(
-    config?.apiTier === 'paid' ||
-    config?.apiTier === 'developer' ||
-    qm.isPaidTier?.()
-  );
+  const isPaid = config?.tierSimulation !== undefined && config?.tierSimulation !== ''
+    ? getEffectiveTierPolicy(config).isPaid
+    : Boolean(
+        config?.apiTier === 'paid' ||
+        config?.apiTier === 'developer' ||
+        qm.isPaidTier?.()
+      );
   if (isPaid) return 0;
 
   const defaultCooldown = activeUi?.isInteractive === false ? 0 : 45;
-  const cooldownSeconds = config?.cooldownSeconds !== undefined
-    ? Number(config.cooldownSeconds)
+  const rawCooldown = Number(config?.cooldownSeconds);
+  const cooldownSeconds = (config?.cooldownSeconds !== undefined && config?.cooldownSeconds !== '' && config?.cooldownSeconds !== null && Number.isFinite(rawCooldown))
+    ? Math.max(0, rawCooldown)
     : defaultCooldown;
 
   const resolvedModel = modelKey === 'small'
-    ? (config?.models?.small || 'openai/gpt-oss-20b')
-    : (config?.models?.large || 'openai/gpt-oss-120b');
+    ? (groqClient?.resolveModel?.('small') || config?.modelSlots?.small?.model || config?.models?.small || 'openai/gpt-oss-20b')
+    : (groqClient?.resolveModel?.('large') || config?.modelSlots?.large?.model || config?.models?.large || 'openai/gpt-oss-120b');
 
   const onWait = typeof activeUi?.createCooldownHandler === 'function'
     ? activeUi.createCooldownHandler({ isPaid, model: resolvedModel, reason: 'cooldown' })

@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { isPaidTier } from '../llm/tierPolicy.js';
 import {
   QUICK_WRITE_SYSTEM_PROMPT,
   REWRITE_SELECTION_SYSTEM_PROMPT,
@@ -145,7 +146,7 @@ export async function runInlineProseAssist({
   }
 
   // Scoped Tier-1 Story Bible RAG
-  const isPaid = Boolean(config?.apiTier === 'paid' || config?.apiTier === 'developer');
+  const isPaid = isPaidTier(config, groqClient?.quotaManager);
   const queryText = [cleanInstruction, targetExcerpt.slice(0, 250), getLastNWords(beforeContext, 80)]
     .filter(Boolean)
     .join(' ');

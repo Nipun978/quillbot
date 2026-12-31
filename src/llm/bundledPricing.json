@@ -1,0 +1,53 @@
+{
+  "updatedAt": "2026-12-31",
+  "note": "Offline fallback pricing in USD per 1,000,000 tokens. Live catalog refreshes from models.dev/api.json and OpenRouter /api/v1/models.",
+  "models": {
+    "groq:openai/gpt-oss-120b": { "input": 0.15, "output": 0.60, "cachedInput": 0.075, "contextWindow": 131072, "reasoning": true },
+    "groq:openai/gpt-oss-20b": { "input": 0.075, "output": 0.30, "cachedInput": 0.0375, "contextWindow": 131072, "reasoning": true },
+    "groq:llama-3.3-70b-versatile": { "input": 0.59, "output": 0.79, "contextWindow": 131072, "reasoning": false },
+    "groq:llama-3.1-8b-instant": { "input": 0.05, "output": 0.08, "contextWindow": 131072, "reasoning": false },
+    "groq:qwen/qwen3.8-27b": { "input": 0.29, "output": 0.59, "contextWindow": 131072, "reasoning": true },
+
+    "openai:gpt-4.1": { "input": 2.00, "output": 8.00, "cachedInput": 0.50, "contextWindow": 1047576, "reasoning": false },
+    "openai:gpt-4.1-mini": { "input": 0.40, "output": 1.60, "cachedInput": 0.10, "contextWindow": 1047576, "reasoning": false },
+    "openai:gpt-4.1-nano": { "input": 0.10, "output": 0.40, "cachedInput": 0.025, "contextWindow": 1047576, "reasoning": false },
+    "openai:gpt-4o": { "input": 2.50, "output": 10.00, "cachedInput": 1.25, "contextWindow": 128000, "reasoning": false },
+    "openai:gpt-4o-mini": { "input": 0.15, "output": 0.60, "cachedInput": 0.075, "contextWindow": 128000, "reasoning": false },
+    "openai:o3-mini": { "input": 1.10, "output": 4.40, "cachedInput": 0.55, "contextWindow": 200000, "reasoning": true },
+    "openai:o3": { "input": 2.00, "output": 8.00, "cachedInput": 0.50, "contextWindow": 200000, "reasoning": true },
+    "openai:o4-mini": { "input": 1.10, "output": 4.40, "cachedInput": 0.275, "contextWindow": 200000, "reasoning": true },
+    "openai:gpt-5": { "input": 1.25, "output": 10.00, "cachedInput": 0.125, "contextWindow": 400000, "reasoning": true },
+    "openai:gpt-5-mini": { "input": 0.25, "output": 2.00, "cachedInput": 0.025, "contextWindow": 400000, "reasoning": true },
+
+    "anthropic:claude-opus-4-1": { "input": 15.00, "output": 75.00, "cachedInput": 1.50, "cacheWrite": 18.75, "contextWindow": 200000, "reasoning": true },
+    "anthropic:claude-sonnet-4-5": { "input": 3.00, "output": 15.00, "cachedInput": 0.30, "cacheWrite": 3.75, "contextWindow": 200000, "reasoning": true },
+    "anthropic:claude-sonnet-4-20250514": { "input": 3.00, "output": 15.00, "cachedInput": 0.30, "cacheWrite": 3.75, "contextWindow": 200000, "reasoning": true },
+    "anthropic:claude-3-7-sonnet-20250219": { "input": 3.00, "output": 15.00, "cachedInput": 0.30, "cacheWrite": 3.75, "contextWindow": 200000, "reasoning": true },
+    "anthropic:claude-3-5-sonnet-20241022": { "input": 3.00, "output": 15.00, "cachedInput": 0.30, "cacheWrite": 3.75, "contextWindow": 200000, "reasoning": false },
+    "anthropic:claude-3-5-haiku-20241022": { "input": 0.80, "output": 4.00, "cachedInput": 0.08, "cacheWrite": 1.00, "contextWindow": 200000, "reasoning": false },
+
+    "gemini:gemini-2.5-pro": { "input": 1.25, "output": 10.00, "cachedInput": 0.31, "contextWindow": 1048576, "reasoning": true },
+    "gemini:gemini-2.5-flash": { "input": 0.30, "output": 2.50, "cachedInput": 0.075, "contextWindow": 1048576, "reasoning": true },
+    "gemini:gemini-2.5-flash-lite": { "input": 0.10, "output": 0.40, "cachedInput": 0.025, "contextWindow": 1048576, "reasoning": true },
+    "gemini:gemini-2.0-flash": { "input": 0.10, "output": 0.40, "cachedInput": 0.025, "contextWindow": 1048576, "reasoning": false },
+
+    "deepseek:deepseek-chat": { "input": 0.27, "output": 1.10, "cachedInput": 0.07, "contextWindow": 128000, "reasoning": false },
+    "deepseek:deepseek-reasoner": { "input": 0.55, "output": 2.19, "cachedInput": 0.14, "contextWindow": 128000, "reasoning": true },
+
+    "mistral:mistral-large-latest": { "input": 2.00, "output": 6.00, "contextWindow": 128000, "reasoning": false },
+    "mistral:mistral-medium-latest": { "input": 0.40, "output": 2.00, "contextWindow": 128000, "reasoning": false },
+    "mistral:mistral-small-latest": { "input": 0.10, "output": 0.30, "contextWindow": 128000, "reasoning": false },
+    "mistral:ministral-8b-latest": { "input": 0.10, "output": 0.10, "contextWindow": 128000, "reasoning": false },
+
+    "xai:grok-3": { "input": 3.00, "output": 15.00, "contextWindow": 131072, "reasoning": false },
+    "xai:grok-3-mini": { "input": 0.30, "output": 0.50, "contextWindow": 131072, "reasoning": true },
+    "xai:grok-2-latest": { "input": 2.00, "output": 10.00, "contextWindow": 131072, "reasoning": false },
+
+    "openrouter:anthropic/claude-sonnet-4": { "input": 3.00, "output": 15.00, "cachedInput": 0.30, "cacheWrite": 3.75, "contextWindow": 200000, "reasoning": true },
+    "openrouter:openai/gpt-4.1": { "input": 2.00, "output": 8.00, "cachedInput": 0.50, "contextWindow": 1047576, "reasoning": false },
+    "openrouter:google/gemini-2.5-pro": { "input": 1.25, "output": 10.00, "cachedInput": 0.31, "contextWindow": 1048576, "reasoning": true },
+    "openrouter:google/gemini-2.5-flash": { "input": 0.30, "output": 2.50, "cachedInput": 0.075, "contextWindow": 1048576, "reasoning": true },
+    "openrouter:deepseek/deepseek-chat-v3-0324": { "input": 0.27, "output": 1.10, "cachedInput": 0.07, "contextWindow": 128000, "reasoning": false },
+    "openrouter:meta-llama/llama-3.3-70b-instruct": { "input": 0.12, "output": 0.30, "contextWindow": 131072, "reasoning": false }
+  }
+}

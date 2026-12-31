@@ -1,4 +1,5 @@
 import { getModelLimits } from './quotaManager.js';
+import { getEffectiveTierPolicy } from './tierPolicy.js';
 
 /**
  * Conservative token estimator for prose and Markdown (~3.4 chars/token).
@@ -62,6 +63,7 @@ export function fitContextToBudget({
   isPaid = false,
   modelId = 'openai/gpt-oss-120b',
   apiTier = 'free',
+  tierSimulation = undefined,
   systemPrompt = '',
   compactSystemPrompt = '',
   sections = {},
@@ -77,7 +79,11 @@ export function fitContextToBudget({
   const fullUser = safeBuild(sections);
   const baseMax = Math.max(1, Number(desiredMaxTokens) || 4096);
 
-  if (isPaid || apiTier === 'paid' || apiTier === 'developer') {
+  const simUnrestricted = tierSimulation !== undefined && tierSimulation !== ''
+    ? !getEffectiveTierPolicy({ tierSimulation }).enforceQuotaLimits
+    : false;
+
+  if (simUnrestricted || isPaid || apiTier === 'paid' || apiTier === 'developer') {
     return {
       systemPrompt,
       sections: { ...sections },

@@ -23,12 +23,67 @@ import type {
   LibraryProjectSummary,
   MemoryGraphData,
   MemoryLayout,
+  ModelCatalogEntry,
+  ProvidersApiResponse,
   QuotaDashboard,
   TagResolveResult,
   TagSuggestion,
+  TierSimulationMode,
+  UsageLedgerSummary,
   WorkspaceSearchResponse,
   WorkspaceTree
 } from '../types/ide';
+
+async function consumeNdjsonStream<T>(
+  res: Response,
+  onProgress?: (evt: any) => void,
+  emptyMsg = 'Stream ended without a result.'
+): Promise<T> {
+  const reader = res.body?.getReader();
+  if (!reader) return res.json();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finalResult: T | null = null;
+  const processLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let evt: any;
+    try {
+      evt = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    onProgress?.(evt);
+    if (evt.type === 'result' && evt.data !== undefined) {
+      finalResult = evt.data as T;
+    }
+    if (evt.type === 'error') {
+      throw new Error(evt.error || 'Stream error.');
+    }
+    if (evt.type === 'cancelled') {
+      const err = new Error('Cancelled.');
+      err.name = 'AbortError';
+      throw err;
+    }
+  };
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() || '';
+    for (const line of lines) {
+      processLine(line);
+    }
+  }
+  if (buffer.trim()) {
+    processLine(buffer);
+  }
+  if (finalResult === null) {
+    throw new Error(emptyMsg);
+  }
+  return finalResult;
+}
 
 export interface ServerWsMessage {
   event: string;
@@ -467,34 +522,7 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body?.error || `HTTP ${res.status}`);
       }
-      const reader = res.body?.getReader();
-      if (!reader) {
-        return res.json();
-      }
-      const decoder = new TextDecoder();
-      let buffer = '';
-      let finalResult: InlineAssistResponse | null = null;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-        for (const line of lines) {
-          if (!line.trim()) continue;
-          const evt = JSON.parse(line) as InlineAssistProgressEvent;
-          onProgress(evt);
-          if (evt.type === 'result' && evt.data) finalResult = evt.data;
-          if (evt.type === 'error') throw new Error(evt.error || 'Inline assist failed.');
-          if (evt.type === 'cancelled') {
-            const err = new Error('Cancelled.');
-            err.name = 'AbortError';
-            throw err;
-          }
-        }
-      }
-      if (!finalResult) throw new Error('Stream ended without a proposal.');
-      return finalResult;
+      return consumeNdjsonStream<InlineAssistResponse>(res, onProgress, 'Stream ended without a proposal.');
     },
     []
   );
@@ -524,33 +552,117 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body?.error || `HTTP ${res.status}`);
       }
-      const reader = res.body?.getReader();
-      if (!reader) return res.json();
-      const decoder = new TextDecoder();
-      let buffer = '';
-      let finalResult: ButterflyResult | null = null;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-        for (const line of lines) {
-          if (!line.trim()) continue;
-          const evt = JSON.parse(line);
-          onProgress?.(evt);
-          if (evt.type === 'result' && evt.data) finalResult = evt.data as ButterflyResult;
-          if (evt.type === 'error') throw new Error(evt.error || 'Butterfly check failed.');
-          if (evt.type === 'cancelled') {
-            const err = new Error('Cancelled.');
-            err.name = 'AbortError';
-            throw err;
-          }
-        }
-      }
-      if (!finalResult) throw new Error('Butterfly check ended without results.');
-      return finalResult;
+      return consumeNdjsonStream<ButterflyResult>(res, onProgress, 'Butterfly check ended without results.');
     },
+    []
+  );
+
+  const fetchProviders = useCallback(
+    () => apiJson<ProvidersApiResponse>('/api/llm/providers'),
+    []
+  );
+
+  const probeProvider = useCallback(
+    (payload: { providerId: string; apiKey?: string; baseUrl?: string; model?: string }) =>
+      apiJson<{
+        valid: boolean;
+        providerId?: string;
+        tier?: string;
+        models?: ModelCatalogEntry[];
+        limits?: { tpm: number | null; rpd: number | null };
+        error?: string;
+      }>('/api/llm/probe', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const fetchProviderModels = useCallback(
+    (providerId: string, refresh = false) =>
+      apiJson<{ providerId: string; liveListed: boolean; error: string | null; models: ModelCatalogEntry[] }>(
+        `/api/llm/models?providerId=${encodeURIComponent(providerId)}${refresh ? '&refresh=1' : ''}`
+      ),
+    []
+  );
+
+  const refreshPricingCatalog = useCallback(
+    () =>
+      apiJson<{ refreshed: boolean; count: number; fetchedAt: number; sources: string[]; errors?: string[] }>(
+        '/api/llm/pricing/refresh',
+        { method: 'POST' }
+      ),
+    []
+  );
+
+  const fetchUsageLedger = useCallback(
+    () => apiJson<UsageLedgerSummary>('/api/usage'),
+    []
+  );
+
+  const resetSessionUsage = useCallback(
+    () => apiJson<UsageLedgerSummary>('/api/usage/reset-session', { method: 'POST' }),
+    []
+  );
+
+  const setTierSimulation = useCallback(
+    (mode: TierSimulationMode) =>
+      apiJson<BootstrapState>('/api/config/tier-simulation', {
+        method: 'POST',
+        body: JSON.stringify({ mode })
+      }),
+    []
+  );
+
+  const fetchDesktopProviders = useCallback(
+    () => apiJson<ProvidersApiResponse>('/api/desktop/llm/providers'),
+    []
+  );
+
+  const probeDesktopProvider = useCallback(
+    (payload: { providerId: string; apiKey?: string; baseUrl?: string; model?: string }) =>
+      apiJson<{
+        valid: boolean;
+        providerId?: string;
+        tier?: string;
+        models?: ModelCatalogEntry[];
+        limits?: { tpm: number | null; rpd: number | null };
+        error?: string;
+      }>('/api/desktop/llm/probe', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }),
+    []
+  );
+
+  const fetchDesktopProviderModels = useCallback(
+    (providerId: string, refresh = false) =>
+      apiJson<{ providerId: string; liveListed: boolean; error: string | null; models: ModelCatalogEntry[] }>(
+        `/api/desktop/llm/models?providerId=${encodeURIComponent(providerId)}${refresh ? '&refresh=1' : ''}`
+      ),
+    []
+  );
+
+  const refreshDesktopPricing = useCallback(
+    () =>
+      apiJson<{ refreshed: boolean; count: number; fetchedAt: number; sources: string[]; errors?: string[] }>(
+        '/api/desktop/llm/pricing/refresh',
+        { method: 'POST' }
+      ),
+    []
+  );
+
+  const fetchDesktopUsage = useCallback(
+    () => apiJson<UsageLedgerSummary>('/api/desktop/usage'),
+    []
+  );
+
+  const setDesktopTierSimulation = useCallback(
+    (mode: TierSimulationMode) =>
+      apiJson<{ ok: boolean; tierSimulation: TierSimulationMode }>('/api/desktop/llm/tier-simulation', {
+        method: 'POST',
+        body: JSON.stringify({ mode })
+      }),
     []
   );
 
@@ -740,32 +852,7 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body?.error || `HTTP ${res.status}`);
       }
-      const reader = res.body?.getReader();
-      if (!reader) return res.json();
-      const decoder = new TextDecoder();
-      let buffer = '';
-      let finalResult: BibleRippleProposal | null = null;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-        for (const line of lines) {
-          if (!line.trim()) continue;
-          const evt = JSON.parse(line);
-          onProgress?.(evt);
-          if (evt.type === 'result' && evt.data) finalResult = evt.data as BibleRippleProposal;
-          if (evt.type === 'error') throw new Error(evt.error || 'Ripple inspection failed.');
-          if (evt.type === 'cancelled') {
-            const err = new Error('Cancelled.');
-            err.name = 'AbortError';
-            throw err;
-          }
-        }
-      }
-      if (!finalResult) throw new Error('Ripple inspection ended without results.');
-      return finalResult;
+      return consumeNdjsonStream<BibleRippleProposal>(res, onProgress, 'Ripple inspection ended without results.');
     },
     []
   );
@@ -1155,6 +1242,19 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
     runEditorCritic,
     runButterflyCheckStream,
     saveButterflyReport,
+    fetchProviders,
+    probeProvider,
+    fetchProviderModels,
+    refreshPricingCatalog,
+    fetchUsageLedger,
+    resetSessionUsage,
+    setTierSimulation,
+    fetchDesktopProviders,
+    probeDesktopProvider,
+    fetchDesktopProviderModels,
+    refreshDesktopPricing,
+    fetchDesktopUsage,
+    setDesktopTierSimulation,
     learnTaste,
     updateTasteEntry,
     undoTasteLesson,
@@ -1291,7 +1391,14 @@ export function useIdeClient(onWsEvent: (msg: ServerWsMessage) => void) {
     saveMemoryBeat,
     saveMemoryStorySection,
     saveMemoryRawFile,
-    searchWorkspace
+    searchWorkspace,
+    fetchProviders,
+    probeProvider,
+    fetchProviderModels,
+    refreshPricingCatalog,
+    fetchUsageLedger,
+    resetSessionUsage,
+    setTierSimulation
   ]);
 }
 

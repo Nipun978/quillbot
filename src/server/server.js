@@ -14,6 +14,11 @@ import {
 } from '../config/configManager.js';
 import { loadState } from '../config/stateManager.js';
 import { probeApiKey } from '../llm/quotaManager.js';
+import { getPublicProvidersMeta } from '../llm/providers.js';
+import { getEffectiveTierPolicy, TIER_SIMULATION_MODES } from '../llm/tierPolicy.js';
+import { defaultPricingCatalog } from '../llm/pricingCatalog.js';
+import { UsageLedger } from '../llm/usageLedger.js';
+import { getAllProviderKeyStatuses } from '../config/keyVault.js';
 import { syncAllFiles, getTrackedFiles } from '../rag/fileSync.js';
 import { runInitProjectWorkflow } from '../workflows/initProject.js';
 import { runBibleQuery } from '../workflows/chatBible.js';
@@ -135,8 +140,22 @@ export function createIdeServer({
   let cachedHasStoryBible = null;
   const lastAnalyzedContentMap = new Map();
   const tasteDebounceTimers = new Map();
+  const activeBgControllers = new Set();
   const lastAutosaveBackupMap = new Map();
   let chapterWizard = null;
+  const usageLedger = groqClient?.usageLedger || new UsageLedger(cwd);
+  const pricingCatalog = groqClient?.pricingCatalog || defaultPricingCatalog;
+
+  // Hook live usage/cost updates to WebSocket clients
+  if (groqClient) {
+    groqClient.onUsageUpdate = (entry, summary) => {
+      broadcast('usage:updated', { entry, summary });
+    };
+  }
+
+  function getTierPolicy() {
+    return getEffectiveTierPolicy(activeConfig || {});
+  }
 
   function isTasteEligiblePath(relPath = '') {
     const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
@@ -166,21 +185,27 @@ export function createIdeServer({
         const latestContent = await fs.readFile(fullPath, 'utf8');
         const baselineContent = lastAnalyzedContentMap.get(relPath) ?? '';
         const bgController = new AbortController();
-        const res = await learnFromAuthorChange({
-          cwd,
-          groqClient,
-          vectorStore,
-          embedder,
-          config: activeConfig,
-          sourcePath: relPath,
-          changeKind: 'ide_save',
-          scope,
-          beforeContent: baselineContent,
-          afterContent: latestContent,
-          contextLabel: relPath,
-          signal: bgController.signal,
-          onRetryWait: null
-        });
+        activeBgControllers.add(bgController);
+        let res;
+        try {
+          res = await learnFromAuthorChange({
+            cwd,
+            groqClient,
+            vectorStore,
+            embedder,
+            config: activeConfig,
+            sourcePath: relPath,
+            changeKind: 'ide_save',
+            scope,
+            beforeContent: baselineContent,
+            afterContent: latestContent,
+            contextLabel: relPath,
+            signal: bgController.signal,
+            onRetryWait: null
+          });
+        } finally {
+          activeBgControllers.delete(bgController);
+        }
         if (res.learned) {
           lastAnalyzedContentMap.set(relPath, latestContent);
           broadcast('workspace:filesChanged', { paths: [res.path], source: 'taste' });
@@ -258,6 +283,12 @@ export function createIdeServer({
       }
     } catch {}
 
+    let usage = null;
+    try {
+      usage = await usageLedger.getSummary(activeConfig, cwd);
+    } catch {}
+
+    const tierPolicy = getTierPolicy();
     const initialized = await hasConfig(cwd);
 
     return {
@@ -269,6 +300,8 @@ export function createIdeServer({
       enhancedWritingStyle: activeConfig?.enhancedWritingStyle || '',
       reasoningEffort: activeConfig?.generation?.defaultReasoningEffort || 'medium',
       planningCreativity: 'balanced',
+      tierSimulation: tierPolicy.mode,
+      isRestricted: tierPolicy.isRestricted,
       activeChapter: state.activeChapter || 1,
       activeBeat: state.activeBeat || 1,
       activeSessionId: conversationMgr?.current?.id || 'none',
@@ -276,11 +309,13 @@ export function createIdeServer({
       lanceDbChunks,
       isSyncing,
       models: activeConfig?.models || {},
+      modelSlots: activeConfig?.modelSlots || {},
       ollama: {
         ...(activeConfig?.ollama || {}),
         status: ollamaStatus
       },
-      quota
+      quota,
+      usage
     };
   }
 
@@ -357,29 +392,128 @@ export function createIdeServer({
   }));
 
   app.get('/api/config/api-key', (_req, res) => {
-    const masked = maskConfigForUi(activeConfig || {});
+    const masked = maskConfigForUi(activeConfig || {}, { hostKeys: groqClient?.hostKeys || null });
     res.json({
       groqApiKey: '',
       hasGroqApiKey: Boolean(masked.hasGroqApiKey),
-      maskedGroqApiKey: masked.maskedGroqApiKey || ''
+      maskedGroqApiKey: masked.groqApiKeyMasked || ''
     });
   });
 
+  // ----------------------------
+  // Multi-Provider BYOK, Pricing, Usage & Tier Simulation Routes
+  // ----------------------------
+  app.get('/api/llm/providers', (_req, res) => {
+    const statuses = getAllProviderKeyStatuses(activeConfig || {}, { hostKeys: groqClient?.hostKeys || null });
+    res.json({
+      providers: getPublicProvidersMeta(),
+      statuses,
+      modelSlots: activeConfig?.modelSlots || {},
+      fallbackModel: activeConfig?.fallbackModel || { enabled: false, provider: '', model: '' },
+      customPricing: activeConfig?.customPricing || {},
+      budget: activeConfig?.budget || { warningThresholdUsd: null, warningScope: 'daily' },
+      tierSimulation: getTierPolicy().mode,
+      catalog: pricingCatalog.getCatalogSummary()
+    });
+  });
+
+  app.post('/api/llm/probe', asyncRoute(async (req, res) => {
+    const { providerId = 'groq', apiKey = '', baseUrl = '', model = '' } = req.body || {};
+    if (groqClient?.probeProvider) {
+      const result = await groqClient.probeProvider({ providerId, apiKey, baseUrl, model });
+      res.json(result);
+      return;
+    }
+    const result = await probeApiKey({ apiKey: String(apiKey || activeConfig?.groqApiKey || '').trim(), model: model || undefined, baseUrl: baseUrl || undefined });
+    res.json(result);
+  }));
+
+  app.get('/api/llm/models', asyncRoute(async (req, res) => {
+    const providerId = String(req.query.providerId || 'groq').trim().toLowerCase();
+    const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    if (refresh) {
+      await pricingCatalog.refreshCatalog({ force: true }).catch(() => {});
+    }
+    const conn = groqClient?._getProviderConnection ? groqClient._getProviderConnection(providerId) : { apiKey: activeConfig?.groqApiKey || '', baseUrl: '' };
+    const listing = await pricingCatalog.listProviderModels({
+      providerId,
+      apiKey: conn.apiKey,
+      baseUrl: conn.baseUrl,
+      config: activeConfig
+    });
+    res.json(listing);
+  }));
+
+  app.get('/api/llm/pricing', (_req, res) => {
+    res.json({
+      summary: pricingCatalog.getCatalogSummary(),
+      customPricing: activeConfig?.customPricing || {}
+    });
+  });
+
+  app.post('/api/llm/pricing/refresh', asyncRoute(async (_req, res) => {
+    const result = await pricingCatalog.refreshCatalog({ force: true });
+    res.json({
+      ...result,
+      summary: pricingCatalog.getCatalogSummary()
+    });
+  }));
+
+  app.get('/api/usage', asyncRoute(async (_req, res) => {
+    const summary = await usageLedger.getSummary(activeConfig, cwd);
+    res.json(summary);
+  }));
+
+  app.post('/api/usage/reset-session', asyncRoute(async (_req, res) => {
+    usageLedger.resetSession();
+    const summary = await usageLedger.getSummary(activeConfig, cwd);
+    broadcast('usage:updated', { entry: null, summary });
+    res.json(summary);
+  }));
+
+  app.post('/api/config/tier-simulation', asyncRoute(async (req, res) => {
+    const requested = String(req.body?.mode || 'off').trim().toLowerCase();
+    if (!TIER_SIMULATION_MODES.includes(requested)) {
+      res.status(400).json({ error: `Invalid tier simulation mode "${requested}". Expected off, free, or paid.` });
+      return;
+    }
+    const saved = await validateAndSaveConfigUpdate(cwd, { tierSimulation: requested, skipProbe: true, allowNoKeys: true }, { hostKeys: groqClient?.hostKeys || null });
+    activeConfig = saved.config;
+    groqClient?.updateConfig?.(activeConfig);
+    vectorStore?.updateConfig?.(activeConfig);
+    if (conversationMgr) conversationMgr.config = activeConfig;
+    performSync('tier-switch').catch(() => {});
+    const bootstrap = await buildBootstrapPayload();
+    broadcast('config:updated', { config: bootstrap.config, status: bootstrap });
+    if (bootstrap.quota) {
+      broadcast('quota:updated', { quota: bootstrap.quota });
+    }
+    res.json(bootstrap);
+  }));
+
   app.post('/api/onboarding/probe', asyncRoute(async (req, res) => {
-    const { apiKey, model } = req.body || {};
+    const { apiKey, model, providerId = 'groq', baseUrl = '' } = req.body || {};
+    if (providerId && providerId !== 'groq' && groqClient?.probeProvider) {
+      const result = await groqClient.probeProvider({ providerId, apiKey: String(apiKey || '').trim(), model, baseUrl });
+      res.json(result);
+      return;
+    }
     const targetKey = String(apiKey || activeConfig?.groqApiKey || '').trim();
     const targetModel = model || activeConfig?.models?.small || 'openai/gpt-oss-20b';
-    const result = await probeApiKey({ apiKey: targetKey, model: targetModel });
+    const result = await probeApiKey({ apiKey: targetKey, model: targetModel, baseUrl: baseUrl || undefined });
     res.json(result);
   }));
 
   app.post('/api/onboarding/save', asyncRoute(async (req, res) => {
-    let saved = await validateAndSaveConfigUpdate(cwd, req.body || {});
+    let saved = await validateAndSaveConfigUpdate(cwd, req.body || {}, { hostKeys: groqClient?.hostKeys || null });
     activeConfig = saved.config;
     groqClient?.updateConfig?.(activeConfig);
     embedder?.updateConfig?.(activeConfig);
     vectorStore?.updateConfig?.(activeConfig);
     reranker?.updateConfig?.(activeConfig);
+    if (conversationMgr) {
+      conversationMgr.config = activeConfig;
+    }
 
     if (embedder?.checkConnection) {
       try {
@@ -446,7 +580,7 @@ export function createIdeServer({
 
     const wantContent = mode === 'all' || mode === 'content';
     const wantRag = mode === 'all' || mode === 'rag';
-    const isPaid = activeConfig?.apiTier === 'paid' || activeConfig?.apiTier === 'developer';
+    const isPaid = getTierPolicy().isPaid;
 
     const contentPromise = wantContent
       ? searchWorkspaceContent(cwd, rawQuery, {
@@ -742,7 +876,7 @@ export function createIdeServer({
           bm25TopK: 8,
           sourceTypes: ['story-bible'],
           authorityTiers: [1],
-          isPaid: activeConfig?.apiTier === 'paid' || activeConfig?.apiTier === 'developer'
+          isPaid: getTierPolicy().allowReferences
         });
         const ranked = await reranker.rerank({ queryText: qText, candidates, topK: 4 });
         if (ranked.length > 0) {
@@ -767,36 +901,42 @@ ${previousDraft ? `\nPrevious Draft to Revise:\n${String(previousDraft).trim()}\
 ${schemaHint}
 For any detail NOT explicitly stated by the author or established canon, write "Not specified by author". Do NOT invent unrequested facts or plot twists.`;
 
-    const isPaid = activeConfig?.apiTier === 'paid' || activeConfig?.apiTier === 'developer';
+    const isPaid = getTierPolicy().isPaid;
     const abortController = new AbortController();
-    res.on('close', () => {
+    const onDisconnect = () => {
       if (!res.writableEnded) abortController.abort();
-    });
-    await enforceWorkflowCooldown({
-      groqClient,
-      config: activeConfig,
-      activeUi: {
-        isInteractive: !isPaid,
-        signal: abortController.signal
-      },
-      modelKey: 'large',
-      estimatedTokens: 1200
-    });
+    };
+    res.on('close', onDisconnect);
+    let draft;
+    try {
+      await enforceWorkflowCooldown({
+        groqClient,
+        config: activeConfig,
+        activeUi: {
+          isInteractive: !isPaid,
+          signal: abortController.signal
+        },
+        modelKey: 'large',
+        estimatedTokens: 1200
+      });
 
-    const draft = await groqClient.chatCompletion({
-      model: 'large',
-      messages: [
-        { role: 'system', content: BIBLE_ENTRY_ONLY_SYSTEM_PROMPT },
-        { role: 'user', content: userPrompt }
-      ],
-      temperature: 0.1,
-      maxTokens: 2048,
-      reasoningEffort: 'medium',
-      sessionId: `bible_entity_${info.kind}`,
-      workflow: 'CREATE_BIBLE_ENTRY',
-      signal: abortController.signal
-    });
-    groqClient?.quotaManager?.recordGenerationEnd?.();
+      draft = await groqClient.chatCompletion({
+        model: 'large',
+        messages: [
+          { role: 'system', content: BIBLE_ENTRY_ONLY_SYSTEM_PROMPT },
+          { role: 'user', content: userPrompt }
+        ],
+        temperature: 0.1,
+        maxTokens: 2048,
+        reasoningEffort: 'medium',
+        sessionId: `bible_entity_${info.kind}`,
+        workflow: 'CREATE_BIBLE_ENTRY',
+        signal: abortController.signal
+      });
+      groqClient?.quotaManager?.recordGenerationEnd?.();
+    } finally {
+      res.off('close', onDisconnect);
+    }
 
     const rawCleanedDraft = String(draft || '')
       .trim()
@@ -936,7 +1076,7 @@ For any detail NOT explicitly stated by the author or established canon, write "
   // Inline @ / # Tag Suggestion & Resolution API (autocomplete + click-to-jump)
   // ----------------------------
   async function loadWorkspaceTagFiles(extraFilePath = '') {
-    const isPaid = activeConfig?.apiTier === 'paid' || activeConfig?.apiTier === 'developer';
+    const isPaid = getTierPolicy().isPaid;
     const collected = [];
     const seen = new Set();
     const walkDir = async (dirRel) => {
@@ -1067,7 +1207,7 @@ For any detail NOT explicitly stated by the author or established canon, write "
       res.status(400).json({ error: 'tag is required.' });
       return;
     }
-    const isPaid = activeConfig?.apiTier === 'paid' || activeConfig?.apiTier === 'developer';
+    const isPaid = getTierPolicy().isPaid;
     // Guard explicit file refs against path traversal before loading
     const maybeFileMatch = rawTag.match(/^@\[?([A-Za-z0-9_.\-/\\]+\.(?:md|txt))/i);
     if (maybeFileMatch) {
@@ -1534,9 +1674,15 @@ For any detail NOT explicitly stated by the author or established canon, write "
     if (kind === 'plan') {
       const planRaw = content || await fs.readFile(fullPath, 'utf8').catch(() => '');
       const beats = parseBeatsFromPlan(planRaw);
-      const matched = beats.find((b) => b.num === targetBeat) || beats[0];
+      const matched = targetBeat !== undefined && targetBeat !== null
+        ? beats.find((b) => b.num === Number(targetBeat))
+        : beats[0];
       if (!matched) {
-        res.status(400).json({ error: 'No beats found in plan.md to audit.' });
+        if (beats.length === 0) {
+          res.status(400).json({ error: 'No beats found in plan.md to audit.' });
+        } else {
+          res.status(404).json({ error: `Beat ${targetBeat} not found in plan.md. Available beats: ${beats.map((b) => b.num).join(', ')}.` });
+        }
         return;
       }
       const header = parseChapterPlanHeader(planRaw);
@@ -1957,14 +2103,16 @@ For any detail NOT explicitly stated by the author or established canon, write "
     activeWorkflow = wfState;
     broadcast('workflow:started', { sessionId, command: trimmed });
 
-    // Bind live Groq retry/quota hooks for this active run
+    // Bind live retry/quota hooks for this active run
     if (groqClient) {
       groqClient.activeSignal = adapter.signal;
-      groqClient.onRetryWait = async (targetWait, model) => {
+      groqClient.onRetryWait = async (targetWait, model, _reqWait, _attempt, _sig, reason, providerId) => {
+        if (targetWait <= 0) return;
         const handler = adapter.createCooldownHandler({
-          isPaid: false,
+          isPaid: getTierPolicy().isPaid,
           model,
-          reason: 'rate_limit_429'
+          reason: reason || 'rate_limit_429',
+          providerId
         });
         await handler(targetWait, targetWait, adapter.signal);
       };
@@ -2108,17 +2256,44 @@ For any detail NOT explicitly stated by the author or established canon, write "
             adapter.notify('success', `Loaded archived session [${current?.id}].`);
           }
         }
+      } else if (lower === '/tier' || lower.startsWith('/tier ')) {
+        const modeArg = trimmed.slice(5).trim().toLowerCase();
+        if (!modeArg) {
+          const policy = getTierPolicy();
+          adapter.notify('info', `Tier Simulation is **${policy.mode}** (${policy.label}). Usage: \`/tier off|free|paid\``);
+        } else if (!TIER_SIMULATION_MODES.includes(modeArg)) {
+          adapter.notify('warn', `Invalid tier mode "${modeArg}". Use \`/tier off\`, \`/tier free\`, or \`/tier paid\`.`);
+        } else {
+          const saved = await validateAndSaveConfigUpdate(cwd, { tierSimulation: modeArg, skipProbe: true, allowNoKeys: true }, { hostKeys: groqClient?.hostKeys || null });
+          activeConfig = saved.config;
+          groqClient?.updateConfig?.(activeConfig);
+          vectorStore?.updateConfig?.(activeConfig);
+          if (conversationMgr) conversationMgr.config = activeConfig;
+          performSync('tier-switch').catch(() => {});
+          const bootstrap = await buildBootstrapPayload();
+          broadcast('config:updated', { config: bootstrap.config, status: bootstrap });
+          if (bootstrap.quota) broadcast('quota:updated', { quota: bootstrap.quota });
+          adapter.notify('success', `Tier Simulation switched to **${modeArg}** (${getEffectiveTierPolicy(activeConfig).label}).`);
+        }
+      } else if (lower === '/cost' || lower === '/usage') {
+        const summary = await usageLedger.getSummary(activeConfig, cwd);
+        const fmt = (n) => `$${(Number(n) || 0).toFixed(4)}`;
+        adapter.notify(
+          'info',
+          `**Estimated Usage Cost**\n- Session: **${fmt(summary.session.costUsd)}** (${summary.session.totalTokens.toLocaleString()} tok, ${summary.session.requests} req)\n- Today (${summary.todayKey}): **${fmt(summary.today.costUsd)}** (${summary.today.totalTokens.toLocaleString()} tok, ${summary.today.requests} req)\n- Project Total: **${fmt(summary.totals.costUsd)}** (${summary.totals.totalTokens.toLocaleString()} tok, ${summary.totals.requests} req)`
+        );
       } else if (lower === '/status') {
         const st = await buildStatusPayload();
         adapter.emitMeta('status_snapshot', st);
+        const todayCost = st.usage?.today?.costUsd ?? 0;
         adapter.notify(
           'info',
-          `**${st.projectTitle}** — Active: Chapter ${st.activeChapter}, Beat ${st.activeBeat} | Tracked Files: ${st.trackedFilesCount} | LanceDB Chunks: ${st.lanceDbChunks} | Planning Mode: balanced | Tier: ${activeConfig?.apiTier || 'free'}`
+          `**${st.projectTitle}** — Active: Chapter ${st.activeChapter}, Beat ${st.activeBeat} | Tracked Files: ${st.trackedFilesCount} | LanceDB Chunks: ${st.lanceDbChunks} | Tier Sim: **${st.tierSimulation}** | Today Cost: **$${Number(todayCost).toFixed(4)}**`
         );
       } else if (lower === '/help') {
         adapter.notify(
           'info',
-          'Available commands: `/write`, `/plan`, `/bible`, `/init`, `/export`, `/sync`, `/status`, `/config`, `/new`, `/load`, `/archive` — or ask any question directly to query all project files via Hybrid RAG.'
+          'Available commands: `/write`, `/plan`, `/bible`, `/init`, `/export`, `/sync`, `/tier [off|free|paid]`, `/cost`, `/status`, `/config`, `/new`, `/load`, `/archive` — or ask any question directly to query all project files via Hybrid RAG.'
         );
       } else if (lower === '/config') {
         adapter.emitMeta('open_modal', { modal: 'settings' });
@@ -2296,14 +2471,31 @@ For any detail NOT explicitly stated by the author or established canon, write "
       ollamaStatus = next;
       broadcast('ollama:status', next);
     },
+    updateConfig: (next) => {
+      activeConfig = next;
+      if (conversationMgr) conversationMgr.config = next;
+      buildBootstrapPayload()
+        .then((b) => broadcast('config:updated', { config: b.config, status: b }))
+        .catch(() => {});
+    },
     getConfig: () => activeConfig,
     close: async () => {
       for (const timer of tasteDebounceTimers.values()) {
         clearTimeout(timer);
       }
       tasteDebounceTimers.clear();
+      for (const ctrl of activeBgControllers) {
+        try { ctrl.abort(); } catch {}
+      }
+      activeBgControllers.clear();
       chapterWizard?.dispose?.();
       activeWorkflow?.adapter?.abort();
+      if (activeWorkflow?.promise) {
+        await Promise.race([
+          activeWorkflow.promise.catch(() => {}),
+          new Promise((r) => setTimeout(r, 1500))
+        ]);
+      }
       if (wss) {
         for (const ws of clients) {
           try { ws.terminate(); } catch {}

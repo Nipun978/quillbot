@@ -10,13 +10,15 @@ import {
   Pencil,
   Plus,
   Search,
+  Settings,
   Sparkles,
   Sun,
   Trash2,
-  Wrench,
   X
 } from 'lucide-react';
+import { ThemeSelect } from '../common/ThemeSelect';
 import quillbotIcon from '../../assets/quillbot-icon.png';
+import quillbotIconLight from '../../assets/quillbot-icon-light.png';
 import {
   THEME_OPTIONS,
   isDarkTheme,
@@ -243,7 +245,7 @@ export function LibraryHubView({
       >
         <div className="flex items-center gap-2.5">
           <img
-            src={quillbotIcon}
+            src={isDarkTheme(theme) ? quillbotIcon : quillbotIconLight}
             alt="Quillbot Studio"
             className="w-7 h-7 rounded-lg shadow-sm object-cover shrink-0"
           />
@@ -259,22 +261,35 @@ export function LibraryHubView({
           <button
             type="button"
             onClick={onOpenDependencySetup}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs border transition-colors hover:bg-[var(--bg-hover)]"
+            title={
+              ollamaBootStatus?.checking
+                ? 'Starting Ollama…'
+                : depsOk
+                  ? 'Settings (System Ready)'
+                  : 'Settings (Check Dependencies)'
+            }
+            aria-label="Settings"
+            className="relative inline-flex items-center justify-center p-2 rounded-lg border transition-colors hover:bg-[var(--bg-hover)]"
             style={{
-              borderColor: depsOk ? 'var(--border)' : 'rgba(245, 158, 11, 0.4)',
-              color: depsOk ? 'var(--text-secondary)' : '#fbbf24'
+              borderColor: depsOk ? 'var(--border)' : 'rgba(245, 158, 11, 0.45)',
+              color: depsOk ? 'var(--text-secondary)' : 'var(--warn)'
             }}
           >
             {ollamaBootStatus?.checking ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <Loader2 className="w-4 h-4 animate-spin" />
             ) : (
-              <Wrench className="w-3.5 h-3.5" />
+              <Settings className="w-4 h-4" />
             )}
-            {ollamaBootStatus?.checking
-              ? 'Starting Ollama…'
-              : depsOk
-                ? 'System Ready'
-                : 'Check Dependencies'}
+            <span
+              className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full"
+              style={{
+                background: ollamaBootStatus?.checking
+                  ? 'var(--accent)'
+                  : depsOk
+                    ? 'var(--success)'
+                    : 'var(--warn)'
+              }}
+            />
           </button>
 
           {/* Theme Dropdown */}
@@ -692,19 +707,18 @@ export function LibraryHubView({
                 </div>
               </div>
 
-              <label className="block space-y-1">
+              <div className="space-y-1">
                 <span className="text-xs font-medium">Default Reasoning Effort</span>
-                <select
+                <ThemeSelect
                   value={newEffort}
-                  onChange={(e) => setNewEffort(e.target.value as 'low' | 'medium' | 'high')}
-                  className="w-full px-3 py-2 rounded-lg border text-xs outline-none"
-                  style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
-                >
-                  <option value="low">Low — Fast drafting</option>
-                  <option value="medium">Medium — Balanced planning & prose (Recommended)</option>
-                  {isPaid && <option value="high">High — Deepest reasoning (Paid Tier)</option>}
-                </select>
-              </label>
+                  onChange={(v) => setNewEffort(v as 'low' | 'medium' | 'high')}
+                  options={[
+                    { value: 'low', label: 'Low — Fast drafting' },
+                    { value: 'medium', label: 'Medium — Balanced planning & prose (Recommended)' },
+                    ...(isPaid ? [{ value: 'high', label: 'High — Deepest reasoning (Paid Tier)' }] : [])
+                  ]}
+                />
+              </div>
 
               <div className="space-y-1.5">
                 <span className="text-xs font-medium">Story Synopsis (Optional)</span>

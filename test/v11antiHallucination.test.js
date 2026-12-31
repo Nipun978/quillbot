@@ -130,9 +130,10 @@ test('Reasoning Config Persistence: Paid tier gating and auto-clamping on load',
     const loadedMed = await loadConfig(tmpDir);
     assert.equal(loadedMed.generation.defaultReasoningEffort, 'medium');
 
-    // Free tier: attempting 'high' auto-clamps to 'medium'
+    // Free tier simulation: attempting 'high' auto-clamps to 'medium'
     const highFreeConfig = {
       ...defaults,
+      tierSimulation: 'free',
       apiTier: 'free',
       generation: { ...defaults.generation, defaultReasoningEffort: 'high' }
     };

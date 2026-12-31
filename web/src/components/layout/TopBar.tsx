@@ -26,6 +26,7 @@ interface TopBarProps {
   onOpenQuickOpen: () => void;
   onOpenExport: () => void;
   onOpenSettings: () => void;
+  onLogoClick?: () => void;
   isDesktop?: boolean;
   projects?: LibraryProjectSummary[];
   activeProjectDir?: string | null;
@@ -44,6 +45,7 @@ export function TopBar({
   onOpenQuickOpen,
   onOpenExport,
   onOpenSettings,
+  onLogoClick,
   isDesktop = false,
   projects = [],
   activeProjectDir = null,
@@ -89,22 +91,25 @@ export function TopBar({
         </button>
 
         <div className="flex items-center gap-2 min-w-0">
-          {isDesktop && onBackToLibrary && (
-            <button
-              type="button"
-              onClick={onBackToLibrary}
-              title="Back to Workspace Library Hub"
-              className="p-1.5 rounded-md transition-colors hover:bg-[var(--bg-hover)] shrink-0"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              <FolderKanban className="w-4 h-4" />
-            </button>
-          )}
-          <img
-            src={isDarkTheme(theme) ? quillbotIcon : quillbotIconLight}
-            alt="Quillbot"
-            className="w-6 h-6 rounded-md shadow-sm shrink-0 object-cover"
-          />
+          <button
+            type="button"
+            onClick={() => {
+              if (isDesktop && onBackToLibrary) {
+                onBackToLibrary();
+              } else if (onLogoClick) {
+                onLogoClick();
+              }
+            }}
+            title="Home"
+            aria-label="Home"
+            className="p-0.5 rounded-lg transition-colors hover:bg-[var(--bg-hover)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)] shrink-0"
+          >
+            <img
+              src={isDarkTheme(theme) ? quillbotIcon : quillbotIconLight}
+              alt="Quillbot Home"
+              className="w-6 h-6 rounded-md shadow-sm object-cover block"
+            />
+          </button>
           {isDesktop && onSwitchProject && projects.length > 0 ? (
             <div className="relative min-w-0" ref={projectMenuRef}>
               <button

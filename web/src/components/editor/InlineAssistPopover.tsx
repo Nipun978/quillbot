@@ -85,12 +85,19 @@ export function InlineAssistPopover({
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        abortRef.current?.abort();
         onDiscard();
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [onDiscard]);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   // Clamp and auto-flip above/below cursor or selection so buttons are never clipped
   useLayoutEffect(() => {

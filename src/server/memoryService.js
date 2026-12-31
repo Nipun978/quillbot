@@ -446,6 +446,9 @@ export async function saveMemoryStorySection(cwd, { sectionId = '', title = '', 
 }
 
 export async function saveMemoryRawFile(cwd, { target = 'story-so-far', chapterNum = null, content = '' } = {}) {
+  if (target !== 'story-so-far' && target !== 'chapter') {
+    throw new Error(`Invalid memory target "${target}". Expected "story-so-far" or "chapter".`);
+  }
   await ensureCondensedDirectories(cwd, target === 'chapter' ? Number(chapterNum) : null);
   let filePath;
   let relPath;

@@ -15,6 +15,7 @@ import {
   Sparkles
 } from 'lucide-react';
 import quillbotIcon from '../../assets/quillbot-icon.png';
+import quillbotIconLight from '../../assets/quillbot-icon-light.png';
 import type {
   DependencyCheckStatus,
   DesktopSetupProgress,
@@ -147,7 +148,7 @@ export function DependencySetupView({
   const needsOllamaInstall = deps.ollama.isLocal && !deps.ollama.running;
   const needsModelPull = !deps.ollama.embeddingModelReady;
   const needsReranker = !deps.reranker.cached;
-  const hasKey = deps.groq.configured || Boolean(keyStatus?.ok);
+  const hasKey = keyStatus !== null ? Boolean(keyStatus.ok) : deps.groq.configured;
   const canAutoConfigure = needsOllamaInstall || needsModelPull || needsReranker || (!deps.groq.configured && Boolean(groqApiKey.trim()));
   const allHealthy = deps.runtime.ok && deps.ollama.running && deps.ollama.embeddingModelReady && deps.reranker.cached && hasKey;
 
@@ -199,7 +200,7 @@ export function DependencySetupView({
         >
           <div className="flex items-center gap-3">
             <img
-              src={quillbotIcon}
+              src={document.documentElement.classList.contains('dark') || (document.documentElement.dataset.theme || '').includes('dark') ? quillbotIcon : quillbotIconLight}
               alt="Quillbot Studio"
               className="w-10 h-10 rounded-xl shadow-sm object-cover shrink-0"
             />

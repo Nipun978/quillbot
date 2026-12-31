@@ -259,8 +259,9 @@ export async function createLibraryProject({
   const { slug, projectDir } = await resolveUniqueProjectDir(resolvedLib, baseSlug);
 
   const baseConfig = getDefaultConfig();
+  const tierSimulation = defaults.tierSimulation || baseConfig.tierSimulation || 'off';
   const apiTier = defaults.apiTier || baseConfig.apiTier;
-  const isPaid = apiTier === 'paid' || apiTier === 'developer';
+  const isPaid = tierSimulation === 'free' ? false : (tierSimulation === 'paid' || tierSimulation === 'off' ? true : (apiTier === 'paid' || apiTier === 'developer'));
   const safeEffort = !isPaid && reasoningEffort === 'high' ? 'medium' : (reasoningEffort || 'medium');
 
   const cleanSynopsis = String(synopsis || '').trim();
@@ -271,6 +272,7 @@ export async function createLibraryProject({
     enhancedWritingStyle: '',
     synopsis: cleanSynopsis,
     groqApiKey: '',
+    tierSimulation,
     apiTier,
     cooldownSeconds: defaults.cooldownSeconds !== undefined
       ? defaults.cooldownSeconds
@@ -280,6 +282,8 @@ export async function createLibraryProject({
       ...baseConfig.models,
       ...(defaults.models || {})
     },
+    modelSlots: defaults.modelSlots || baseConfig.modelSlots,
+    providers: defaults.providers ? { ...baseConfig.providers, ...defaults.providers } : baseConfig.providers,
     ollama: {
       ...baseConfig.ollama,
       ...(defaults.ollama || {})
@@ -357,16 +361,25 @@ export async function importExistingProject({
 
   if (!(await hasConfig(targetDir))) {
     const baseConfig = getDefaultConfig();
+    const tierSimulation = defaults.tierSimulation || baseConfig.tierSimulation || 'off';
     const apiTier = defaults.apiTier || baseConfig.apiTier;
-    const isPaid = apiTier === 'paid' || apiTier === 'developer';
+    const isPaid = tierSimulation === 'free' ? false : (tierSimulation === 'paid' || tierSimulation === 'off' ? true : (apiTier === 'paid' || apiTier === 'developer'));
     const newConfig = {
       ...baseConfig,
       projectTitle: path.basename(targetDir),
       groqApiKey: '',
+      tierSimulation,
       apiTier,
-      cooldownSeconds: isPaid ? 0 : baseConfig.cooldownSeconds,
+      cooldownSeconds: defaults.cooldownSeconds !== undefined
+        ? defaults.cooldownSeconds
+        : (isPaid ? 0 : baseConfig.cooldownSeconds),
+      rateLimits: defaults.rateLimits || baseConfig.rateLimits,
       ollama: { ...baseConfig.ollama, ...(defaults.ollama || {}) },
-      models: { ...baseConfig.models, ...(defaults.models || {}) }
+      rag: { ...baseConfig.rag, ...(defaults.rag || {}) },
+      generation: { ...baseConfig.generation, ...(defaults.generation || {}) },
+      models: { ...baseConfig.models, ...(defaults.models || {}) },
+      modelSlots: defaults.modelSlots || baseConfig.modelSlots,
+      providers: defaults.providers ? { ...baseConfig.providers, ...defaults.providers } : baseConfig.providers
     };
     await saveConfig(newConfig, targetDir);
     await ensureProjectDirectories(targetDir, newConfig);

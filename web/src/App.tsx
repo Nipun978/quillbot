@@ -35,7 +35,7 @@ import { EditorPane, isMarkdownFilePath } from './components/editor/EditorPane';
 import { ChatSidebar } from './components/chat/ChatSidebar';
 import { ButterflyCard } from './components/chat/ButterflyCard';
 import { OnboardingModal } from './components/modals/OnboardingModal';
-import { SettingsModal } from './components/modals/SettingsModal';
+import { ControlCenterModal } from './components/modals/ControlCenterModal';
 import { ExportModal } from './components/modals/ExportModal';
 import { QuickOpenModal } from './components/modals/QuickOpenModal';
 import { TasteToast } from './components/modals/TasteToast';
@@ -43,7 +43,6 @@ import { BibleEntryCreateModal } from './components/modals/BibleEntryCreateModal
 import { BibleRippleModal } from './components/modals/BibleRippleModal';
 import { TagNavigationProvider } from './contexts/TagNavigationContext';
 import { ChapterWizardModal } from './components/modals/ChapterWizardModal';
-import { DependencySetupView } from './components/desktop/DependencySetupView';
 import { LibraryHubView } from './components/desktop/LibraryHubView';
 
 function makeId(prefix = 'id'): string {
@@ -317,13 +316,11 @@ export default function App() {
 
     if (event === 'workflow:cancelled') {
       appendTimeline({ kind: 'log', level: 'warn', content: 'Workflow cancelled.' });
-      setTabs((prev) => {
-        const next = prev.filter((t) => !t.specialKind);
-        if (activeTabId && !next.some((t) => t.id === activeTabId)) {
-          setActiveTabId(next[next.length - 1]?.id || null);
-        }
-        return next;
-      });
+      const nextTabs = tabsRef.current.filter((t) => !t.specialKind);
+      setTabs(nextTabs);
+      if (activeTabId && !nextTabs.some((t) => t.id === activeTabId)) {
+        setActiveTabId(nextTabs[nextTabs.length - 1]?.id || null);
+      }
       return;
     }
 
@@ -475,8 +472,8 @@ export default function App() {
         const lastId = lastAssistantEntryIdRef.current;
         if (lastId) {
           setTimeline((prev) =>
-            prev.map((item, idx) =>
-              idx === prev.length - 1 && (item.id === lastId || item.kind === 'assistant' || item.kind === 'stream')
+            prev.map((item) =>
+              item.id === lastId
                 ? {
                     ...item,
                     citations: citedFiles,
@@ -605,6 +602,7 @@ export default function App() {
     }
 
     if (event === 'config:updated' && data.config) {
+      const nextTierSim = data.config.tierSimulation || data.status?.tierSimulation || 'off';
       setBootstrap((prev) =>
         prev
           ? {
@@ -614,11 +612,20 @@ export default function App() {
               enhancedWritingStyle: data.config.enhancedWritingStyle ?? prev.enhancedWritingStyle,
               reasoningEffort: data.config.generation?.defaultReasoningEffort || prev.reasoningEffort,
               planningCreativity: data.config.generation?.planningCreativity || prev.planningCreativity,
+              tierSimulation: nextTierSim,
+              isRestricted: nextTierSim === 'free',
               models: data.config.models || prev.models,
+              modelSlots: data.config.modelSlots || prev.modelSlots,
+              quota: data.status?.quota || (prev.quota ? { ...prev.quota, isPaid: nextTierSim !== 'free', isRestricted: nextTierSim === 'free', tierSimulation: nextTierSim } : prev.quota),
               config: data.config
             }
           : prev
       );
+      return;
+    }
+
+    if (event === 'usage:updated' && data.summary) {
+      setBootstrap((prev) => (prev ? { ...prev, usage: data.summary } : prev));
       return;
     }
 
@@ -1573,11 +1580,16 @@ export default function App() {
   const handleSaveConfig = async (payload: Record<string, unknown>) => {
     const updated = await client.saveConfig(payload);
     setBootstrap(updated);
-    if (desktopState?.isDesktop && payload.groqApiKey) {
+    if (desktopState?.isDesktop) {
       client.saveGlobalDefaults({
-        groqApiKey: payload.groqApiKey,
+        ...(payload.groqApiKey ? { groqApiKey: payload.groqApiKey } : {}),
+        ...(payload.providerKeys ? { providerKeys: payload.providerKeys } : {}),
+        ...(payload.tierSimulation ? { tierSimulation: payload.tierSimulation } : {}),
         apiTier: payload.apiTier,
         cooldownSeconds: payload.cooldownSeconds,
+        models: payload.models,
+        modelSlots: payload.modelSlots,
+        providers: payload.providers,
         ollama: payload.ollama
       }).catch(() => {});
     }
@@ -1626,21 +1638,38 @@ export default function App() {
 
   if (desktopScreen === 'setup' && desktopState) {
     return (
-      <DependencySetupView
+      <ControlCenterModal
+        mode={setupRevisit ? 'desktop' : 'first-run'}
+        initialPage="system"
+        theme={theme}
         desktopState={desktopState}
         setupProgress={setupProgress}
         ollamaBootStatus={desktopOllamaStatus}
-        isRevisit={setupRevisit}
         onRefreshDependencies={client.fetchDesktopDependencies}
-        onProbeGroqKey={client.probeDesktopGroqKey}
         onRunSetup={client.runDesktopDependencySetup}
-        onContinue={async (skippedOllama) => {
+        onSaveGlobalDefaults={async (patch) => {
+          const res = await client.saveGlobalDefaults(patch);
+          const next = await client.fetchDesktopState(false);
+          setDesktopState(next);
+          return res;
+        }}
+        onFetchProviders={client.fetchDesktopProviders}
+        onProbeProvider={client.probeDesktopProvider}
+        onFetchProviderModels={client.fetchDesktopProviderModels}
+        onRefreshPricing={client.refreshDesktopPricing}
+        onFetchAllProjectsUsage={client.fetchDesktopUsage}
+        onChangeTierSimulation={async (nextMode) => {
+          await client.setDesktopTierSimulation(nextMode);
+          const next = await client.fetchDesktopState(false);
+          setDesktopState(next);
+        }}
+        onCompleteFirstRun={async (skippedOllama) => {
           const next = await client.completeDesktopSetup(skippedOllama);
           setDesktopState(next);
           setSetupRevisit(false);
           setDesktopScreen('library');
         }}
-        onCancelRevisit={() => {
+        onClose={() => {
           setSetupRevisit(false);
           setDesktopScreen('library');
         }}
@@ -1706,11 +1735,10 @@ export default function App() {
   }
 
   const activeTab = tabs.find((t) => t.id === activeTabId) || null;
-  const isPaid = Boolean(
-    bootstrap?.quota?.isPaid ||
-      bootstrap?.config?.apiTier === 'paid' ||
-      bootstrap?.config?.apiTier === 'developer'
-  );
+  const activeTierSim = bootstrap?.tierSimulation || bootstrap?.config?.tierSimulation || 'off';
+  const isPaid = activeTierSim === 'free'
+    ? false
+    : true;
 
   return (
     <TagNavigationProvider value={tagNavValue}>
@@ -1732,6 +1760,11 @@ export default function App() {
           setShowExport(true);
         }}
         onOpenSettings={() => setShowSettings(true)}
+        onLogoClick={() => {
+          setShowSettings(false);
+          setShowExport(false);
+          setShowQuickOpen(false);
+        }}
         isDesktop={Boolean(desktopState?.isDesktop)}
         projects={desktopState?.projects || []}
         activeProjectDir={desktopState?.activeProjectDir || null}
@@ -1978,8 +2011,15 @@ export default function App() {
 
       <StatusBar
         status={bootstrap}
+        usage={bootstrap?.usage || null}
         wsConnected={client.wsConnected}
         wizardState={wizardState}
+        onChangeTierSimulation={async (mode) => {
+          const updated = await client.setTierSimulation(mode);
+          setBootstrap(updated);
+          await refreshTreeAndStatus();
+        }}
+        onOpenSettings={() => setShowSettings(true)}
         onRestoreWizard={() => {
           client
             .navigateWizard({ minimized: false })
@@ -2159,14 +2199,35 @@ export default function App() {
       )}
 
       {showSettings && bootstrap && (
-        <SettingsModal
+        <ControlCenterModal
+          mode="project"
+          theme={theme}
           bootstrap={bootstrap}
+          desktopState={desktopState}
+          setupProgress={setupProgress}
+          ollamaBootStatus={desktopOllamaStatus}
           autosaveEnabled={autosaveEnabled}
           onToggleAutosave={() => setAutosaveEnabled((v) => !v)}
           onClose={() => setShowSettings(false)}
-          onFetchApiKey={client.fetchApiKey}
-          onProbeKey={client.probeGroqKey}
-          onSaveConfig={handleSaveConfig}
+          onSaveProjectConfig={handleSaveConfig}
+          onSaveGlobalDefaults={desktopState?.isDesktop ? client.saveGlobalDefaults : undefined}
+          onRefreshDependencies={desktopState?.isDesktop ? client.fetchDesktopDependencies : undefined}
+          onRunSetup={desktopState?.isDesktop ? client.runDesktopDependencySetup : undefined}
+          onFetchProviders={client.fetchProviders}
+          onProbeProvider={client.probeProvider}
+          onFetchProviderModels={client.fetchProviderModels}
+          onRefreshPricing={client.refreshPricingCatalog}
+          onFetchProjectUsage={client.fetchUsageLedger}
+          onFetchAllProjectsUsage={desktopState?.isDesktop ? client.fetchDesktopUsage : undefined}
+          onResetSessionUsage={client.resetSessionUsage}
+          onChangeTierSimulation={async (nextMode) => {
+            const updated = await client.setTierSimulation(nextMode);
+            setBootstrap(updated);
+            if (desktopState?.isDesktop) {
+              await client.setDesktopTierSimulation(nextMode).catch(() => {});
+            }
+            await refreshTreeAndStatus();
+          }}
         />
       )}
 

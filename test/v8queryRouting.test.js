@@ -211,7 +211,7 @@ test('/bible query always improvises via 20B model and restricts Hybrid RAG to S
       embedder: mockEmbedder,
       reranker: mockReranker,
       conversationMgr: mockConvMgr,
-      config: { rag: { rerankTopK: 5 } }
+      config: { tierSimulation: 'free', rag: { rerankTopK: 5 } }
     });
 
     assert.equal(improvisedCalledWith.model, 'small');

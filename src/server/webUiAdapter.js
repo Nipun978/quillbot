@@ -13,6 +13,9 @@ export function stripAnsi(text = '') {
  * Suspends interactive steps (text prompts, selects, review gates, document edits, cooldowns)
  * until the browser responds or the session is aborted.
  */
+import { createBackup } from '../config/backupManager.js';
+import { getEffectiveTierPolicy } from '../llm/tierPolicy.js';
+
 export class WebUiAdapter {
   constructor({ sessionId, emit, config = {}, cwd = process.cwd() }) {
     this.isCli = false;
@@ -179,12 +182,14 @@ export class WebUiAdapter {
     model = ''
   }) {
     const effectiveConfig = config || this.config;
-    const effectiveIsPaid = Boolean(
-      isPaid ||
-      effectiveConfig?.apiTier === 'paid' ||
-      effectiveConfig?.apiTier === 'developer' ||
-      quotaManager?.isPaidTier?.()
-    );
+    const effectiveIsPaid = effectiveConfig?.tierSimulation !== undefined && effectiveConfig?.tierSimulation !== ''
+      ? getEffectiveTierPolicy(effectiveConfig).isPaid
+      : Boolean(
+          isPaid ||
+          effectiveConfig?.apiTier === 'paid' ||
+          effectiveConfig?.apiTier === 'developer' ||
+          quotaManager?.isPaidTier?.()
+        );
 
     let effectiveCooldown = 0;
     if (effectiveIsPaid) {
@@ -339,9 +344,16 @@ export class WebUiAdapter {
   }
 
   async promptReferenceMaterials({ cwd, vectorStore, embedder, config }) {
+    const allowRefs = config?.tierSimulation !== undefined && config?.tierSimulation !== ''
+      ? getEffectiveTierPolicy(config).allowReferences
+      : (config?.apiTier === 'paid' || config?.apiTier === 'developer');
+    if (!allowRefs) {
+      throw new Error('Reference uploads are disabled while simulating Free Tier.');
+    }
+
     const res = await this._awaitClientResponse('prompt:request', {
       kind: 'references',
-      message: 'Add external reference materials or source notes for Story Bible generation (Paid Tier)',
+      message: 'Add external reference materials or source notes for Story Bible generation',
       allowBack: false
     });
 
@@ -364,6 +376,7 @@ export class WebUiAdapter {
       const base = path.basename(String(file?.name || 'reference'), path.extname(String(file?.name || '')));
       const sanitized = base.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || `reference-${ingested.length + 1}`;
       const targetPath = path.join(refDir, `${sanitized}.md`);
+      await createBackup(targetPath, cwd).catch(() => {});
       await fs.writeFile(targetPath, text + '\n', 'utf8');
       ingested.push(targetPath);
     }
@@ -399,6 +412,11 @@ export class WebUiAdapter {
             clearInterval(timer);
             timer = null;
           }
+          if (onAbortListener) {
+            this.abortController.signal.removeEventListener('abort', onAbortListener);
+            externalSignal?.removeEventListener?.('abort', onAbortListener);
+            onAbortListener = null;
+          }
           this.pending.delete(requestId);
         };
 
@@ -419,15 +437,19 @@ export class WebUiAdapter {
           reject(this._createAbortError('Cooldown cancelled.'));
         };
 
+        let onAbortListener = handleAbort;
         if (this.abortController.signal.aborted || externalSignal?.aborted) {
           handleAbort();
           return;
         }
+        this.abortController.signal.addEventListener('abort', onAbortListener, { once: true });
+        externalSignal?.addEventListener?.('abort', onAbortListener, { once: true });
 
         const skip = () => {
-          if (!isPaid) return;
+          if (!isPaid) return false;
           skipped = true;
           finish();
+          return true;
         };
 
         this.pending.set(requestId, {

@@ -15,6 +15,7 @@ import { INVARIANT_TEMPERATURES } from '../../config/configManager.js';
 import { createBackup } from '../../config/backupManager.js';
 import { syncAllFiles } from '../../rag/fileSync.js';
 import { resolveUiAdapter, isEscapeBack } from '../../ui/uiAdapter.js';
+import { isPaidTier } from '../../llm/tierPolicy.js';
 import { enforceWorkflowCooldown } from '../../llm/quotaManager.js';
 import { extractPrimaryHeadingName, normalizeBibleEntityKind, parseBibleEntries } from '../../parsers/bibleParser.js';
 import { parseLegacyOkfMetaLine, expandTagReferencesForRag, autoTagTextWithWorkspaceBible } from '../../parsers/tagParser.js';
@@ -176,7 +177,7 @@ async function runRagConsultation({
 
   let rerankedChunks = [];
   try {
-    const isPaid = config?.apiTier === 'paid' || config?.apiTier === 'developer';
+    const isPaid = isPaidTier(config, groqClient?.quotaManager);
     const tagExpanded = await expandTagReferencesForRag({
       queryText: `${cleanQuery} ${improvisedQuery}`,
       cwd,
@@ -236,15 +237,17 @@ async function runRagConsultation({
           String(c.source_path || '').replace(/\\/g, '/').startsWith('story-bible/references/');
         return isPaid ? isBibleDoc : (isBibleDoc && !isRef);
       });
-    } else if (!isPaid) {
-      rerankedChunks = rerankedChunks.filter((c) => (
-        c.source_type !== 'story-bible-reference' &&
-        !String(c.source_path || '').replace(/\\/g, '/').startsWith('story-bible/references/')
-      ));
-    } else if (
-      writtenProgress.hasWrittenContent &&
-      rerankedChunks.every((c) => Number(c.authority_tier) !== 2)
-    ) {
+    } else {
+      if (!isPaid) {
+        rerankedChunks = rerankedChunks.filter((c) => (
+          c.source_type !== 'story-bible-reference' &&
+          !String(c.source_path || '').replace(/\\/g, '/').startsWith('story-bible/references/')
+        ));
+      }
+      if (
+        writtenProgress.hasWrittenContent &&
+        rerankedChunks.every((c) => Number(c.authority_tier) !== 2)
+      ) {
       try {
         const tier2Candidates = await vectorStore.hybridSearch({
           ...searchOpts,
@@ -262,6 +265,7 @@ async function runRagConsultation({
         }
       } catch {
         // Supplemental Tier 2 search is best-effort
+      }
       }
     }
 

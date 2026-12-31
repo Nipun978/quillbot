@@ -240,6 +240,9 @@ export function chunkDocument({
               }
               paragraphChunk = overlapText ? `${overlapText}\n\n${trimmedPara}` : trimmedPara;
             }
+          } else {
+            // BUG FIX: don't silently drop oversized opening paragraph of a section
+            paragraphChunk = trimmedPara;
           }
 
           // If single paragraph (or paragraph with overlap) exceeds chunkSizeTokens, split by sentences

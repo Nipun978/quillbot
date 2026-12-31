@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ThemeSelect } from '../common/ThemeSelect';
 import {
   Background,
   Controls,
@@ -683,19 +684,19 @@ export function MemoryTab({
       ) : viewMode === 'raw' ? (
         <div className="flex-1 min-h-0 flex flex-col p-3 gap-2">
           <div className="flex items-center justify-between gap-2 flex-wrap">
-            <select
+            <ThemeSelect
               value={rawTarget}
-              onChange={(e) => setRawTarget(e.target.value)}
-              className="px-2.5 py-1 rounded border text-xs outline-none"
-              style={{ background: 'var(--bg-input)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
-            >
-              <option value="story-so-far">.condensed/story-so-far.md</option>
-              {data?.chapters.map((ch) => (
-                <option key={ch.chapterNum} value={`ch:${ch.chapterNum}`}>
-                  {ch.path} ({ch.title})
-                </option>
-              ))}
-            </select>
+              onChange={(v) => setRawTarget(v)}
+              className="min-w-[220px]"
+              buttonClassName="py-1"
+              options={[
+                { value: 'story-so-far', label: '.condensed/story-so-far.md' },
+                ...(data?.chapters || []).map((ch) => ({
+                  value: `ch:${ch.chapterNum}`,
+                  label: `${ch.path} (${ch.title})`
+                }))
+              ]}
+            />
             <button
               type="button"
               disabled={!rawDirty || savingRaw}

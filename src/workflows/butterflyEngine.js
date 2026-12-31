@@ -5,6 +5,7 @@ import { parseCondensedBeats, getChapterSoFarPath, padChapter } from '../config/
 import { computeCompactDiff } from '../config/tasteManager.js';
 import { parseBeatsFromPlan, parseChapterBeats } from '../parsers/planParser.js';
 import { enforceWorkflowCooldown } from '../llm/quotaManager.js';
+import { isPaidTier } from '../llm/tierPolicy.js';
 
 const STOP_WORDS = new Set([
   'the', 'and', 'for', 'that', 'with', 'from', 'this', 'into', 'have', 'were',
@@ -421,7 +422,7 @@ export async function runButterflyCheck({
     try {
       const qText = [...editTokens].slice(0, 18).join(' ');
       if (qText) {
-        const isPaid = Boolean(config?.apiTier === 'paid' || config?.apiTier === 'developer');
+        const isPaid = isPaidTier(config);
         const vec = await embedder.embedQuery(qText);
         const hits = await vectorStore.hybridSearch({
           queryText: qText,
@@ -463,7 +464,7 @@ export async function runButterflyCheck({
         modelKey: 'small',
         resolvedModel: smallModel,
         cooldownSeconds: 0,
-        isPaid: Boolean(config?.apiTier === 'paid' || config?.apiTier === 'developer'),
+        isPaid: isPaidTier(config),
         estimatedTokens: 1200,
         signal,
         onWait: async (remaining, total, waitSignal) => {

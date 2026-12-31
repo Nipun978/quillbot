@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { buildContinuityCriticSystemPrompt } from '../../llm/prompts.js';
 import { fitContextToBudget } from '../../llm/promptBudget.js';
+import { isPaidTier } from '../../llm/tierPolicy.js';
 import { loadInstructions, resolveProseVoice } from '../../config/configManager.js';
 import {
   padChapter,
@@ -105,7 +106,7 @@ export async function runContinuityCritic({
   signal = null
 }) {
   const activeVoice = resolveProseVoice(proseVoice || config?.generation?.defaultProseVoice || 'natural');
-  const isPaid = Boolean(config?.apiTier === 'paid' || config?.apiTier === 'developer');
+  const isPaid = isPaidTier(config);
   const smallModel = groqClient?.resolveModel?.('small') || config?.models?.small || 'openai/gpt-oss-20b';
 
   const formatChunks = (chunks) => {
@@ -377,7 +378,7 @@ export async function auditChapterBeatOnDemand({
   const { chapterSummary, chapterInstructions } = parseChapterPlanHeader(planContent);
   const beatClarifications = parseBeatClarifications(planContent, targetBeatNum);
 
-  const isPaid = Boolean(config?.apiTier === 'paid' || config?.apiTier === 'developer');
+  const isPaid = isPaidTier(config);
   const queryTerms = [beat.characters, beat.location, beat.title, (beat.action || '').slice(0, 220)].filter(Boolean).join(' ');
   const { tier1, tier2 } = await retrieveBeatRagContext({
     baseQueryTerms: queryTerms,

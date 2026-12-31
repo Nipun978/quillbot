@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import chalk from 'chalk';
+import { isPaidTier } from '../../llm/tierPolicy.js';
 import {
   PLAN_CHAPTER_SYSTEM_PROMPT,
   PLAN_CHAPTER_HEADER_SYSTEM_PROMPT,
@@ -607,7 +608,7 @@ export async function runEditSingleBeatPlanWorkflow({
       .filter(Boolean)
       .join(' ') || `Chapter ${chapterNum} Beat ${targetNum}`;
 
-    const isPaid = Boolean(config?.apiTier === 'paid' || config?.apiTier === 'developer');
+    const isPaid = isPaidTier(config);
     const { tier1, tier2, tier3 } = await retrieveScopedPlanContext({
       searchQuery,
       embedder,
@@ -1299,7 +1300,7 @@ export async function runPlanChapterWorkflow({
         if (res === '__back__') {
           continue;
         }
-        return;
+        return { completed: Boolean(res?.completed !== false && !res?.cancelled && !res?.paused), chapterNum, planPath: relPlanPath };
       }
       if (planAction === 'add_beat') {
         const res = await runEditSingleBeatPlanWorkflow({
@@ -1323,7 +1324,7 @@ export async function runPlanChapterWorkflow({
         if (res === '__back__') {
           continue;
         }
-        return;
+        return { completed: Boolean(res?.completed !== false && !res?.cancelled && !res?.paused), chapterNum, planPath: relPlanPath };
       }
       if (planAction === 'scratch') {
         isEditingFullPlan = false;
@@ -1497,7 +1498,7 @@ export async function runPlanChapterWorkflow({
   });
 
   const searchQuery = guidance.trim() || `Chapter ${chapterNum} plot progression and characters`;
-  const isPaid = Boolean(config?.apiTier === 'paid' || config?.apiTier === 'developer');
+  const isPaid = isPaidTier(config);
   const { tier1, tier2, tier3 } = await retrieveScopedPlanContext({
     searchQuery,
     embedder,

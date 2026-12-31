@@ -478,7 +478,8 @@ Core Rules:
    - NEVER paste delivery cues literally into dialogue tags (forbidden: "said matter-of-fact", "said personifying", "asked inquiring", "asked questioningly"). Show tone via action beats, clean "said"/"asked", or untagged alternating lines.
    - Keep silences silent; do not invent filler greetings or premature name reveals.
 4. CONTINUOUS SEAM & NO REPETITION: Continue seamlessly from the preceding prose tail. NEVER copy or repeat sentences/routines from the previous beat.
-5. OUTPUT ONLY the narrative prose for the target beat — no headings, beat markers, or commentary.`;
+5. NO INLINE PLANNING TAGS: NEVER emit @Entity, @[Multi Word], #line, or [[wikilink]] planning tags in narrative prose.
+6. OUTPUT ONLY the narrative prose for the target beat — no headings, beat markers, or commentary.`;
   }
 
   return `You are an acclaimed novelist writing prose for a novel chapter.

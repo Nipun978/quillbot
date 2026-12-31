@@ -188,7 +188,6 @@ export class VectorStore {
       }
     } catch (err) {
       if (this._isCorruptError(err)) {
-        this.wasRepaired = true;
         await this.repairCorruptedIndex();
       }
       // If index already exists or FTS not available, do not crash

@@ -422,8 +422,10 @@ describe('v29: Synopsis persistence, /init clarifications, Chapter Wizard & Stor
         content: wiz.getState().beats[0].planDraft.replace('Beat 1 action happens.', 'Maren checks the brass compass carefully.')
       });
 
-      const qState = await wiz.approvePlanForQuestions();
+      let qState = await wiz.approvePlanForQuestions();
       assert.equal(qState.phase, 'clarifications');
+      await wiz._waitForQueueIdle();
+      qState = wiz.getState();
       assert.equal(qState.clarifications.items.length, 1);
       const qCall = calls.find((c) => c.workflow === 'PLAN_BEAT_QUESTIONS');
       assert.ok(qCall && qCall.userText.includes('brass compass'), 'Questions must incorporate author plan edits');

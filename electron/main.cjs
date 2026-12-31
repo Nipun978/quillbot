@@ -30,11 +30,17 @@ function getUserDataPaths() {
   };
 }
 
+let configWriteChain = Promise.resolve();
+let vaultEncryptionStatus = { available: true, warning: '' };
+
 function getDefaultGlobalConfig() {
   return {
     lastLibraryDir: '',
     recentLibraries: [],
     groqApiKey: process.env.GROQ_API_KEY || '',
+    providerKeys: {},
+    clearedProviders: [],
+    tierSimulation: 'off',
     apiTier: 'free',
     cooldownSeconds: 45,
     rateLimits: {},
@@ -42,6 +48,11 @@ function getDefaultGlobalConfig() {
       small: 'openai/gpt-oss-20b',
       large: 'openai/gpt-oss-120b'
     },
+    modelSlots: {
+      large: { provider: 'groq', model: 'openai/gpt-oss-120b' },
+      small: { provider: 'groq', model: 'openai/gpt-oss-20b' }
+    },
+    providers: {},
     ollama: {
       baseUrl: 'http://127.0.0.1:11434',
       embeddingModel: 'embeddinggemma',
@@ -56,41 +67,95 @@ function getDefaultGlobalConfig() {
   };
 }
 
-async function readSecretGroqKey(secretPath) {
+async function atomicWriteFile(filePath, data) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   try {
-    const raw = await fs.readFile(secretPath);
-    const parsed = JSON.parse(raw.toString('utf8'));
-    if (parsed.encrypted && safeStorage.isEncryptionAvailable()) {
-      const buf = Buffer.from(parsed.data, 'base64');
-      return safeStorage.decryptString(buf);
-    }
-    return String(parsed.plain || '');
+    await fs.writeFile(tmp, data, 'utf8');
+    await fs.rename(tmp, filePath);
   } catch {
-    return '';
+    try { await fs.unlink(tmp); } catch {}
+    await fs.writeFile(filePath, data, 'utf8');
   }
 }
 
-async function writeSecretGroqKey(secretPath, apiKey) {
-  const clean = String(apiKey || '').trim();
+async function readSecretVault(secretPath) {
+  try {
+    const raw = await fs.readFile(secretPath);
+    const parsed = JSON.parse(raw.toString('utf8'));
+    if (parsed.encrypted) {
+      if (!safeStorage.isEncryptionAvailable()) {
+        vaultEncryptionStatus = {
+          available: false,
+          warning: 'OS encryption (safeStorage) is currently unavailable; encrypted API keys cannot be decrypted right now.'
+        };
+        return { keys: {}, unreadable: true };
+      }
+      const decrypted = safeStorage.decryptString(Buffer.from(parsed.data, 'base64'));
+      vaultEncryptionStatus = { available: true, warning: '' };
+      if (parsed.version === 2) {
+        const obj = JSON.parse(decrypted);
+        return { keys: obj && typeof obj === 'object' ? obj : {}, unreadable: false };
+      }
+      // Migrate legacy v1 single Groq key
+      return { keys: decrypted ? { groq: decrypted } : {}, unreadable: false };
+    }
+    // Legacy plaintext file detected — warn loudly instead of failing silently
+    vaultEncryptionStatus = {
+      available: safeStorage.isEncryptionAvailable(),
+      warning: safeStorage.isEncryptionAvailable()
+        ? ''
+        : 'OS encryption is unavailable; refusing to persist new API keys in plaintext.'
+    };
+    if (parsed.plain) {
+      return { keys: { groq: String(parsed.plain) }, unreadable: false };
+    }
+    return { keys: {}, unreadable: false };
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      vaultEncryptionStatus = {
+        available: safeStorage.isEncryptionAvailable(),
+        warning: safeStorage.isEncryptionAvailable()
+          ? ''
+          : 'OS encryption (safeStorage) is unavailable; use environment variables for API keys.'
+      };
+      return { keys: {}, unreadable: false };
+    }
+    vaultEncryptionStatus = {
+      available: safeStorage.isEncryptionAvailable(),
+      warning: `Could not read encrypted credential vault: ${err.message || err}`
+    };
+    return { keys: {}, unreadable: true };
+  }
+}
+
+async function writeSecretVault(secretPath, keysMap = {}) {
+  const cleanMap = {};
+  for (const [k, v] of Object.entries(keysMap || {})) {
+    const cleanVal = String(v || '').trim();
+    if (cleanVal) {
+      cleanMap[String(k).toLowerCase()] = cleanVal;
+    }
+  }
   await fs.mkdir(path.dirname(secretPath), { recursive: true });
-  if (!clean) {
+  if (Object.keys(cleanMap).length === 0) {
     try { await fs.unlink(secretPath); } catch {}
-    return;
+    return { saved: true, encrypted: true };
   }
-  if (safeStorage.isEncryptionAvailable()) {
-    const encryptedBuf = safeStorage.encryptString(clean);
-    await fs.writeFile(
-      secretPath,
-      JSON.stringify({ encrypted: true, data: encryptedBuf.toString('base64') }),
-      'utf8'
-    );
-  } else {
-    await fs.writeFile(
-      secretPath,
-      JSON.stringify({ encrypted: false, plain: clean }),
-      'utf8'
-    );
+  if (!safeStorage.isEncryptionAvailable()) {
+    vaultEncryptionStatus = {
+      available: false,
+      warning: 'OS encryption (safeStorage) is unavailable; refusing silent plaintext storage. Set API keys via environment variables instead.'
+    };
+    throw new Error(vaultEncryptionStatus.warning);
   }
+  const encryptedBuf = safeStorage.encryptString(JSON.stringify(cleanMap));
+  await atomicWriteFile(
+    secretPath,
+    JSON.stringify({ version: 2, encrypted: true, data: encryptedBuf.toString('base64') })
+  );
+  vaultEncryptionStatus = { available: true, warning: '' };
+  return { saved: true, encrypted: true };
 }
 
 async function loadGlobalConfig() {
@@ -102,37 +167,85 @@ async function loadGlobalConfig() {
     state = JSON.parse(raw);
   } catch {}
 
-  const storedKey = await readSecretGroqKey(secretPath);
+  const clearedProviders = Array.isArray(state.clearedProviders)
+    ? state.clearedProviders.map((s) => String(s).toLowerCase())
+    : [];
+  const clearedSet = new Set(clearedProviders);
+
+  const vault = await readSecretVault(secretPath);
+  const resolvedGroq = vault.keys.groq || (!clearedSet.has('groq') ? (defaults.groqApiKey || '') : '');
+
   return {
     ...defaults,
     ...state,
+    clearedProviders,
+    providerKeys: { ...vault.keys },
+    vaultWarning: vaultEncryptionStatus.warning || '',
+    vaultEncryptionAvailable: vaultEncryptionStatus.available,
     models: { ...defaults.models, ...(state.models || {}) },
+    modelSlots: state.modelSlots || defaults.modelSlots,
+    providers: state.providers || defaults.providers,
     ollama: { ...defaults.ollama, ...(state.ollama || {}) },
     windowBounds: { ...defaults.windowBounds, ...(state.windowBounds || {}) },
-    groqApiKey: storedKey || defaults.groqApiKey || ''
+    groqApiKey: resolvedGroq
   };
 }
 
-async function saveGlobalConfig(patch = {}) {
-  const { statePath, secretPath } = getUserDataPaths();
-  const current = await loadGlobalConfig();
-  const next = {
-    ...current,
-    ...patch,
-    models: { ...current.models, ...(patch.models || {}) },
-    ollama: { ...current.ollama, ...(patch.ollama || {}) },
-    windowBounds: { ...current.windowBounds, ...(patch.windowBounds || {}) }
+function saveGlobalConfig(patch = {}) {
+  const run = async () => {
+    const { statePath, secretPath } = getUserDataPaths();
+    const current = await loadGlobalConfig();
+    const clearedSet = new Set(current.clearedProviders || []);
+    const nextKeys = { ...(current.providerKeys || {}) };
+
+    if (patch.providerKeys && typeof patch.providerKeys === 'object') {
+      for (const [k, v] of Object.entries(patch.providerKeys)) {
+        const id = String(k).toLowerCase();
+        if (v === '' || v === null) {
+          delete nextKeys[id];
+          clearedSet.add(id);
+        } else if (typeof v === 'string' && v.trim()) {
+          nextKeys[id] = v.trim();
+          clearedSet.delete(id);
+        }
+      }
+    }
+
+    if (Object.prototype.hasOwnProperty.call(patch, 'groqApiKey')) {
+      const cleanGroq = String(patch.groqApiKey || '').trim();
+      if (!cleanGroq) {
+        delete nextKeys.groq;
+        clearedSet.add('groq');
+      } else {
+        nextKeys.groq = cleanGroq;
+        clearedSet.delete('groq');
+      }
+    }
+
+    const next = {
+      ...current,
+      ...patch,
+      clearedProviders: [...clearedSet],
+      providerKeys: nextKeys,
+      models: { ...current.models, ...(patch.models || {}) },
+      ollama: { ...current.ollama, ...(patch.ollama || {}) },
+      windowBounds: { ...current.windowBounds, ...(patch.windowBounds || {}) }
+    };
+
+    if (Object.prototype.hasOwnProperty.call(patch, 'groqApiKey') || patch.providerKeys) {
+      await writeSecretVault(secretPath, nextKeys);
+    }
+
+    next.groqApiKey = nextKeys.groq || (!clearedSet.has('groq') ? (process.env.GROQ_API_KEY || '') : '');
+
+    // Never write raw API keys into plain JSON app-state.json
+    const { groqApiKey: _omitSecret, providerKeys: _omitProviderKeys, vaultWarning: _omitWarn, vaultEncryptionAvailable: _omitAvail, ...persistable } = next;
+    await atomicWriteFile(statePath, JSON.stringify(persistable, null, 2));
+    return next;
   };
-
-  if (Object.prototype.hasOwnProperty.call(patch, 'groqApiKey')) {
-    await writeSecretGroqKey(secretPath, patch.groqApiKey);
-  }
-
-  // Never write raw groqApiKey into plain JSON app-state.json
-  const { groqApiKey: _omitSecret, ...persistable } = next;
-  await fs.mkdir(path.dirname(statePath), { recursive: true });
-  await fs.writeFile(statePath, JSON.stringify(persistable, null, 2), 'utf8');
-  return next;
+  const nextPromise = configWriteChain.then(run, run);
+  configWriteChain = nextPromise.catch(() => {});
+  return nextPromise;
 }
 
 function registerIpcHandlers() {

@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { isPaidTier } from '../llm/tierPolicy.js';
 import { input, select } from '@inquirer/prompts';
 import chalk from 'chalk';
 import {
@@ -59,7 +60,7 @@ async function generateCondensedSummary(text, label, groqClient, temperature = 0
 }
 
 export async function loadReferenceMaterialsContext(cwd = process.cwd(), config = {}) {
-  const isPaid = config?.apiTier === 'paid' || config?.apiTier === 'developer';
+  const isPaid = isPaidTier(config);
   if (!isPaid) return '';
 
   const refDir = path.join(cwd, 'story-bible', 'references');
@@ -89,7 +90,7 @@ export async function promptAndIngestReferenceMaterials({
   config = {},
   ui = null
 }) {
-  const isPaid = config?.apiTier === 'paid' || config?.apiTier === 'developer';
+  const isPaid = isPaidTier(config);
   if (!isPaid) {
     return [];
   }
@@ -256,7 +257,7 @@ async function generateAndReviewBibleDoc({
   let accepted = false;
   let feedback = '';
   const largeModel = config.models?.large || 'openai/gpt-oss-120b';
-  const isPaid = config?.apiTier === 'paid' || config?.apiTier === 'developer';
+  const isPaid = isPaidTier(config);
 
   while (!accepted) {
     const spinner = activeUi.spinner(spinnerText).start();
@@ -591,7 +592,7 @@ ${synopsis.trim()}`;
   await ensureCondensedDirectories(cwd);
 
   // Step 0b: Reference Materials (Paid Tier Only)
-  const isPaid = config?.apiTier === 'paid' || config?.apiTier === 'developer';
+  const isPaid = isPaidTier(config);
   if (isPaid) {
     await promptAndIngestReferenceMaterials({
       cwd,

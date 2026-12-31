@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ThemeSelect } from '../common/ThemeSelect';
 import {
   Background,
   Controls,
@@ -161,7 +162,7 @@ function computeInitialPositions(nodes: StoryBibleGraphNode[], saved: Record<str
 }
 
 export function BibleGraphTab({
-  theme: _theme,
+  theme,
   onFetchGraph,
   onSaveLayout,
   onManageLink,
@@ -399,28 +400,30 @@ export function BibleGraphTab({
               style={{ background: 'var(--bg-input)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
             />
           </div>
-          <select
+          <ThemeSelect
             value={kindFilter}
-            onChange={(e) => setKindFilter(e.target.value as 'all' | StoryBibleNodeKind)}
-            className="px-2 py-1 rounded-md border text-[11px] outline-none"
-            style={{ background: 'var(--bg-input)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
-          >
-            <option value="all">All Types</option>
-            <option value="characters">Characters</option>
-            <option value="locations">Locations</option>
-            <option value="plot">Plot</option>
-            <option value="lore">World / Lore</option>
-            <option value="custom">Custom</option>
-          </select>
-          <select
+            onChange={(v) => setKindFilter(v as 'all' | StoryBibleNodeKind)}
+            className="w-32"
+            buttonClassName="px-2 py-1 text-[11px]"
+            options={[
+              { value: 'all', label: 'All Types' },
+              { value: 'characters', label: 'Characters' },
+              { value: 'locations', label: 'Locations' },
+              { value: 'plot', label: 'Plot' },
+              { value: 'lore', label: 'World / Lore' },
+              { value: 'custom', label: 'Custom' }
+            ]}
+          />
+          <ThemeSelect
             value={edgeMode}
-            onChange={(e) => setEdgeMode(e.target.value as 'all' | 'explicit')}
-            className="px-2 py-1 rounded-md border text-[11px] outline-none"
-            style={{ background: 'var(--bg-input)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
-          >
-            <option value="all">All Links</option>
-            <option value="explicit">Explicit [[Links]] Only</option>
-          </select>
+            onChange={(v) => setEdgeMode(v as 'all' | 'explicit')}
+            className="w-40"
+            buttonClassName="px-2 py-1 text-[11px]"
+            options={[
+              { value: 'all', label: 'All Links' },
+              { value: 'explicit', label: 'Explicit [[Links]] Only' }
+            ]}
+          />
         </div>
 
         <div className="flex items-center gap-1.5 flex-wrap">
@@ -477,14 +480,13 @@ export function BibleGraphTab({
           className="px-4 py-2 border-b flex flex-wrap items-center gap-2 text-xs shrink-0"
           style={{ background: 'var(--bg-panel)', borderColor: 'var(--border)' }}
         >
-          <select
+          <ThemeSelect
             value={linkSourceId}
-            onChange={(e) => setLinkSourceId(e.target.value)}
-            className="px-2 py-1 rounded border text-[11px]"
-            style={{ background: 'var(--bg-input)', borderColor: 'var(--border)' }}
-          >
-            {graph.nodes.map((n) => <option key={n.id} value={n.id}>{n.name}</option>)}
-          </select>
+            onChange={(v) => setLinkSourceId(v)}
+            className="w-40"
+            buttonClassName="px-2 py-1 text-[11px]"
+            options={graph.nodes.map((n) => ({ value: n.id, label: n.name }))}
+          />
           <input
             type="text"
             value={linkRelation}
@@ -493,15 +495,17 @@ export function BibleGraphTab({
             className="px-2 py-1 rounded border text-[11px] w-44"
             style={{ background: 'var(--bg-input)', borderColor: 'var(--border)' }}
           />
-          <select
+          <ThemeSelect
             value={linkTargetId}
-            onChange={(e) => setLinkTargetId(e.target.value)}
-            className="px-2 py-1 rounded border text-[11px]"
-            style={{ background: 'var(--bg-input)', borderColor: 'var(--border)' }}
-          >
-            <option value="">Select target…</option>
-            {graph.nodes.filter((n) => n.id !== linkSourceId).map((n) => <option key={n.id} value={n.id}>{n.name}</option>)}
-          </select>
+            onChange={(v) => setLinkTargetId(v)}
+            placeholder="Select target…"
+            className="w-40"
+            buttonClassName="px-2 py-1 text-[11px]"
+            options={[
+              { value: '', label: 'Select target…' },
+              ...graph.nodes.filter((n) => n.id !== linkSourceId).map((n) => ({ value: n.id, label: n.name }))
+            ]}
+          />
           <button
             type="button"
             disabled={busyLink || !linkSourceId || !linkTargetId || !linkRelation.trim()}
@@ -598,6 +602,8 @@ export function BibleGraphTab({
                 setSelectedNodeId(null);
                 setSelectedEdgeId(null);
               }}
+              className={theme === 'quillbot-dark' ? 'dark' : 'light'}
+              proOptions={{ hideAttribution: true }}
               fitView
             >
               <Background gap={22} size={1} />

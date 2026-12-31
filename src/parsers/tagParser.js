@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { isPaidTier } from '../llm/tierPolicy.js';
 import { parseBibleSections } from './biblePatcher.js';
 
 const KIND_PREFIX = {
@@ -1035,7 +1036,7 @@ function isInsideRoot(rootDir, targetPath) {
 }
 
 async function readWorkspaceFilesForTagIndex(cwd, config = {}) {
-  const isPaid = Boolean(config?.apiTier === 'paid' || config?.apiTier === 'developer');
+  const isPaid = isPaidTier(config);
   const files = [];
   const bibleDir = path.join(cwd, 'story-bible');
   const walk = async (dir) => {
@@ -1080,7 +1081,7 @@ export async function expandTagReferencesForRag({
     return { expandedQuery: String(queryText || '').trim(), directChunks: [], resolvedTags: [] };
   }
 
-  const isPaid = Boolean(config?.apiTier === 'paid' || config?.apiTier === 'developer');
+  const isPaid = isPaidTier(config);
   const bibleFiles = await readWorkspaceFilesForTagIndex(cwd, config);
   const index = buildEntityTagIndex(bibleFiles);
 
@@ -1091,7 +1092,7 @@ export async function expandTagReferencesForRag({
 
   for (const tag of tags) {
     if (tag.filePath) {
-      const normRel = tag.filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+      const normRel = path.posix.normalize(tag.filePath.replace(/\\/g, '/')).replace(/^\.\//, '').replace(/^\/+/, '');
       const fullPath = path.resolve(cwd, normRel);
       if (!isInsideRoot(cwd, fullPath)) continue;
       if (!isPaid && normRel.toLowerCase().startsWith('story-bible/references/')) continue;

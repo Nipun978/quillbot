@@ -4,6 +4,7 @@
 
 :root,
 [data-theme='quillbot-dark'] {
+  color-scheme: dark;
   --bg-app: #101010;
   --bg-panel: #101010;
   --bg-elevated: #171717;
@@ -48,6 +49,7 @@
 }
 
 [data-theme='quillbot-light'] {
+  color-scheme: light;
   --bg-app: #f3f2ee;
   --bg-panel: #fcfcfb;
   --bg-elevated: #f3f2ee;
@@ -116,6 +118,85 @@ body,
   background: var(--bg-app);
   color: var(--text-primary);
   font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
+}
+
+/* Global theme-consistent checkboxes, radios & fallback selects */
+input[type='checkbox'] {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  min-width: 14px;
+  min-height: 14px;
+  border-radius: 4px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--bg-input);
+  display: inline-grid;
+  place-content: center;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+  margin: 0;
+}
+input[type='checkbox']:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+input[type='checkbox']:focus-visible {
+  outline: 2px solid var(--accent-soft);
+  outline-offset: 1px;
+  border-color: var(--accent);
+}
+input[type='checkbox']:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+input[type='checkbox']:checked::after {
+  content: '';
+  width: 4px;
+  height: 8px;
+  border: solid var(--accent-fg);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg) translate(-0.5px, -0.5px);
+}
+input[type='checkbox']:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+input[type='radio'] {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  min-width: 14px;
+  min-height: 14px;
+  border-radius: 9999px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--bg-input);
+  display: inline-grid;
+  place-content: center;
+  cursor: pointer;
+  margin: 0;
+}
+input[type='radio']:checked {
+  border-color: var(--accent);
+}
+input[type='radio']:checked::after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--accent);
+}
+
+select {
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
+  background-color: var(--bg-input);
+  color: var(--text-primary);
+  border-color: var(--border);
+}
+select option {
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
 }
 
 /* Custom sleek IDE scrollbars */
@@ -503,7 +584,13 @@ body,
   overflow-x: auto;
 }
 
-/* React Flow theme integration for Memory Mindmap */
+/* React Flow theme integration for Memory & Story Bible graphs */
+[data-theme='quillbot-dark'] .react-flow {
+  color-scheme: dark;
+}
+[data-theme='quillbot-light'] .react-flow {
+  color-scheme: light;
+}
 .react-flow__controls {
   border: 1px solid var(--border-strong);
   border-radius: 8px;

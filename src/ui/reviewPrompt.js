@@ -3,6 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { isPaidTier } from '../llm/tierPolicy.js';
 import {
   createPrompt,
   useState,
@@ -271,12 +272,14 @@ export async function promptReviewWorkflow({
   ensureStdinRaw();
   const reviewStartTime = Date.now();
 
-  const effectiveIsPaid = Boolean(
-    isPaid ||
-    config?.apiTier === 'paid' ||
-    config?.apiTier === 'developer' ||
-    quotaManager?.isPaidTier?.()
-  );
+  const effectiveIsPaid = config?.tierSimulation !== undefined && config?.tierSimulation !== ''
+    ? isPaidTier(config, quotaManager)
+    : Boolean(
+        isPaid ||
+        config?.apiTier === 'paid' ||
+        config?.apiTier === 'developer' ||
+        quotaManager?.isPaidTier?.()
+      );
 
   let effectiveCooldown;
   if (cooldownSeconds !== undefined) {

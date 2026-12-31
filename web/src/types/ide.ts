@@ -345,15 +345,144 @@ export interface WorkspaceTree {
   activeBeat: number;
 }
 
+export type TierSimulationMode = 'off' | 'free' | 'paid';
+
+export type ProviderId =
+  | 'groq'
+  | 'openai'
+  | 'anthropic'
+  | 'gemini'
+  | 'openrouter'
+  | 'deepseek'
+  | 'mistral'
+  | 'xai'
+  | 'ollama'
+  | 'lmstudio'
+  | 'custom';
+
+export interface ProviderPreset {
+  id: ProviderId;
+  label: string;
+  adapter: 'openai-compat' | 'anthropic-native';
+  defaultBaseUrl: string;
+  envKey: string;
+  requiresApiKey: boolean;
+  isLocal: boolean;
+  keyPrefixHint: string;
+  consoleUrl: string;
+  supportsPromptCaching: boolean;
+  supportsReasoningEffort: boolean;
+  supportsJsonMode: boolean;
+  defaultModels: { large: string; small: string };
+  suggestedModels: string[];
+}
+
+export interface ProviderKeyStatus {
+  configured: boolean;
+  hasApiKey: boolean;
+  maskedKey: string;
+  source: 'vault' | 'project' | 'global' | 'env' | 'none';
+  requiresApiKey: boolean;
+  isLocal: boolean;
+  baseUrl: string;
+}
+
+export interface ModelSlotRef {
+  provider: ProviderId;
+  model: string;
+}
+
+export interface ModelCatalogEntry {
+  provider: ProviderId;
+  id: string;
+  name: string;
+  contextWindow: number | null;
+  inputPer1M: number | null;
+  outputPer1M: number | null;
+  cachedInputPer1M?: number | null;
+  cacheWritePer1M?: number | null;
+  pricingSource: string;
+  unknownPricing: boolean;
+  reasoning?: boolean;
+}
+
+export interface UsageBucket {
+  requests: number;
+  promptTokens: number;
+  completionTokens: number;
+  cachedInputTokens: number;
+  cacheWriteTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  costUsd: number;
+  unknownCostRequests: number;
+}
+
+export interface UsageEntry {
+  timestamp: string;
+  provider: string;
+  model: string;
+  workflow: string;
+  promptTokens: number;
+  completionTokens: number;
+  cachedInputTokens: number;
+  cacheWriteTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  costUsd: number | null;
+  costSource: string;
+  usedFallback?: boolean;
+  projectName?: string;
+}
+
+export interface UsageLedgerSummary {
+  sessionStartedAt: string;
+  session: UsageBucket;
+  todayKey: string;
+  today: UsageBucket;
+  totals: UsageBucket;
+  byProvider: Record<string, UsageBucket>;
+  byModel: Record<string, UsageBucket>;
+  byWorkflow: Record<string, UsageBucket>;
+  recent: UsageEntry[];
+  budgetWarning: { scope: 'session' | 'daily' | 'project'; spentUsd: number; thresholdUsd: number } | null;
+  projectsIncluded?: number;
+}
+
+export interface ProvidersApiResponse {
+  providers: ProviderPreset[];
+  statuses: Record<string, ProviderKeyStatus>;
+  modelSlots: { large?: ModelSlotRef; small?: ModelSlotRef };
+  fallbackModel: { enabled: boolean; provider: string; model: string };
+  customPricing: Record<string, { input?: number; output?: number; cachedInput?: number }>;
+  budget: { warningThresholdUsd: number | null; warningScope: 'session' | 'daily' | 'project' };
+  tierSimulation: TierSimulationMode;
+  catalog: {
+    liveCount: number;
+    bundledCount: number;
+    fetchedAt: number | null;
+    sources: string[];
+    isFresh: boolean;
+  };
+}
+
 export interface MaskedConfig {
   projectTitle: string;
   writingStyle: string;
   enhancedWritingStyle: string;
   hasGroqApiKey: boolean;
   groqApiKeyMasked: string;
+  hasAnyProviderKey?: boolean;
+  providerStatuses?: Record<string, ProviderKeyStatus>;
+  tierSimulation?: TierSimulationMode;
   apiTier: 'free' | 'paid' | 'developer';
   cooldownSeconds: number;
   models: { small: string; large: string };
+  modelSlots?: { large?: ModelSlotRef; small?: ModelSlotRef };
+  fallbackModel?: { enabled: boolean; provider: string; model: string };
+  providers?: Record<string, { baseUrl?: string; label?: string }>;
+  customPricing?: Record<string, { input?: number; output?: number; cachedInput?: number }>;
+  budget?: { warningThresholdUsd: number | null; warningScope: 'session' | 'daily' | 'project' };
   ollama: { baseUrl: string; embeddingModel: string; embeddingDimensions: number };
   rag: {
     chunkSizeTokens: number;
@@ -404,6 +533,10 @@ export interface QuotaModelInfo {
 
 export interface QuotaDashboard {
   tier: string;
+  tierSimulation?: TierSimulationMode;
+  effectiveMode?: TierSimulationMode;
+  isSimulated?: boolean;
+  isRestricted?: boolean;
   isPaid: boolean;
   isUncapped?: boolean;
   dailyRemainingPct: number;
@@ -446,6 +579,8 @@ export interface BootstrapState {
   enhancedWritingStyle: string;
   reasoningEffort: string;
   planningCreativity: string;
+  tierSimulation?: TierSimulationMode;
+  isRestricted?: boolean;
   activeChapter: number;
   activeBeat: number;
   activeSessionId: string;
@@ -453,12 +588,14 @@ export interface BootstrapState {
   lanceDbChunks: number;
   isSyncing: boolean;
   models: { small: string; large: string };
+  modelSlots?: { large?: ModelSlotRef; small?: ModelSlotRef };
   ollama: {
     baseUrl?: string;
     embeddingModel?: string;
     status: { ok: boolean; error?: string; dimensions?: number };
   };
   quota: QuotaDashboard | null;
+  usage?: UsageLedgerSummary | null;
   config: MaskedConfig;
   conversation: ConversationSession | null;
   archivedSessions: ArchivedSessionSummary[];
@@ -714,6 +851,7 @@ export interface DesktopState {
   hasGroqApiKey: boolean;
   groqApiKeyMasked: string;
   apiTier: string;
+  tierSimulation?: TierSimulationMode;
   ollama: {
     baseUrl: string;
     embeddingModel: string;
@@ -723,6 +861,11 @@ export interface DesktopState {
     small: string;
     large: string;
   };
+  modelSlots?: { large?: ModelSlotRef; small?: ModelSlotRef };
+  fallbackModel?: { enabled: boolean; provider: string; model: string };
+  providers?: Record<string, { baseUrl?: string; label?: string }>;
+  customPricing?: Record<string, { input?: number; output?: number; cachedInput?: number }>;
+  budget?: { warningThresholdUsd: number | null; warningScope: 'session' | 'daily' | 'project' };
   dependencyStatus: DependencyCheckStatus;
 }
 

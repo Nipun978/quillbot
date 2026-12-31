@@ -164,6 +164,9 @@ export class ChapterWizardManager {
   }
 
   _isPaid(config) {
+    if (config && Object.prototype.hasOwnProperty.call(config, 'tierSimulation') && config.tierSimulation !== undefined && config.tierSimulation !== '') {
+      return config.tierSimulation !== 'free';
+    }
     return Boolean(
       config?.apiTier === 'paid' ||
       config?.apiTier === 'developer' ||
@@ -173,8 +176,7 @@ export class ChapterWizardManager {
 
   skipCooldown() {
     if (this.activeCooldownSkip) {
-      this.activeCooldownSkip();
-      return true;
+      return Boolean(this.activeCooldownSkip());
     }
     return false;
   }
@@ -185,12 +187,15 @@ export class ChapterWizardManager {
     const isPaid = this._isPaid(config);
     if (isPaid) return;
 
-    const cooldownSeconds = config?.cooldownSeconds !== undefined ? Number(config.cooldownSeconds) : 45;
+    const rawCd = Number(config?.cooldownSeconds);
+    const cooldownSeconds = (config?.cooldownSeconds !== undefined && config?.cooldownSeconds !== '' && config?.cooldownSeconds !== null && Number.isFinite(rawCd))
+      ? Math.max(0, rawCd)
+      : 45;
     if (cooldownSeconds <= 0 && !qm.getTpmWaitSeconds) return;
 
     const resolvedModel = modelKey === 'small'
-      ? (config?.models?.small || 'openai/gpt-oss-20b')
-      : (config?.models?.large || 'openai/gpt-oss-120b');
+      ? (this.groqClient?.resolveModel?.('small') || config?.modelSlots?.small?.model || config?.models?.small || 'openai/gpt-oss-20b')
+      : (this.groqClient?.resolveModel?.('large') || config?.modelSlots?.large?.model || config?.models?.large || 'openai/gpt-oss-120b');
 
     const onWait = async (remaining, total, extSignal = null) => {
       if (remaining <= 0) return;
@@ -237,9 +242,10 @@ export class ChapterWizardManager {
         }
 
         this.activeCooldownSkip = () => {
-          if (!isPaid) return;
+          if (!isPaid) return false;
           skipped = true;
           finish();
+          return true;
         };
 
         const tick = () => {
@@ -912,27 +918,34 @@ Generate the deterministic, complete scene blueprint for Beat ${beatNum} definin
     }
 
     // Generate clarifying questions strictly from the approved & author-edited plan
-    await this._runPlanClarificationsJob();
+    this.state.clarifications = { status: 'generating', header: '', items: [] };
+    this.state.phase = 'clarifications';
+    this._emitState();
+    this._enqueue('Generating clarifying questions', () => this._runPlanClarificationsJob());
     return this.getState();
   }
 
   async _runPlanClarificationsJob() {
+    const sessionState = this.state;
+    const epoch = this.generationEpoch;
+    if (!sessionState) return;
     const config = this.getConfig();
-    if (!config?.groqApiKey || !this.groqClient?.chatCompletion) {
-      this.state.clarifications = { status: 'skipped', header: '', items: [] };
+    if (!this.groqClient?.chatCompletion) {
+      sessionState.clarifications = { status: 'skipped', header: '', items: [] };
       await this.approvePlanAndStartWriting();
       return;
     }
 
     const planPreview = await this._assembleChapterPlanMarkdown({ includeClarifications: false });
+    if (this.state !== sessionState || this.generationEpoch !== epoch) return;
     if (parseBeatsFromPlan(planPreview).length === 0) {
-      this.state.clarifications = { status: 'skipped', header: '', items: [] };
+      sessionState.clarifications = { status: 'skipped', header: '', items: [] };
       await this.approvePlanAndStartWriting();
       return;
     }
 
-    this.state.clarifications = { status: 'generating', header: '', items: [] };
-    this.state.phase = 'clarifications';
+    sessionState.clarifications = { status: 'generating', header: '', items: [] };
+    sessionState.phase = 'clarifications';
     this._emitState();
 
     try {
@@ -943,6 +956,7 @@ Generate the deterministic, complete scene blueprint for Beat ${beatNum} definin
         estimatedTokens: 1500,
         label: 'Generating clarifying questions'
       });
+      if (this.state !== sessionState || this.generationEpoch !== epoch) return;
 
       const draft = await this.groqClient.chatCompletion({
         model: 'large',
@@ -950,34 +964,35 @@ Generate the deterministic, complete scene blueprint for Beat ${beatNum} definin
           { role: 'system', content: GENERATE_BEAT_QUESTIONS_SYSTEM_PROMPT },
           {
             role: 'user',
-            content: `Project Title: ${config.projectTitle || 'Novel'}\nTarget: Chapter ${this.state.chapterNum} Plan\n\n${stripCreativityComments(planPreview)}`
+            content: `Project Title: ${config.projectTitle || 'Novel'}\nTarget: Chapter ${sessionState.chapterNum} Plan\n\n${stripCreativityComments(planPreview)}`
           }
         ],
         temperature: qProfile.temperaturePlan,
         maxTokens: qProfile.maxTokens,
         reasoningEffort: qProfile.reasoningEffort,
-        sessionId: `wizard_plan_q_ch${this.state.chapterNum}`,
+        sessionId: `wizard_plan_q_ch${sessionState.chapterNum}`,
         workflow: 'PLAN_BEAT_QUESTIONS',
         signal: this.abortController.signal
       });
+      if (this.state !== sessionState || this.generationEpoch !== epoch) return;
       this.groqClient?.quotaManager?.recordGenerationEnd?.();
 
       const parsed = parseClarificationQuestions(draft);
       if (parsed.items.length > 0) {
-        this.state.clarifications = {
+        sessionState.clarifications = {
           status: 'ready',
           header: parsed.header || '',
           items: parsed.items
         };
-        this.state.phase = 'clarifications';
+        sessionState.phase = 'clarifications';
         this._emitState();
       } else {
-        this.state.clarifications = { status: 'skipped', header: '', items: [] };
+        sessionState.clarifications = { status: 'skipped', header: '', items: [] };
         await this.approvePlanAndStartWriting();
       }
     } catch (err) {
-      if (err?.name === 'AbortError') return;
-      this.state.clarifications = { status: 'skipped', header: '', items: [] };
+      if (err?.name === 'AbortError' || this.state !== sessionState || this.generationEpoch !== epoch) return;
+      sessionState.clarifications = { status: 'skipped', header: '', items: [] };
       await this.approvePlanAndStartWriting();
     }
   }
@@ -1076,7 +1091,7 @@ Generate the deterministic, complete scene blueprint for Beat ${beatNum} definin
     }
     beat.planStatus = 'queued';
     this._emitState();
-    await this._enqueue(`Re-planning Beat ${beat.num}`, () => this._runBeatPlanJob(beat.num, combinedFeedback));
+    this._enqueue(`Re-planning Beat ${beat.num}`, () => this._runBeatPlanJob(beat.num, combinedFeedback));
     return this.getState();
   }
 
@@ -1470,10 +1485,8 @@ Output ONLY the continuous narrative prose for Beat ${beatNum}. Do NOT include h
     const relChapterPath = this._relChapterPath(chNum);
     const relCondensedPath = `.condensed/chapters/chapter-${padded}/chapter-so-far.md`;
 
-    await fs.mkdir(chapterDir, { recursive: true });
-
-    const editSamples = [];
-    for (const beat of sorted) {
+    // Validate all beats' prose up front before committing any beat to disk
+    const resolvedBeats = sorted.map((beat) => {
       const originalDraft = beat.writeDraft || '';
       const override = drafts && Object.prototype.hasOwnProperty.call(drafts, beat.num)
         ? drafts[beat.num]
@@ -1484,6 +1497,13 @@ Output ONLY the continuous narrative prose for Beat ${beatNum}. Do NOT include h
       if (!finalProse) {
         throw new Error(`Beat ${beat.num} prose cannot be empty.`);
       }
+      return { beat, originalDraft, finalProse };
+    });
+
+    await fs.mkdir(chapterDir, { recursive: true });
+
+    const editSamples = [];
+    for (const { beat, originalDraft, finalProse } of resolvedBeats) {
       if (originalDraft && finalProse !== originalDraft.trim()) {
         editSamples.push({ beatNum: beat.num, before: originalDraft, after: finalProse });
       }
@@ -1773,6 +1793,12 @@ Output ONLY the continuous narrative prose for Beat ${beatNum}. Do NOT include h
         !this.state.hadSavedFilesOnStart
       );
       this.cancelAndReset();
+      if (typeof this._waitForQueueIdle === 'function') {
+        await Promise.race([
+          this._waitForQueueIdle().catch(() => {}),
+          new Promise((r) => setTimeout(r, 1500))
+        ]);
+      }
       let deletedFolder = false;
       if (canDeleteFolder && Number.isInteger(chNum) && chNum >= 1) {
         const padded = padChapter(chNum);

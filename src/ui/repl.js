@@ -12,7 +12,9 @@ import { runExportWorkflow } from '../workflows/exportManuscript.js';
 import { runAutonomousAgent } from '../workflows/autonomousAgent.js';
 import { runButterflyCheck, saveButterflyReport, formatButterflyMarkdownReport } from '../workflows/butterflyEngine.js';
 import { syncAllFiles, getTrackedFiles } from '../rag/fileSync.js';
-import { runOnboardingWizard } from '../config/configManager.js';
+import { maskSecret } from '../config/keyVault.js';
+import { getEffectiveTierPolicy, TIER_SIMULATION_MODES } from '../llm/tierPolicy.js';
+import { validateAndSaveConfigUpdate } from '../config/configManager.js';
 import { enableStdinProtection, ensureStdinRaw } from './ttyManager.js';
 import { navInput, navSelect, isEscapeBack, isEscapeKey, ESCAPE_BACK } from './navPrompt.js';
 
@@ -435,16 +437,50 @@ export async function startRepl({
         continue;
       }
 
+      // Handle Tier Simulation Switch (/tier [off|free|paid])
+      if (input === '/tier' || input.startsWith('/tier ')) {
+        const arg = input.slice(5).trim().toLowerCase();
+        if (!arg) {
+          const policy = getEffectiveTierPolicy(config);
+          console.log(chalk.bold.cyan(`\n  Tier Simulation: ${policy.mode} (${policy.label})`));
+          console.log(chalk.dim('  Usage: /tier off | /tier free | /tier paid\n'));
+        } else if (!TIER_SIMULATION_MODES.includes(arg)) {
+          console.log(chalk.yellow(`  Invalid mode "${arg}". Expected: off, free, or paid.`));
+        } else {
+          const saved = await validateAndSaveConfigUpdate(cwd, { tierSimulation: arg, skipProbe: true, allowNoKeys: true });
+          Object.assign(config, saved.config);
+          groqClient.updateConfig(config);
+          vectorStore?.updateConfig?.(config);
+          console.log(chalk.green(`  Tier Simulation switched to: ${arg} (${getEffectiveTierPolicy(config).label})`));
+        }
+        continue;
+      }
+
+      // Handle Cost / Usage Summary (/cost)
+      if (input === '/cost' || input === '/usage') {
+        const ledger = groqClient?.usageLedger;
+        if (ledger) {
+          const summary = await ledger.getSummary(config, cwd);
+          const fmt = (n) => `$${(Number(n) || 0).toFixed(4)}`;
+          console.log(chalk.bold.cyan('\n  Estimated Usage Cost:'));
+          console.log(`  Session:       ${chalk.green(fmt(summary.session.costUsd))} (${summary.session.totalTokens.toLocaleString()} tokens, ${summary.session.requests} req)`);
+          console.log(`  Today (${summary.todayKey}): ${chalk.green(fmt(summary.today.costUsd))} (${summary.today.totalTokens.toLocaleString()} tokens, ${summary.today.requests} req)`);
+          console.log(`  Project Total: ${chalk.green(fmt(summary.totals.costUsd))} (${summary.totals.totalTokens.toLocaleString()} tokens, ${summary.totals.requests} req)\n`);
+        } else {
+          console.log(chalk.dim('  Usage ledger not initialized.'));
+        }
+        continue;
+      }
+
       // Handle Config
       if (input === '/config') {
         const maskedConfig = {
           ...config,
-          groqApiKey: config?.groqApiKey
-            ? `${config.groqApiKey.slice(0, 6)}...${config.groqApiKey.slice(-4)}`
-            : ''
+          groqApiKey: maskSecret(config?.groqApiKey || '')
         };
         console.log(chalk.bold.cyan('\nCurrent Configuration:'));
         console.log(JSON.stringify(maskedConfig, null, 2));
+        const { runOnboardingWizard } = await import('../config/configManager.js');
         const updated = await runOnboardingWizard(cwd);
         Object.assign(config, updated);
         groqClient.updateConfig(config);

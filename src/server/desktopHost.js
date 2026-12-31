@@ -13,6 +13,11 @@ import {
 } from '../config/configManager.js';
 import { GroqClient } from '../llm/groqClient.js';
 import { probeApiKey } from '../llm/quotaManager.js';
+import { getPublicProvidersMeta } from '../llm/providers.js';
+import { getEffectiveTierPolicy, TIER_SIMULATION_MODES } from '../llm/tierPolicy.js';
+import { defaultPricingCatalog } from '../llm/pricingCatalog.js';
+import { UsageLedger, getLocalDateString } from '../llm/usageLedger.js';
+import { getAllProviderKeyStatuses, setGlobalProviderKey } from '../config/keyVault.js';
 import { OllamaEmbedder } from '../rag/embedder.js';
 import { VectorStore } from '../rag/vectorStore.js';
 import { CrossEncoderReranker } from '../rag/reranker.js';
@@ -262,6 +267,9 @@ export async function startDesktopServer({
     activeProject = null;
     current.disposed = true;
     try { await current.ragWatcher?.close(); } catch {}
+    try {
+      if (current.uiDebounce) clearTimeout(current.uiDebounce);
+    } catch {}
     try { await current.uiWatcher?.close(); } catch {}
     try { await current.ideServer?.close(); } catch {}
     try { await current.vectorStore?.close(); } catch {}
@@ -277,6 +285,18 @@ export async function startDesktopServer({
     if (!config.groqApiKey && globalCfg.groqApiKey) {
       config.groqApiKey = globalCfg.groqApiKey;
       config.apiTier = globalCfg.apiTier || config.apiTier;
+      if (globalCfg.cooldownSeconds !== undefined && config.cooldownSeconds === 45) {
+        config.cooldownSeconds = globalCfg.cooldownSeconds;
+      }
+      if (globalCfg.rateLimits && Object.keys(config.rateLimits || {}).length === 0) {
+        config.rateLimits = globalCfg.rateLimits;
+      }
+    }
+    if (globalCfg.providerKeys && typeof globalCfg.providerKeys === 'object') {
+      config._vaultKeys = { ...globalCfg.providerKeys };
+    }
+    if (globalCfg.tierSimulation && !config.tierSimulation) {
+      config.tierSimulation = globalCfg.tierSimulation;
     }
 
     if (configured) {
@@ -353,10 +373,15 @@ export async function startDesktopServer({
 
     const session = {
       dir: resolvedCwd,
+      config,
+      groqClient,
+      embedder,
+      reranker,
       ideServer,
       vectorStore,
       ragWatcher,
       uiWatcher,
+      get uiDebounce() { return uiDebounce; },
       disposed: false
     };
     activeProject = session;
@@ -435,6 +460,7 @@ export async function startDesktopServer({
       }
     }
 
+    const activeTierSim = cfg.tierSimulation || 'off';
     return {
       isDesktop: true,
       hasElectronBridge: Boolean(desktopBridge?.isElectron),
@@ -447,8 +473,17 @@ export async function startDesktopServer({
       hasGroqApiKey: Boolean(String(cfg.groqApiKey || '').trim()),
       groqApiKeyMasked: maskKey(cfg.groqApiKey || ''),
       apiTier: cfg.apiTier || 'free',
+      tierSimulation: activeTierSim,
       ollama: cfg.ollama || { baseUrl: 'http://127.0.0.1:11434', embeddingModel: 'embeddinggemma', embeddingDimensions: 768 },
       models: cfg.models || { small: 'openai/gpt-oss-20b', large: 'openai/gpt-oss-120b' },
+      modelSlots: cfg.modelSlots || {
+        large: { provider: 'groq', model: cfg.models?.large || 'openai/gpt-oss-120b' },
+        small: { provider: 'groq', model: cfg.models?.small || 'openai/gpt-oss-20b' }
+      },
+      fallbackModel: cfg.fallbackModel || { enabled: false, provider: '', model: '' },
+      providers: cfg.providers || {},
+      customPricing: cfg.customPricing || {},
+      budget: cfg.budget || { warningThresholdUsd: null, warningScope: 'daily' },
       dependencyStatus: lastDependencyStatus
     };
   }
@@ -479,13 +514,162 @@ export async function startDesktopServer({
       });
     }
 
+    const keyStatuses = getAllProviderKeyStatuses(cfg, { hostKeys: cfg.providerKeys || null });
+    const hasAnyProviderKey = Object.values(keyStatuses).some((s) => s.hasApiKey);
     lastDependencyStatus = await dependencyChecker({
       ollamaUrl,
       embeddingModel,
       groqApiKey: cfg.groqApiKey || '',
+      hasAnyProviderKey,
       probeGroq
     });
     res.json(lastDependencyStatus);
+  }));
+
+  // Global desktop LLM endpoints so the unified 5-page Control Center works with or without an open project
+  app.get('/api/desktop/llm/providers', asyncRoute(async (_req, res) => {
+    const cfg = await getGlobalConfig();
+    const statuses = getAllProviderKeyStatuses(cfg, { hostKeys: cfg.providerKeys || null });
+    res.json({
+      providers: getPublicProvidersMeta(),
+      statuses,
+      modelSlots: cfg.modelSlots || {
+        large: { provider: 'groq', model: cfg.models?.large || 'openai/gpt-oss-120b' },
+        small: { provider: 'groq', model: cfg.models?.small || 'openai/gpt-oss-20b' }
+      },
+      fallbackModel: cfg.fallbackModel || { enabled: false, provider: '', model: '' },
+      customPricing: cfg.customPricing || {},
+      budget: cfg.budget || { warningThresholdUsd: null, warningScope: 'daily' },
+      tierSimulation: getEffectiveTierPolicy(cfg).mode,
+      catalog: defaultPricingCatalog.getCatalogSummary()
+    });
+  }));
+
+  app.post('/api/desktop/llm/probe', asyncRoute(async (req, res) => {
+    const cfg = await getGlobalConfig();
+    const { providerId = 'groq', apiKey = '', baseUrl = '', model = '' } = req.body || {};
+    const tempClient = new GroqClient(cfg, process.cwd(), null, { hostKeys: cfg.providerKeys || null });
+    const result = await tempClient.probeProvider({ providerId, apiKey, baseUrl, model });
+    res.json(result);
+  }));
+
+  app.get('/api/desktop/llm/models', asyncRoute(async (req, res) => {
+    const cfg = await getGlobalConfig();
+    const providerId = String(req.query.providerId || 'groq').trim().toLowerCase();
+    const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    if (refresh) {
+      await defaultPricingCatalog.refreshCatalog({ force: true }).catch(() => {});
+    }
+    const tempClient = new GroqClient(cfg, process.cwd(), null, { hostKeys: cfg.providerKeys || null });
+    const conn = tempClient._getProviderConnection(providerId);
+    const listing = await defaultPricingCatalog.listProviderModels({
+      providerId,
+      apiKey: conn.apiKey,
+      baseUrl: conn.baseUrl,
+      config: cfg
+    });
+    res.json(listing);
+  }));
+
+  app.post('/api/desktop/llm/pricing/refresh', asyncRoute(async (_req, res) => {
+    const result = await defaultPricingCatalog.refreshCatalog({ force: true });
+    res.json({ ...result, summary: defaultPricingCatalog.getCatalogSummary() });
+  }));
+
+  app.post('/api/desktop/llm/tier-simulation', asyncRoute(async (req, res) => {
+    const mode = String(req.body?.mode || 'off').trim().toLowerCase();
+    if (!TIER_SIMULATION_MODES.includes(mode)) {
+      res.status(400).json({ error: `Invalid tier simulation mode "${mode}".` });
+      return;
+    }
+    const next = await saveGlobalConfig({ tierSimulation: mode });
+    if (activeProject?.groqClient) {
+      const merged = { ...activeProject.config, tierSimulation: next.tierSimulation };
+      activeProject.config = merged;
+      activeProject.groqClient.updateConfig?.(merged, { hostKeys: next.providerKeys || null });
+      activeProject.vectorStore?.updateConfig?.(merged);
+      activeProject.ideServer?.updateConfig?.(merged);
+    }
+    res.json({ ok: true, tierSimulation: next.tierSimulation });
+  }));
+
+  app.get('/api/desktop/usage', asyncRoute(async (_req, res) => {
+    const cfg = await getGlobalConfig();
+    const todayKey = getLocalDateString();
+    const emptyBucket = () => ({
+      requests: 0, promptTokens: 0, completionTokens: 0,
+      cachedInputTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0,
+      totalTokens: 0, costUsd: 0, unknownCostRequests: 0
+    });
+    const mergeBucket = (target, src) => {
+      if (!src) return;
+      target.requests += Number(src.requests) || 0;
+      target.promptTokens += Number(src.promptTokens) || 0;
+      target.completionTokens += Number(src.completionTokens) || 0;
+      target.cachedInputTokens += Number(src.cachedInputTokens) || 0;
+      target.cacheWriteTokens += Number(src.cacheWriteTokens) || 0;
+      target.reasoningTokens += Number(src.reasoningTokens) || 0;
+      target.totalTokens += Number(src.totalTokens) || 0;
+      target.costUsd = Math.round((target.costUsd + (Number(src.costUsd) || 0)) * 1_000_000) / 1_000_000;
+      target.unknownCostRequests += Number(src.unknownCostRequests) || 0;
+    };
+
+    const agg = {
+      sessionStartedAt: new Date().toISOString(),
+      session: emptyBucket(),
+      todayKey,
+      today: emptyBucket(),
+      totals: emptyBucket(),
+      byProvider: {},
+      byModel: {},
+      byWorkflow: {},
+      recent: [],
+      budgetWarning: null,
+      projectsIncluded: 0
+    };
+
+    const projectDirs = new Set();
+    if (activeProject?.dir) projectDirs.add(path.resolve(activeProject.dir));
+    if (cfg.lastLibraryDir) {
+      try {
+        const list = await listLibraryProjects(cfg.lastLibraryDir);
+        for (const p of list) projectDirs.add(path.resolve(p.dir));
+      } catch {}
+    }
+
+    for (const dir of projectDirs) {
+      try {
+        const ledger = new UsageLedger(dir);
+        const s = await ledger.getSummary(cfg, dir);
+        mergeBucket(agg.today, s.today);
+        mergeBucket(agg.totals, s.totals);
+        for (const [k, b] of Object.entries(s.byProvider || {})) {
+          if (!agg.byProvider[k]) agg.byProvider[k] = emptyBucket();
+          mergeBucket(agg.byProvider[k], b);
+        }
+        for (const [k, b] of Object.entries(s.byModel || {})) {
+          if (!agg.byModel[k]) agg.byModel[k] = emptyBucket();
+          mergeBucket(agg.byModel[k], b);
+        }
+        for (const [k, b] of Object.entries(s.byWorkflow || {})) {
+          if (!agg.byWorkflow[k]) agg.byWorkflow[k] = emptyBucket();
+          mergeBucket(agg.byWorkflow[k], b);
+        }
+        const projectName = path.basename(dir);
+        for (const entry of s.recent || []) {
+          agg.recent.push({ ...entry, projectName });
+        }
+        if ((s.totals?.requests || 0) > 0) agg.projectsIncluded += 1;
+      } catch {}
+    }
+
+    if (activeProject?.groqClient?.usageLedger) {
+      mergeBucket(agg.session, activeProject.groqClient.usageLedger.session);
+    }
+
+    agg.recent.sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')));
+    agg.recent = agg.recent.slice(0, 500);
+    res.json(agg);
   }));
 
   app.post('/api/desktop/dependencies/probe-groq', asyncRoute(async (req, res) => {
@@ -585,30 +769,70 @@ export async function startDesktopServer({
   app.post('/api/desktop/global-config', asyncRoute(async (req, res) => {
     const patch = req.body || {};
     const cfg = await getGlobalConfig();
+    const safeApiTier = patch.apiTier && ['free', 'paid', 'developer'].includes(String(patch.apiTier).toLowerCase())
+      ? String(patch.apiTier).toLowerCase()
+      : undefined;
+    const safeTierSim = patch.tierSimulation && ['off', 'free', 'paid'].includes(String(patch.tierSimulation).toLowerCase())
+      ? String(patch.tierSimulation).toLowerCase()
+      : undefined;
+    const rawCd = patch.cooldownSeconds;
+    const safeCd = (rawCd !== undefined && rawCd !== null && rawCd !== '' && Number.isFinite(Number(rawCd)))
+      ? Math.max(0, Math.floor(Number(rawCd)))
+      : undefined;
+
+    if (patch.providerKeys && typeof patch.providerKeys === 'object') {
+      for (const [k, v] of Object.entries(patch.providerKeys)) {
+        if (typeof v === 'string' && v.trim()) {
+          await setGlobalProviderKey(k, v.trim()).catch(() => {});
+        }
+      }
+    }
+    if (Array.isArray(patch.clearProviders)) {
+      for (const k of patch.clearProviders) {
+        await setGlobalProviderKey(k, '').catch(() => {});
+      }
+    }
     const next = await saveGlobalConfig({
-      ...(patch.groqApiKey ? { groqApiKey: String(patch.groqApiKey).trim() } : {}),
-      ...(patch.apiTier ? { apiTier: patch.apiTier } : {}),
-      ...(patch.cooldownSeconds !== undefined ? { cooldownSeconds: Number(patch.cooldownSeconds) } : {}),
+      ...(Object.prototype.hasOwnProperty.call(patch, 'groqApiKey') ? { groqApiKey: String(patch.groqApiKey || '').trim() } : {}),
+      ...(patch.providerKeys && typeof patch.providerKeys === 'object' ? { providerKeys: patch.providerKeys } : {}),
+      ...(safeApiTier ? { apiTier: safeApiTier } : {}),
+      ...(safeTierSim ? { tierSimulation: safeTierSim } : {}),
+      ...(safeCd !== undefined ? { cooldownSeconds: safeCd } : {}),
       ...(patch.models ? { models: { ...cfg.models, ...patch.models } } : {}),
+      ...(patch.modelSlots ? { modelSlots: patch.modelSlots } : {}),
+      ...(patch.fallbackModel ? { fallbackModel: patch.fallbackModel } : {}),
+      ...(patch.customPricing ? { customPricing: patch.customPricing } : {}),
+      ...(patch.budget ? { budget: patch.budget } : {}),
+      ...(patch.providers ? { providers: { ...(cfg.providers || {}), ...patch.providers } } : {}),
       ...(patch.ollama ? { ollama: { ...cfg.ollama, ...patch.ollama } } : {}),
       ...(patch.setupCompleted !== undefined ? { setupCompleted: Boolean(patch.setupCompleted) } : {})
     });
     if (activeProject?.groqClient) {
       const merged = {
         ...activeProject.config,
-        ...(next.groqApiKey && !activeProject.config?.groqApiKey ? { groqApiKey: next.groqApiKey } : {}),
-        ...(patch.apiTier ? { apiTier: next.apiTier } : {}),
-        ...(patch.cooldownSeconds !== undefined ? { cooldownSeconds: next.cooldownSeconds } : {}),
+        ...(next.groqApiKey ? { groqApiKey: next.groqApiKey } : {}),
+        ...(next.providerKeys ? { _vaultKeys: { ...next.providerKeys } } : {}),
+        ...(safeApiTier ? { apiTier: next.apiTier } : {}),
+        ...(safeTierSim ? { tierSimulation: next.tierSimulation } : {}),
+        ...(safeCd !== undefined ? { cooldownSeconds: next.cooldownSeconds } : {}),
         ...(patch.models ? { models: next.models } : {}),
+        ...(patch.modelSlots ? { modelSlots: next.modelSlots } : {}),
+        ...(patch.providers ? { providers: next.providers } : {}),
         ...(patch.ollama ? { ollama: next.ollama } : {})
       };
       activeProject.config = merged;
-      activeProject.groqClient.updateConfig?.(merged);
+      activeProject.groqClient.updateConfig?.(merged, { hostKeys: next.providerKeys || null });
       activeProject.embedder?.updateConfig?.(merged);
       activeProject.vectorStore?.updateConfig?.(merged);
       activeProject.reranker?.updateConfig?.(merged);
+      activeProject.ideServer?.updateConfig?.(merged);
     }
-    res.json({ ok: true, hasGroqApiKey: Boolean(next.groqApiKey), apiTier: next.apiTier });
+    res.json({
+      ok: true,
+      hasGroqApiKey: Boolean(next.groqApiKey),
+      apiTier: next.apiTier,
+      tierSimulation: next.tierSimulation || 'off'
+    });
   }));
 
   app.post('/api/desktop/library/pick', asyncRoute(async (req, res) => {
